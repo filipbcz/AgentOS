@@ -613,9 +613,15 @@ fn io_apic_ivrs_special_handle_segment_and_source() {
         assert!(p.topology.enabled().legacy_target(0).is_ok());
     }
     let hid=[0xf0,0x34,0x12,0,b'A',b'M',b'D',b'I',b'0',b'0',b'0',b'1',0,0,0,0,0,0,0,0,0,0];
-    let unit=ivhd(0x40,0x34,0xfed8_0000,0x5678,&[&special,&hid]);
-    assert_eq!(discover_io_links(&[ivrs_units(&[unit])],&ios,false).io_apics[0].ivrs_link,
-        IvrsSpecial {segment:0x34,unit:0xfed8_0000,device:0x5678,capability:0x40,source:0xcdab});
+    let mut wide_uid=hid.to_vec();
+    wide_uid[20]=1;
+    wide_uid[21]=8;
+    wide_uid.extend_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+    for entry in [&hid[..], &wide_uid[..]] {
+        let unit=ivhd(0x40,0x34,0xfed8_0000,0x5678,&[&special,entry]);
+        assert_eq!(discover_io_links(&[ivrs_units(&[unit])],&ios,false).io_apics[0].ivrs_link,
+            IvrsSpecial {segment:0x34,unit:0xfed8_0000,device:0x5678,capability:0x40,source:0xcdab});
+    }
 }
 
 #[test]

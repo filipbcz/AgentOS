@@ -376,7 +376,9 @@ fn ivrs_io_link(table: Option<&[u8]>, description: IvrsDescription, id: u8) -> I
                 0x42 | 0x43 | 0x46 | 0x47 | 0x48 => 8,
                 0xf0 if unit[0] == 0x40 => {
                     let Some(&uid_len) = entries.get(21) else { return Invalid; };
-                    if !matches!((entries[20], uid_len), (0, 0) | (1, 4) | (2, 1..=255)) {
+                    // Table 108 supplies the length explicitly. This scan
+                    // does not interpret the unrelated ACPI UID payload.
+                    if !matches!((entries[20], uid_len), (0, 0) | (1 | 2, 1..=255)) {
                         return Invalid;
                     }
                     variable = true;
