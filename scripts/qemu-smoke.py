@@ -641,11 +641,11 @@ def boot(args):
     if len(apics) != args.cpus or len(set(apics)) != args.cpus:
         raise RuntimeError(f"Missing per-CPU APIC timer evidence: {apics}")
     boot_roots=processes.verify(text, apics, ipc_staged=True, allow_ipc_workload=supervisor_image=="test",
-                                root_orphan_v1=True, require_shutdown=args.session)
+                                pid1_start_v2=True, require_shutdown=args.session)
     if supervisor_image!="test" and not smp_soak:
         supervisor.verify_absent(text)
     # The test image must pass the full authenticated runtime session below.
-    orphans.verify(text, args.cpus, basic_smp=basic_smp)
+    orphans.verify_absent(text)
     # Staged memory evidence belongs exclusively to the strict foreground
     # verifier below. Every other profile must lack it entirely.
     if supervisor_image!="test":
@@ -701,7 +701,7 @@ def boot(args):
         "interactive_com1_manager_session": args.session,
         "ps2_keyboard_session": args.session,
         "runtime_session": session_result,
-        "boot_process_contract": "root-orphan-v1",
+        "boot_process_contract": "pid1-start-v2",
         "boot_roots": boot_roots,
         "migration_contract": "foreground-v1",
         "migration": migration_result,
@@ -726,7 +726,7 @@ def boot(args):
                         else basic.verify_image(root,after,commit))
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
-        progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,
+        progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-start-v2",
                                        physical_oom_dir=destination,source_commit=commit)
         if progress["boot_roots"]!=boot_roots:
             raise RuntimeError("Basic SMP boot root replay differs")

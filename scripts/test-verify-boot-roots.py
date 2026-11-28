@@ -50,6 +50,41 @@ def transcript(cpus=(7,19),shutdown=True):
     return text
 
 
+class Pid1StartTests(unittest.TestCase):
+    def test_single_original_pid1_explicit_contract(self):
+        for cpus in ((7,),(7,19),(7,19,23,31),(7,19,23,31,41,47,53,59)):
+            historical=transcript(cpus[:2])
+            for complete in (False,True):
+                text=transcript(cpus,complete)
+                old=family(cpus[0],1,0x300000,0x400000,True)
+                text=text.replace(old,"AGENTOS USER PARK PID=0000000000000001 CR3=0000000000300000 STATUS=0000000000000000\n",1)
+                if len(cpus)==2:
+                    text=text.replace(family(cpus[1],4,0x400000,0x500000,False),"")
+                def verify(raw):
+                    return processes.verify(raw,cpus,ipc_staged=True,pid1_start_v2=True,require_shutdown=complete)
+                proof=verify(text)
+                self.assertEqual(proof["contract"],"pid1-start-v2")
+                self.assertEqual(proof["manager_pid"],1)
+                self.assertEqual(proof["bsp_cr3"],0x300000)
+                self.assertEqual(proof["shutdown_verified"],complete)
+                orphans.verify_absent(text)
+                with self.assertRaises(processes.VerificationError):
+                    processes.verify(text,cpus,ipc_staged=True,root_orphan_v1=True,require_shutdown=complete)
+                for bad in (text.replace("AGENTOS USER PARK","AGENTOS USER EXIT",1),
+                            text.replace("AGENTOS USER PARK",old+"AGENTOS USER PARK",1),
+                            text.replace("AGENTOS SHELL READY","AGENTOS ADOPTION TEST fake\nAGENTOS SHELL READY",1),
+                            text.replace("AGENTOS MANAGER SESSION START PID=0000000000000001","AGENTOS MANAGER SESSION START PID=0000000000000002",1)):
+                    with self.assertRaises(processes.VerificationError):
+                        verify(bad)
+                if complete:
+                    with self.assertRaises(processes.VerificationError):
+                        verify(text.replace("FRAMES=OK","FRAMES=LEAK"))
+                    with self.assertRaises(processes.VerificationError):
+                        verify(text.replace("AGENTOS USER EXIT PID=0000000000000001 CR3=0000000000300000","AGENTOS USER EXIT PID=0000000000000001 CR3=0000000000500000"))
+            with self.assertRaises(processes.VerificationError):
+                processes.verify(historical,cpus[:2],ipc_staged=True,pid1_start_v2=True,require_shutdown=True)
+
+
 class BootRootTests(unittest.TestCase):
     def verify(self,text,cpus=(7,19),shutdown=True):
         return processes.verify(text,cpus,ipc_staged=True,root_orphan_v1=True,require_shutdown=shutdown)

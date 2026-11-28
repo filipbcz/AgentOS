@@ -587,12 +587,12 @@ def scenario(args):
                             "Inconsistent TSC fleet diagnostics")
                     receipt["qualified_tsc_cpus"]=qualified
                 receipt["boot_roots"]=smoke.processes.verify(text,apics,ipc_staged=True,
-                    allow_ipc_workload=variant=="test",root_orphan_v1=True,require_shutdown=True)
-                receipt["boot_process_contract"]="root-orphan-v1"
+                    allow_ipc_workload=variant=="test",pid1_start_v2=True,require_shutdown=True)
+                receipt["boot_process_contract"]="pid1-start-v2"
                 if variant!="test":
                     smoke.supervisor.verify_absent(text)
                 # Staged proof is mandatory in the full runtime session below.
-                smoke.orphans.verify(text,args.cpus)
+                smoke.orphans.verify_absent(text)
                 if variant!="test":
                     smoke.cow.verify_absent(text)
                     smoke.demand.verify_absent(text)

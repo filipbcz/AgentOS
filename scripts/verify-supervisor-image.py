@@ -158,6 +158,7 @@ def cpio_entries(data):
 
 
 # Archive policy is selected explicitly, never inferred from a missing fixture.
+PID1_ONLY = "pid1-only-v2"
 STAGED_TRANSFER = "staged-transfer-v1"
 SHARED_TRANSFER = "shared-transfer-v1"
 TRANSFER_PATH = "data/transfer.bin"
@@ -165,8 +166,8 @@ TRANSFER_BYTES = bytes((i*73+i//251*19)%256 for i in range(8193))
 
 
 def verify_archive_contract(build, contract):
-    require(contract in (STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
-    if contract==STAGED_TRANSFER:
+    require(contract in (PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
+    if contract in (PID1_ONLY,STAGED_TRANSFER):
         require(build.get("initramfs_contract")==contract,"Missing current initramfs contract in provenance")
     else:
         # The original schema-1 receipts predate the explicit archive field.
@@ -181,10 +182,12 @@ def verify_transfer(entries):
 
 def verify_distribution(archive, *, contract=STAGED_TRANSFER):
     """Validate actual CPIO using the chosen version, not payload autodetection."""
-    require(contract in (STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
+    require(contract in (PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
     distribution=cpio_entries(archive)
     required={"stage","init","fault","shell","svc_ok","svc_fail","svc_hang",
-              "orphan_parent","manager","svc_alive","svc_flaky","data"}
+              "manager","svc_alive","svc_flaky","data"}
+    if contract!=PID1_ONLY:
+        required.add("orphan_parent")
     if contract==SHARED_TRANSFER:
         required.add(TRANSFER_PATH)
     else:
@@ -200,6 +203,9 @@ def verify_distribution(archive, *, contract=STAGED_TRANSFER):
     require(not any(marker in payload for _,payload in distribution.values()
                     for marker in (b"AGENTOS PIPE ",b"AGENTOS COW ",b"AGENTOS DEMAND ",b"AGENTOS ADOPTION TEST ",b"AGENTOS IPC ",b"AGENTOS MIGRATION",b"AGENTOS TEST FAULT ",b"AGENTOS TEST OOM ",b"AGENTOS TEST SMP SOAK ")),
             "Distribution contains historical or staged pipe/COW/demand/IPC/migration/syscall/fault workload code")
+    if contract==PID1_ONLY:
+        require(not any(b"AGENTOS ORPHAN " in payload for _,payload in distribution.values()),
+                "Historical orphan workload linked into ordinary distribution")
     if contract==SHARED_TRANSFER:
         verify_transfer(distribution)
     return distribution
@@ -218,7 +224,7 @@ def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe
                IPC_RUNNER:ipc_runner,IPC_SERVICE:ipc_service,MIGRATION_RUNNER:migration_runner,
                FAULT_RUNNER:fault_runner,FAULT_PROBE:fault_probe,
                OOM_RUNNER:oom_runner,OOM_PRESSURE:oom_pressure,OOM_SURVIVOR:oom_survivor}
-    extra_data={TRANSFER_PATH} if contract==STAGED_TRANSFER else set()
+    extra_data={TRANSFER_PATH} if contract in (PID1_ONLY,STAGED_TRANSFER) else set()
     require(set(staged)==set(distribution)|set(additions)|extra_data,
             "Staged archive must add exactly the separate test ELFs and required fixture")
     require(all(staged[name]==entry for name,entry in distribution.items()),
@@ -236,7 +242,7 @@ def command(work, *args):
                    env={**os.environ,"LC_ALL":"C","SOURCE_DATE_EPOCH":"0"})
 
 
-def reproduce(root, out, stage, write_maps):
+def reproduce(root, out, stage, write_maps, *, contract=STAGED_TRANSFER):
     """Rebuild both complete unsigned EFI files from the one archived loader
     object and the actual CPIOs. This verifies all link-time changes, not just
     selected instruction bytes. Recompile the common object from the pinned
@@ -258,7 +264,7 @@ def reproduce(root, out, stage, write_maps):
         # remaining modules. No acceptance workload object may enter this link.
         command(work,"gcc-13","-c",str(root/"user/init.S"),"-o","init-entry.o")
         init_objects=["init-entry.o"]
-        for name in ("orphans","service_manager"):
+        for name in (("service_manager",) if contract==PID1_ONLY else ("orphans","service_manager")):
             obj=name+".init.o"
             command(work,"gcc-13",*CFLAGS,"-c",str(root/"user"/(name+".c")),"-o",obj)
             init_objects.append(obj)
@@ -347,7 +353,7 @@ def reproduce(root, out, stage, write_maps):
             command(work,"sbverify","--cert","db.crt",str(image))
 
 
-def verify_identity(root=ROOT, *, write=False, contract=STAGED_TRANSFER):
+def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY):
     root=Path(root).resolve()
     out,stage=root/"build",root/"build/supervisor-staging"
     path=stage/"identity.json"
@@ -375,7 +381,7 @@ def verify_identity(root=ROOT, *, write=False, contract=STAGED_TRANSFER):
     for elf in (runner,pipe_runner,pipe_receiver,cow_runner,demand_runner,adoption_runner,ipc_runner,ipc_service,migration_runner,fault_runner,fault_probe,oom_runner,oom_pressure,oom_survivor):
         load(root,"verify-user-abi.py").verify(elf)
     oom_layout=load(root,"verify-oom-workload.py").verify_layout(oom_pressure)
-    reproduce(root,out,stage,write)
+    reproduce(root,out,stage,write,contract=contract)
 
     def describe(unsigned,signed,sections):
         return {"unsigned_sha256":digest(unsigned),"signed_sha256":digest(signed),
@@ -400,7 +406,7 @@ def verify_identity(root=ROOT, *, write=False, contract=STAGED_TRANSFER):
             "map_sha256":{v:sha(stage/(v+".map")) for v in ("control","test")},
             "control":describe(control_unsigned,control_signed,control),
             "test":describe(test_unsigned,test_signed,test)}
-    if contract==STAGED_TRANSFER:
+    if contract in (PID1_ONLY,STAGED_TRANSFER):
         result["initramfs_contract"]=contract
         result["transfer_fixture"]={"path":TRANSFER_PATH,"size":len(TRANSFER_BYTES),"sha256":digest(TRANSFER_BYTES)}
     require(result["control"]["signed_sha256"]!=result["test"]["signed_sha256"],"Expected distinct signed images")
@@ -411,7 +417,7 @@ def verify_identity(root=ROOT, *, write=False, contract=STAGED_TRANSFER):
     return result
 
 
-def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=STAGED_TRANSFER, adoption_contract="pid1-coverage-v2"):
+def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONLY, adoption_contract="pid1-coverage-v2"):
     require(not guest_oom or not no_hpet,"OOM pair requires HPET")
     root=Path(root).resolve()
     clock_suffix="-no-hpet" if no_hpet else ""
@@ -454,13 +460,16 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=STAGED_T
         text=log.decode("ascii",errors="replace")
         try:
             boot_roots=processes.verify(text,session.bootCpuRoster(log,cpus),ipc_staged=True,
-                                        allow_ipc_workload=variant=="test",root_orphan_v1=True,
+                                        allow_ipc_workload=variant=="test",root_orphan_v1=contract!=PID1_ONLY,pid1_start_v2=contract==PID1_ONLY,
                                         require_shutdown=True)
-            orphans.verify(text,cpus)
+            if contract==PID1_ONLY:
+                orphans.verify_absent(text)
+            else:
+                orphans.verify(text,cpus)
             manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test")
         except (processes.VerificationError,orphans.VerificationError,manager.VerificationError) as error:
             raise VerificationError("Invalid boot root/orphan evidence: "+str(error)) from error
-        require(receipt.get("boot_process_contract")=="root-orphan-v1" and
+        require(receipt.get("boot_process_contract")==("pid1-start-v2" if contract==PID1_ONLY else "root-orphan-v1") and
                 receipt.get("boot_roots")==boot_roots,"Missing explicitly verified boot root/orphan contract: "+variant)
         result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,aAdoptionContract=adoption_contract)
         require(receipt.get("migration_contract")=="foreground-v1" and receipt.get("migration")==result["runtime_migration"],
@@ -503,7 +512,7 @@ def main():
     mode.add_argument("--cpus",type=int,choices=(1,2))
     parser.add_argument("--no-hpet",action="store_true")
     parser.add_argument("--guest-oom",action="store_true")
-    parser.add_argument("--archive-contract",choices=(STAGED_TRANSFER,SHARED_TRANSFER),default=STAGED_TRANSFER,
+    parser.add_argument("--archive-contract",choices=(PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),default=PID1_ONLY,
                         help="Select shared-transfer-v1 only for original historical archives")
     parser.add_argument("--adoption-contract",choices=("pid1-adoption-v1","pid1-coverage-v2"),default="pid1-coverage-v2")
     args=parser.parse_args()

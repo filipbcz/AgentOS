@@ -61,12 +61,12 @@ python3 "$root/scripts/verify-trap-return.py" kernel.elf
 # Preserve the exact linked ELF for symbolization of a real guest fault.
 cp kernel.elf "$out/kernel.elf"
 printf 'AgentOS stage 1\n' > stage
-for app in init fault shell svc_ok svc_fail svc_hang orphan_parent manager svc_alive svc_flaky; do
+for app in init fault shell svc_ok svc_fail svc_hang manager svc_alive svc_flaky; do
     entry="$app"
     if [[ "$app" == svc_alive || "$app" == svc_flaky ]]; then entry=svc_worker; fi
     gcc-13 -c "$root/user/$entry.S" -o user.o
     objects=(user.o)
-    case "$app" in init) sources=(orphans service_manager);; shell) sources=(shell service_client);; manager) sources=(service_manager);; svc_alive|svc_flaky) sources=(svc_worker);; *) sources=();; esac
+    case "$app" in init) sources=(service_manager);; shell) sources=(shell service_client);; manager) sources=(service_manager);; svc_alive|svc_flaky) sources=(svc_worker);; *) sources=();; esac
     for src in "${sources[@]}"; do
         defines=()
         if [[ "$app" == svc_flaky ]]; then defines=(-DAGENTOS_FLAKY); fi
@@ -77,7 +77,7 @@ for app in init fault shell svc_ok svc_fail svc_hang orphan_parent manager svc_a
     ld --build-id=none -z noexecstack -s -T "$root/user/user.ld" -o "$app" "${objects[@]}"
     python3 "$root/scripts/verify-user-abi.py" "$app"
 done
-files=(stage init fault shell svc_ok svc_fail svc_hang orphan_parent manager svc_alive svc_flaky data)
+files=(stage init fault shell svc_ok svc_fail svc_hang manager svc_alive svc_flaky data)
 touch -d @0 "${files[@]}"
 printf '%s\n' "${files[@]}" | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
 python3 "$root/scripts/verify-supervisor-image.py" --distribution-archive initramfs.cpio
@@ -130,7 +130,7 @@ receipt = {
     "rustc_version": run("/usr/bin/rustc", "--version"),
     "gcc_version": run("gcc-13", "-dumpfullversion"),
     "initramfs_sha256": digest(initrd),
-    "initramfs_contract": "staged-transfer-v1",
+    "initramfs_contract": "pid1-only-v2",
     "artifacts": {
         name: digest(out / name)
         for name in ("agentos.unsigned.efi", "agentos.efi", "db.cer", "db.esl")

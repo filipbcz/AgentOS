@@ -156,7 +156,7 @@ printf 'Testing actual managed service worker timer readiness, IPC handshake and
     "$pRoot/scripts/tests/migration-host.c" -o "$pOut/migration-tests"
 "$pOut/migration-tests"
 
-printf 'Testing actual orphan program and failure injection with %s\n' "$pCc"
+printf 'Replaying historical orphan client failure injection with %s\n' "$pCc"
 "$pCc" -std=c11 -O2 -Wall -Wextra -Werror -fno-stack-protector \
     "$pRoot/scripts/tests/orphans-host.c" -o "$pOut/orphans-tests"
 "$pOut/orphans-tests"
@@ -248,14 +248,14 @@ printf 'Compiling and linking the kernel with %s and %s\n' "$pRustc" "$pCc"
 "$pOut/kernel-elf-tests" "$pOut/kernel-xhci.elf"
 "$pPython" "$pRoot/scripts/verify-trap-return.py" "$pOut/kernel-xhci.elf"
 
-for pApp in init fault shell svc_ok svc_fail svc_hang orphan_parent manager svc_alive svc_flaky; do
+for pApp in init fault shell svc_ok svc_fail svc_hang manager svc_alive svc_flaky; do
     printf 'Compiling and linking user program %s\n' "$pApp"
     pEntry="$pApp"
     if [[ "$pApp" == svc_alive || "$pApp" == svc_flaky ]]; then pEntry=svc_worker; fi
     "$pCc" -c "$pRoot/user/$pEntry.S" -o "$pOut/$pApp-entry.o"
     pObjects=("$pOut/$pApp-entry.o")
     case "$pApp" in
-        init) pSources=(orphans service_manager);;
+        init) pSources=(service_manager);;
         shell) pSources=(shell service_client);;
         manager) pSources=(service_manager);;
         svc_alive|svc_flaky) pSources=(svc_worker);;

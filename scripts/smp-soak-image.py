@@ -65,7 +65,7 @@ def verify_contents(control,staged,kernel,archive,stage_archive,elf,*,contract=i
                 "Missing separate native adoption client")
     return {n:{"size":len(p),"sha256":digest(p)} for n,(_,p) in sorted(original.items())}
 
-def verify_image(root,efi,commit,*,contract=images.STAGED_TRANSFER,adoption=False):
+def verify_image(root,efi,commit,*,contract=images.PID1_ONLY,adoption=False):
     root=Path(root)
     out=root/"build"
     stage=out/DIRECTORY
@@ -100,7 +100,7 @@ def build(root=ROOT):
     stage=out/DIRECTORY
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=root,text=True).strip()
     provenance=evidence.verify_build(root,commit)
-    images.verify_archive_contract(provenance,images.STAGED_TRANSFER)
+    images.verify_archive_contract(provenance,images.PID1_ONLY)
     require(provenance.get("profile")=="default" and not subprocess.check_output(
         ["git","status","--porcelain","--untracked-files=normal"],cwd=root),
         "SMP staging needs the clean ordinary build")
@@ -136,7 +136,7 @@ def build(root=ROOT):
             shutil.copyfile(work/name,stage/name)
         shutil.copyfile(out/"kernel.elf",work/"kernel.elf")
         archive=(out/"initramfs.cpio").read_bytes()
-        test_archive=append_client(archive,elf,adoption=adoption_elf)
+        test_archive=append_client(archive,elf,contract=images.PID1_ONLY,adoption=adoption_elf)
         (stage/"test.cpio").write_bytes(test_archive)
         for name,cpio in (("control.relinked",archive),("test.unsigned",test_archive)):
             (work/"initramfs.cpio").write_bytes(cpio)

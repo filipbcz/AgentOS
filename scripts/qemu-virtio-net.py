@@ -71,9 +71,9 @@ def verify_kernel(data, cpus, *, physical_oom_dir, source_commit):
     apics = re.findall(r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) "
                        r"TIMER-WAKES=0000000000000003\r?$",text)
     require(len(apics)==cpus and len(set(apics))==cpus,"Missing real per-CPU timer evidence")
-    smoke.processes.verify(text,[int(x,16) for x in apics],ipc_staged=True,root_orphan_v1=True)
+    smoke.processes.verify(text,[int(x,16) for x in apics],ipc_staged=True,pid1_start_v2=True)
     smoke.supervisor.verify_absent(text)
-    smoke.orphans.verify(text,cpus)
+    smoke.orphans.verify_absent(text)
     smoke.cow.verify_absent(text)
     smoke.demand.verify_absent(text)
     smoke.migration.verify_boot(text)

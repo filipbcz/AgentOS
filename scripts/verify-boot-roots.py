@@ -142,3 +142,73 @@ def verify(text, apic_ids, require, *, require_shutdown=False):
     return {"contract":"root-orphan-v1","bsp_apic":bsp,"bsp_cr3":bsp_cr3,
             "manager_pid":1,"shell_pid":int(shell[1],16),"families":families,
             "shutdown_verified":bool(stops)}
+
+
+def verify_pid1(text, apic_ids, require, *, require_shutdown=False):
+    """The ordinary boot has a single BSP PID1 and no synthetic root family.
+    Keep actual CPU roster, park/resume CR3 and frame-clean shutdown proof.
+    Cross-CPU adoption has its own explicit authenticated foreground contract.
+    """
+    lines=text.splitlines()
+    expected=set(apic_ids)
+    require(expected and len(expected)==len(apic_ids),"Invalid expected CPU roster")
+    def unique(prefix,pattern):
+        rows=[(i,pattern.fullmatch(line)) for i,line in enumerate(lines) if line.startswith(prefix)]
+        require(len(rows)==1 and rows[0][1] is not None,"Missing, malformed or repeated "+prefix)
+        return rows[0]
+    start,manager=unique("AGENTOS MANAGER SESSION START",MANAGER)
+    begin_at,begin=unique("AGENTOS MANAGER BEGIN",MANAGER_BEGIN)
+    shell_at,shell=unique("AGENTOS SHELL START",SHELL)
+    ready_at,_=unique("AGENTOS SHELL READY",re.compile("AGENTOS SHELL READY"))
+    park_at,park=unique("AGENTOS USER PARK",PARK)
+    root,cr3,status=(int(v,16) for v in park.groups())
+    shell_pid=int(shell[1],16)
+    require(root==int(manager[1],16)==int(begin[1],16)==1 and shell_pid>root and
+            cr3>0 and cr3%4096==0 and status==0 and park_at<start<begin_at<shell_at<ready_at,
+            "Invalid PID1 initialization, original CR3 or shell readiness")
+    roster=[]
+    for i,line in enumerate(lines):
+        if line.startswith("AGENTOS TASK "):
+            match=TASK.fullmatch(line)
+            require(match is not None and i<park_at,"Invalid or late actual CPU roster")
+            roster.append((match[1],int(match[2],16)))
+        if i<start and line.startswith("AGENTOS USER "):
+            require(i==park_at,"Unexpected boot process besides original PID1")
+    require(len(roster)==len(expected) and {cpu for _,cpu in roster}==expected and
+            sum(kind=="BSP" for kind,_ in roster)==1,"Missing or repeated actual BSP/AP roster")
+    require(not any(marker in text for marker in ("AGENTOS ORPHAN ","AGENTOS PROCESS ","AGENTOS USER SURVIVED")),
+            "Historical boot family or fault evidence leaked into current boot")
+    require(not any(any(marker in line for marker in (
+        "AGENTOS USER FAULT","AGENTOS SUPERVISOR","AGENTOS SERVICE ","AGENTOS TEST ",
+        "AGENTOS PIPE ","AGENTOS IPC TEST ","AGENTOS COW ","AGENTOS DEMAND ","AGENTOS ADOPTION TEST "))
+        for line in lines[:ready_at+1]),"Acceptance workload executed before ordinary shell readiness")
+    # Correlate all root and shell exits, not merely the last matching line.
+    root_exits=[]
+    shell_exits=[]
+    stops=[]
+    for i,line in enumerate(lines[start+1:],start+1):
+        if line.startswith("AGENTOS MANAGER SESSION STOP"):
+            match=STOP.fullmatch(line)
+            require(match is not None and int(match[1],16)==1,"Wrong manager stop or frame restoration")
+            stops.append(i)
+        if line.startswith(("AGENTOS USER EXIT ","AGENTOS USER FAULT ","AGENTOS USER KILL ")):
+            match=USER_PID.match(line)
+            require(match is not None,"Malformed runtime process identity")
+            pid=int(match[1],16)
+            require(pid>0,"Invalid runtime process identity")
+            if pid==root or pid==shell_pid:
+                match=EXIT.fullmatch(line)
+                require(match is not None and int(match[3],16)==0,"PID1 or shell did not exit normally")
+                space=int(match[2],16)
+                if pid==root:
+                    require(space==cr3,"PID1 did not exit from its parked CR3")
+                    root_exits.append(i)
+                else:
+                    require(space>0 and space%4096==0 and space!=cr3,"Shell did not have a private CR3")
+                    shell_exits.append(i)
+    require((not require_shutdown and not root_exits and not shell_exits and not stops) or
+            (len(root_exits)==len(shell_exits)==len(stops)==1 and ready_at<shell_exits[0]<root_exits[0]<stops[0]),
+            "Missing, repeated or unordered PID1 shutdown")
+    return {"contract":"pid1-start-v2","bsp_apic":next(cpu for kind,cpu in roster if kind=="BSP"),
+            "bsp_cr3":cr3,"manager_pid":root,"shell_pid":shell_pid,
+            "shutdown_verified":bool(stops)}

@@ -85,7 +85,7 @@ def capture_cpus(qmp,cpus,kvm):
     qmp_ids(result,cpus)
     return result
 
-def verify_image(root,efi,commit,*,contract="staged-transfer-v1"):
+def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
     root=Path(root)
     out=root/"build"
     evidence=load("verify-vm-evidence.py")
@@ -100,7 +100,7 @@ def verify_image(root,efi,commit,*,contract="staged-transfer-v1"):
     require(kernel==(out/"kernel.elf").read_bytes() and cpio==(out/"initramfs.cpio").read_bytes(),
             "Actual signed payload differs from build")
     entries=images.verify_distribution(cpio,contract=contract)
-    require(len(entries)==(13 if contract==images.SHARED_TRANSFER else 12),"Unexpected distribution entries")
+    require(len(entries)==(13 if contract==images.SHARED_TRANSFER else 11 if contract==images.PID1_ONLY else 12),"Unexpected distribution entries")
     require(hashlib.sha256(cpio).hexdigest()==build["initramfs_sha256"],"Wrong initramfs provenance")
     # Use the exact public certificate covered by the build provenance.
     cert=Path(efi).parent/"verified-db.pem"
@@ -111,7 +111,8 @@ def verify_image(root,efi,commit,*,contract="staged-transfer-v1"):
             "kernel_sha256":hashlib.sha256(kernel).hexdigest(),"initramfs_sha256":build["initramfs_sha256"],
             "db_cer_sha256":build["artifacts"]["db.cer"],"entries":sorted(entries),"signature_verified":True}
 
-def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False):
+def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1"):
+    require(boot_contract in ("root-orphan-v1","pid1-start-v2"),"Unknown explicit boot contract")
     expected=qmp_ids(qmp,cpus)
     lines=text.splitlines()
     def records(prefix,pattern):
@@ -177,9 +178,13 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
             "Incomplete actual per-CPU scheduler work")
     idle_at,(hz,)=one("AGENTOS IDLE BEGIN",IDLE_BEGIN)
     require(users<idle_at<ready and hz>0,"Invalid boot idle boundary")
-    checks=records("AGENTOS PROCESS OK ",re.compile(r"AGENTOS PROCESS OK APIC="+HEX+r" PARENT="+HEX))
-    require(len(checks)==cpus and {int(m[1],16) for _,m in checks}==expected and
-            all(users<i<idle_at for i,_ in checks),"Missing per-CPU process completion")
+    if boot_contract=="pid1-start-v2":
+        park_at,_=one("AGENTOS USER PARK",re.compile(r"AGENTOS USER PARK PID=("+HEX+r") CR3=("+HEX+r") STATUS=("+HEX+r")"))
+        require(users<park_at<idle_at,"Missing single PID1 boot handoff")
+    else:
+        checks=records("AGENTOS PROCESS OK ",re.compile(r"AGENTOS PROCESS OK APIC="+HEX+r" PARENT="+HEX))
+        require(len(checks)==cpus and {int(m[1],16) for _,m in checks}==expected and
+                all(users<i<idle_at for i,_ in checks),"Missing per-CPU process completion")
     manager=unique("AGENTOS MANAGER SESSION START PID=0000000000000001")
     idle_seen=set()
     for i,m in records("AGENTOS IDLE APIC=",IDLE):
@@ -192,10 +197,17 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
     # Reuse, do not dilute, the original root/orphan lifecycle and CR3 gate.
     processes=load("verify-processes.py")
     orphans=load("verify-orphans.py")
-    roots=processes.verify(text,sorted(expected),ipc_staged=True,root_orphan_v1=True,require_shutdown=True)
-    require(orphans.verify(text,cpus,basic_smp=True)==cpus,"Incomplete orphan families")
-    require(roots["shutdown_verified"] and roots["manager_pid"]==1 and
-            all(by_cpu[f["apic"]]["role"]==("BSP" if f["terminal"]=="park" else "AP") for f in roots["families"]),
-            "Boot root role mismatch or incomplete shutdown")
+    current=boot_contract=="pid1-start-v2"
+    roots=processes.verify(text,sorted(expected),ipc_staged=True,root_orphan_v1=not current,
+                           pid1_start_v2=current,require_shutdown=True)
+    if current:
+        orphans.verify_absent(text)
+        require(roots["shutdown_verified"] and roots["manager_pid"]==1 and
+                by_cpu[roots["bsp_apic"]]["role"]=="BSP","Invalid PID1 handoff or incomplete shutdown")
+    else:
+        require(orphans.verify(text,cpus,basic_smp=True)==cpus,"Incomplete historical orphan families")
+        require(roots["shutdown_verified"] and roots["manager_pid"]==1 and
+                all(by_cpu[f["apic"]]["role"]==("BSP" if f["terminal"]=="park" else "AP") for f in roots["families"]),
+                "Boot root role mismatch or incomplete shutdown")
     return {"cpus":[{"apic":cpu,**by_cpu[cpu]} for cpu in sorted(expected)],
             "boot_roots":roots,"frame_accounting":frame_accounting,"final_shutdown":True}

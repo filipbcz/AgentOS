@@ -25,10 +25,10 @@ const WAKEUPS: u32 = 3;
 const AP_INITIALIZED: u32 = 1;
 const BOOT_QUEUE_HANDED_OFF: u32 = 2;
 const AP_FAILED: u32 = 3;
-const PROCESS_PHASE: u32 = 2;
+const QUEUE_RETURN_PHASE: u32 = 2;
 const IDLE_PHASE: u32 = 3;
 const IDLE_FINISHED: u32 = 5;
-const PROCESSES_FINISHED: u32 = 6;
+const QUEUE_RETURNED: u32 = 6;
 const RUNTIME_PHASE: u32 = 4;
 const RESCHEDULE: u32 = 0xe3;
 const EMPTY_CPU: AtomicUsize = AtomicUsize::new(0);
@@ -475,7 +475,7 @@ impl Cpu {
         self.apic.write(0x380, 0);
     }
 
-    /// Transfer the boot queue to the BSP until PROCESS_PHASE is published.
+    /// Transfer the boot queue to the BSP until QUEUE_RETURN_PHASE is published.
     /// Called on this AP's original startup stack, after schedule returns
     /// through wait_for_irq's CLI and the restore path acknowledges retirement.
     unsafe fn handoffBootQueue(&self) -> Result<(), Error> {
@@ -498,7 +498,7 @@ impl Cpu {
         self.complete.store(BOOT_QUEUE_HANDED_OFF, Ordering::Release);
         // No access to the queue (including IRQ-driven access) until the BSP
         // has finished its raw accesses and publishes the next phase.
-        while self.phase.load(Ordering::Acquire) < PROCESS_PHASE { spin_loop(); }
+        while self.phase.load(Ordering::Acquire) < QUEUE_RETURN_PHASE { spin_loop(); }
         Ok(())
     }
 
@@ -694,42 +694,25 @@ impl Cpu {
     }
 
     #[allow(non_snake_case)]
-    unsafe fn process_test(&self) -> Result<(), Error> {
-        // BSP's first process is the actual numeric PID 1, retained through
-        // the boot tests; AP tests still use independent finite sessions.
-        let bsp_root = self.descriptors.is_none();
-        let baseline = self.shared_frames.with(|f| f.snapshot()).ok_or(b"process snapshot" as Error)?;
+    unsafe fn start_init(&self) -> Result<(), Error> {
+        if self.descriptors.is_some() { return Err(b"init must start on BSP"); }
+        let baseline = self.shared_frames.with(|f| f.snapshot()).ok_or(b"PID1 snapshot" as Error)?;
         let pid = self.shared_frames.with(|f| (*self.queue.get()).spawn_process(f, self.programs, b"init", 0, 0))
             .map_err(|_| b"user init ELF" as Error)?;
-        let resident = if bsp_root {
-            Some(self.shared_frames.with(|f| f.snapshot()).ok_or(b"PID1 test snapshot" as Error)?)
-        } else { None };
+        let mut resident = self.shared_frames.with(|f| f.snapshot()).ok_or(b"PID1 resident snapshot" as Error)?;
         self.schedule();
         let ok = self.shared_frames.with(|f| {
             let q = &mut *self.queue.get();
-            if let Some(mut resident) = resident {
-                let valid = pid == 1 && q.parked_root() == Some(pid) &&
-                    q.child_after(f, pid, 0) == Err(-10) &&
-                    // Lazy spawn had no private user tables/data yet. Account
-                    // only the exact frames now reachable from the retained
-                    // PID1 space; every unrelated allocation/free still fails.
-                    q.parkedSpace().map_or(false, |pSpace| pSpace.visitResidentFrames(
-                        |pAddress| resident.includeAllocatedFrame(f, pAddress))) && resident.matches(f);
-                resident.release(f);
-                if valid { (*self.boot_baseline.get()).replace(baseline); }
-                else { baseline.release(f); }
-                valid && f.probe()
-            } else {
-                let result = q.collect(f, 0, pid);
-                q.reap(f);
-                let matched = baseline.matches(f);
-                baseline.release(f);
-                result == Ok(0) && matched && f.probe()
-            }
+            let valid = pid == 1 && q.parked_root() == Some(pid) &&
+                q.child_after(f, pid, 0) == Err(-10) &&
+                q.parkedSpace().map_or(false, |pSpace| pSpace.visitResidentFrames(
+                    |pAddress| resident.includeAllocatedFrame(f, pAddress))) && resident.matches(f);
+            resident.release(f);
+            if valid { (*self.boot_baseline.get()).replace(baseline); }
+            else { baseline.release(f); }
+            valid && f.probe()
         });
-        if !ok { return Err(b"user process result or frame leak"); }
-        serial(b"AGENTOS PROCESS OK APIC="); hex(self.expected_id as u64);
-        serial(b" PARENT="); hex(pid as u64); serial(b"\r\n");
+        if !ok { return Err(b"PID1 handoff or frame leak"); }
         Ok(())
     }
 
@@ -1293,11 +1276,7 @@ unsafe extern "C" fn ap_main(cpu: &'static Cpu) -> ! {
                 cpu.complete.store(AP_FAILED, Ordering::Release);
                 serial(b"SMP FAILED: "); serial(reason); serial(b"\r\n"); halt();
             }
-            if let Err(reason) = cpu.process_test() {
-                serial(b"SMP FAILED: "); serial(reason); serial(b"\r\n");
-                cpu.complete.store(AP_FAILED, Ordering::Release); halt();
-            }
-            cpu.complete.store(PROCESSES_FINISHED, Ordering::Release);
+            cpu.complete.store(QUEUE_RETURNED, Ordering::Release);
             while cpu.phase.load(Ordering::Acquire) < IDLE_PHASE { spin_loop(); }
             match cpu.measure_idle() {
                 Ok(()) => {
@@ -1479,7 +1458,7 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     gStartupReady.store(true, Ordering::Release);
     boot_cpu.schedule();
     // Acquire every AP queue independently of what the BSP will do with it.
-    // Ownership remains with the BSP until PROCESS_PHASE below.
+    // Ownership remains with the BSP until QUEUE_RETURN_PHASE below.
     for cpu in cpus.iter().flatten().filter(|cpu| cpu.expected_id != bsp) {
         cpu.acquireBootQueue()?;
     }
@@ -1503,18 +1482,18 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
         for cpu in cpus.iter().flatten() { (*cpu.queue.get()).reap(f); }
     });
     log.event(1, b"STARTING USER PROCESSES");
-    boot_cpu.process_test()?;
+    boot_cpu.start_init()?;
     for cpu in cpus.iter().flatten().filter(|c| c.expected_id != bsp) {
-        cpu.phase.store(PROCESS_PHASE, Ordering::Release);
+        cpu.phase.store(QUEUE_RETURN_PHASE, Ordering::Release);
         while cpu.complete.load(Ordering::Acquire) == BOOT_QUEUE_HANDED_OFF { let _ = crate::system_clock::millis(); spin_loop(); }
-        if cpu.complete.load(Ordering::Acquire) != PROCESSES_FINISHED { return Err(b"AP user processes"); }
+        if cpu.complete.load(Ordering::Acquire) != QUEUE_RETURNED { return Err(b"AP boot queue return"); }
     }
     serial(b"AGENTOS IDLE BEGIN TSC-HZ="); hex(tsc_hz); serial(b"\r\n");
     for cpu in cpus.iter().flatten() { cpu.phase.store(IDLE_PHASE, Ordering::Release); }
     boot_cpu.measure_idle()?;
     for cpu in cpus.iter().flatten() {
         if cpu.expected_id != bsp {
-            while cpu.complete.load(Ordering::Acquire) == PROCESSES_FINISHED { let _ = crate::system_clock::millis(); spin_loop(); }
+            while cpu.complete.load(Ordering::Acquire) == QUEUE_RETURNED { let _ = crate::system_clock::millis(); spin_loop(); }
             if cpu.complete.load(Ordering::Acquire) != IDLE_FINISHED { return Err(b"AP idle sample"); }
         }
         let sample = &*cpu.idle.get();

@@ -57,6 +57,24 @@ class BasicSmpTests(unittest.TestCase):
             with self.assertRaises(roots.orphans.VerificationError):
                 roots.orphans.verify(log,cpus)
 
+    def test_single_pid1_keeps_independent_per_cpu_progress(self):
+        for cpus in (4,8):
+            old,qmp=records(cpus)
+            first=old.index("AGENTOS ORPHAN BEGIN")
+            end=old.index("AGENTOS IDLE BEGIN")
+            log=old[:first]+"AGENTOS USER PARK PID=0000000000000001 CR3=0000000000400000 STATUS=0000000000000000\n"+old[end:]
+            flags=dict(historical_boot_oom=True,boot_contract="pid1-start-v2")
+            proof=basic.verify_progress(log,cpus,qmp,**flags)
+            self.assertEqual(proof["boot_roots"]["contract"],"pid1-start-v2")
+            self.assertEqual({c["apic"] for c in proof["cpus"]},basic.qmp_ids(qmp,cpus))
+            for bad in (old,log.replace("AGENTOS USER PARK","AGENTOS USER EXIT",1),
+                        log.replace("PAGES=0000000000001000","PAGES=0000000000000000",1),
+                        log.replace("TIMERS=0000000000000001","TIMERS=0000000000000000",1)):
+                with self.assertRaises(ValueError):
+                    basic.verify_progress(bad,cpus,qmp,**flags)
+            with self.assertRaises(ValueError):
+                basic.verify_progress(log,cpus,qmp,historical_boot_oom=True)
+
     def test_missing_duplicate_and_invalid_progress(self):
         for cpus in (4,8):
             log,qmp=records(cpus)

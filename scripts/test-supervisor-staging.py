@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import re
 import unittest
 
 sys.dont_write_bytecode = True
@@ -136,6 +137,21 @@ class ImageTests(unittest.TestCase):
                 images.verify_distribution(archive([*ordinary,(name,images.TRANSFER_BYTES)]))
         with self.assertRaises(images.VerificationError):
             self.check(self.control,self.staged,contract=current)
+
+    def test_pid1_only_archive_and_staged_pair(self):
+        ordinary=[entry for entry in self.entries[:-1] if entry[0]!="orphan_parent"]
+        control=archive(ordinary)
+        stage=archive([*ordinary,self.entries[-1],*self.additions])
+        current=images.PID1_ONLY
+        images.verify_archive_contract({"schema":1,"initramfs_contract":current},current)
+        self.assertEqual(set(images.verify_distribution(control,contract=current)),{n for n,_ in ordinary})
+        self.assertEqual(set(self.check(control,stage,contract=current)),{n for n,_ in ordinary})
+        for a,contract in ((archive(self.entries[:-1]),current),(control,images.STAGED_TRANSFER),
+                           (archive([*ordinary,("orphan_parent",b"legacy")]),current),
+                           (archive([*ordinary,("adoption-runner",b"staged")]),current),
+                           (archive([(n,b"AGENTOS ORPHAN BEGIN" if n=="init" else b) for n,b in ordinary]),current)):
+            with self.assertRaises(images.VerificationError):
+                images.verify_distribution(a,contract=contract)
 
     def test_explicit_archive_provenance_contract(self):
         current=images.STAGED_TRANSFER

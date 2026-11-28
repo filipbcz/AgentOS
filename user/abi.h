@@ -96,8 +96,8 @@
  * Peer closure returns -32. No message is consumed/committed on failure.
  */
 
-/* SYS_BOOT_PAUSE(): only the original BSP PID 1, after collecting all
- * boot-test descendants, may park for the trusted-terminal handoff.
+/* SYS_BOOT_PAUSE(): only the original BSP PID 1, with no children,
+ * may park for the trusted-terminal handoff.
  * Resumption returns to the SAME process, with no PID reuse. */
 /* SYS_WAIT_EVENTS_UNTIL(fd_mask, boot_epoch_deadline_ms, 0): atomically
  * validates watched IPC descriptors, sleeps without userspace polling and
