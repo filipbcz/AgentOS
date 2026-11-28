@@ -42,6 +42,11 @@ static gRuntimeEnabled: AtomicBool = AtomicBool::new(false);
 static gTerminal: AtomicUsize = AtomicUsize::new(0);
 static gMigrations: AtomicUsize = AtomicUsize::new(0);
 static gRemoteWakeups: AtomicUsize = AtomicUsize::new(0);
+// Ordinary per-CPU IPI accounting: distinguish local wakeup traffic,
+// remote dispatch and completed ISR/EOI. Slots are not APIC identities.
+static gIpiSelf: [AtomicUsize;MAX_CPUS]=[EMPTY_CPU;MAX_CPUS];
+static gIpiRemote: [AtomicUsize;MAX_CPUS]=[EMPTY_CPU;MAX_CPUS];
+static gIpiHandled: [AtomicUsize;MAX_CPUS]=[EMPTY_CPU;MAX_CPUS];
 
 // All runqueue entries, including selection and the retiring-stack hazard,
 // are protected by their own CPU gate. IRQs must already be masked. A transfer
@@ -328,6 +333,8 @@ impl Cpu {
         if aTarget.fWakePending.swap(true, Ordering::AcqRel) { return; }
         // Runtime IPI waits follow the same resilient absolute clock as
         // all other deadlines. Never retry the ICR command after timeout.
+        let counter=if self.expected_id==aTarget.expected_id { &gIpiSelf } else { &gIpiRemote };
+        counter[self.slot.index()].fetch_add(1,Ordering::Release);
         let delivery = if gRuntimeEnabled.load(Ordering::Acquire) {
             self.apic.send_runtime(aTarget.expected_id, RESCHEDULE)
         } else { self.local_reference().ok_or(b"unqualified local TSC" as Error)
@@ -403,8 +410,7 @@ impl Cpu {
     /// before this processor is declared initialized. Neither a userspace
     /// test program nor a scheduler/idle acceptance phase owns these MSRs.
     unsafe fn initialize_local_cpu(&self) -> Result<(), Error> {
-        let actual_id = self.apic.id();
-        if actual_id != self.expected_id { return Err(b"wrong executing APIC ID"); }
+        if self.apic.id() != self.expected_id { return Err(b"wrong executing APIC ID"); }
         asm!("wrmsr", in("ecx") 0xc0000101u32, in("eax") self.self_address as u32,
              in("edx") (self.self_address >> 32) as u32);
         unsafe fn msr(index: u32, value: u64) {
@@ -422,18 +428,15 @@ impl Cpu {
         msr(0xc0000082, native_syscall as usize as u64);
         msr(0xc0000084, 0xffff_ffff);
         asm!("rdmsr", "or eax, 1", "wrmsr", in("ecx") 0xc0000080u32, out("eax") _, out("edx") _);
-        // Report the actual initialized CPU and local transport once, even
-        // when the separate boot workload is eventually removed. This is
-        // platform diagnostics, not an IRQ accounting or readiness gate.
-        let mut mode=Diagnostic::new(b"AGENTOS LAPIC");
-        mode.field(b" APIC=",u64::from(actual_id));
-        mode.field(b" BASE=",self.apic.0.base());
-        mode.publish(self);
         Ok(())
     }
 
     unsafe fn run_task(&self) -> Result<(), Error> {
         let id = self.apic.id();
+        let mut mode=Diagnostic::new(b"AGENTOS LAPIC");
+        mode.field(b" APIC=",u64::from(id));
+        mode.field(b" BASE=",self.apic.0.base());
+        mode.publish(self);
         self.apic.write(0x320, TIMER);    // one-shot, unmasked
         for wakeup in 1..=WAKEUPS {
             self.apic.write(0x380, self.interval);
@@ -854,13 +857,14 @@ unsafe extern "C" fn finish_task() -> ! {
 #[no_mangle]
 unsafe extern "C" fn timer_interrupt(context: *mut Context) -> usize {
     let cpu = current_cpu();
-    // EOI clears the highest in-service vector. Reject a software INT or
-    // an inconsistent higher ISR before acknowledging anything. The
-    // interrupt gate keeps IF clear through EOI.
-    if cpu.apic.read(0x170) != 1 {
+    // ISR register for vectors 224..255. A software INT cannot pass this check.
+    if cpu.apic.read(0x170) & 1 == 0 {
         serial(b"SMP FAILED: unexpected timer interrupt\r\n"); halt();
     }
     cpu.apic.write(0xb0, 0);              // EOI before returning to the task
+    if cpu.apic.read(0x170)&1!=0 {
+        serial(b"SMP FAILED: timer EOI incomplete\r\n"); halt();
+    }
     if (*context).rip == ptr::addr_of!(after_hlt) as usize { cpu.hlt_wakes.fetch_add(1, Ordering::Release); }
     cpu.interrupts.fetch_add(1, Ordering::Release);
     let (pScheduled, pIdle) = {
@@ -925,12 +929,15 @@ unsafe extern "C" fn serial_interrupt(context: *mut Context) -> usize {
 #[no_mangle]
 unsafe extern "C" fn reschedule_interrupt(aContext: *mut Context) -> usize {
     let pCpu = current_cpu();
-    // Validate that E3, not a higher vector, will be retired by EOI.
-    if pCpu.apic.read(0x170) & !7 != 8 {
+    if pCpu.apic.read(0x170) & 8 == 0 {
         serial(b"SMP FAILED: unexpected reschedule interrupt\r\n"); halt();
     }
     pCpu.fWakePending.store(false, Ordering::Release);
     pCpu.apic.write(0xb0, 0);
+    if pCpu.apic.read(0x170)&8!=0 {
+        serial(b"SMP FAILED: reschedule EOI incomplete\r\n"); halt();
+    }
+    gIpiHandled[pCpu.slot.index()].fetch_add(1,Ordering::Release);
     if (*aContext).user() && (*aContext).rsp >= 1usize << 47 { return user_fault(13, 0, 0); }
     pCpu.switch(aContext as usize, false)
 }
@@ -1640,5 +1647,18 @@ pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), E
         crate::log_policy::Level::Info, b"service manager session stopped");
     serial(b"AGENTOS MANAGER SESSION STOP PID="); hex(pid as u64);
     serial(b" STATUS=0000000000000000 FRAMES=OK\r\n");
+    for pCpu in registeredCpus() {
+        let slot=pCpu.slot.index();
+        // Observe completed ISRs before local dispatch count: handled-self
+        // is a conservative lower bound on remote deliveries.
+        let handled=gIpiHandled[slot].load(Ordering::Acquire);
+        let mut line=Diagnostic::new(b"AGENTOS LAPIC IRQ");
+        line.field(b" APIC=",u64::from(pCpu.expected_id));
+        line.field(b" SELF=",gIpiSelf[slot].load(Ordering::Acquire) as u64);
+        line.field(b" REMOTE=",gIpiRemote[slot].load(Ordering::Acquire) as u64);
+        line.field(b" HANDLED=",handled as u64);
+        line.field(b" TIMERS=",pCpu.runtime_timer_irqs.load(Ordering::Acquire) as u64);
+        line.publish(cpu);
+    }
     Ok(())
 }

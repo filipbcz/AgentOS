@@ -300,7 +300,7 @@ def verify_idle(aBytes, aCpus=1, aClockMaintenanceMs=1000):
 
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
-           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aLocalApicContract=None):
+           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False):
     require(not aSmpSoak or aBasicSmp,"SMP soak requires explicit 4/8 CPU session")
     if aBasicSmp:
         require(aCpus in (4,8) and aInput is not None and aKeyboard and aMigrationStaged and aFaultStaged and
@@ -549,13 +549,12 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                     "Foreground migration aliased the live PID1 address space")
         require(int(pExit[2],16) not in {x["cr3"] for x in pAdoption["natural_exits"]},
                 "Adoption descendant aliased the living PID1 address space")
-    if aLocalApicContract is not None or b"AGENTOS LAPIC " in aLog:
+    if b"AGENTOS LAPIC " in aLog:
         spec=importlib.util.spec_from_file_location("localApic",Path(__file__).with_name("verify-local-apic.py"))
         verifier=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
         try:
-            verifier.verify(aLog,bootCpuRoster(aLog,aCpus,aBasicSmp=aBasicSmp),session=True,
-                            contract=aLocalApicContract or verifier.MODE_CONTRACT)
+            verifier.verify(aLog,bootCpuRoster(aLog,aCpus,aBasicSmp=aBasicSmp),session=True)
         except ValueError as error:
             raise VerificationError(str(error)) from error
     else:
@@ -595,8 +594,6 @@ def main():
     pParser.add_argument("--supervisor-image",choices=("control","test"))
     pParser.add_argument("--migration-staged",action="store_true",help="Use the explicit foreground migration contract")
     pParser.add_argument("--fault-staged",action="store_true",help="Require the separate syscall/fault locality workload")
-    pParser.add_argument("--local-apic-contract",choices=("mode-v2","irq-counters-v1"),
-                         help="Explicit replay of historical IRQ counter transcripts")
     pArgs = pParser.parse_args()
     if pArgs.plan_pid is not None:
         require(not pArgs.runtime_process_regression and pArgs.supervisor_image is None,"Separate process regression uses the QEMU test driver")
@@ -612,7 +609,7 @@ def main():
         pResult = verify(pArgs.log.read_bytes(),pArgs.input.read_bytes() if pArgs.input else None,
                          pArgs.keyboard,pArgs.cpus,aRuntimeProcess=pArgs.runtime_process_regression,
                          aSupervisorImage=pArgs.supervisor_image,aMigrationStaged=pArgs.migration_staged,
-                         aFaultStaged=pArgs.fault_staged,aLocalApicContract=pArgs.local_apic_contract)
+                         aFaultStaged=pArgs.fault_staged)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1

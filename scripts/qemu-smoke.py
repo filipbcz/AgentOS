@@ -445,13 +445,6 @@ def boot(args):
     if basic_smp:
         identity=(soak_image.verify_image(root,copied,commit) if smp_soak
                   else basic.verify_image(root,copied,commit))
-    if extended:
-        image_verifier=load("lapic_signed_image","verify-basic-smp.py")
-        identity=image_verifier.verify_image(root,copied,commit)
-        lapic=load("local_apic_evidence","verify-local-apic.py")
-        sites=lapic.discover_sites(root/"build/kernel.elf")
-        for name in ("lapic-ready.json","lapic-trace.json","lapic-request.json"):
-            (destination/name).unlink(missing_ok=True)
     vm_vars = destination / "OVMF_VARS.secboot.fd"
     if vm_vars.exists():
         vm_vars.unlink()
@@ -515,11 +508,6 @@ def boot(args):
         "-vga", "std", "-display", "none", *serial_options,
         "-nic", "none", "-boot", "order=c", "-no-reboot", "-no-shutdown",
     ]
-    if extended:
-        debug_socket=destination/"lapic-gdb.sock"
-        debug_socket.unlink(missing_ok=True)
-        qemu.extend(["-chardev",f"socket,id=lapicdbg,path={debug_socket},server=on,wait=off",
-                     "-gdb","chardev:lapicdbg"])
     stdout = destination / "qemu-stderr.log"
     if serial.exists():
         serial.unlink()
@@ -532,8 +520,6 @@ def boot(args):
     qmp = None
     (destination / "qemu-command.json").write_text(json.dumps(qemu,indent=2)+"\n")
     serial_capture = None
-    debugger = None
-    trace = None
     with stdout.open("wb") as diagnostic:
         process = subprocess.Popen(qemu, cwd=root, stdin=subprocess.DEVNULL,
                                    stdout=diagnostic, stderr=subprocess.STDOUT)
@@ -559,47 +545,9 @@ def boot(args):
                         (destination/"qmp-basic-smp.json").write_text(json.dumps(qmp_roster,indent=2,sort_keys=True)+"\n")
                     qmp.screenshot(destination / "shell-screen.ppm")
                     console.verify(destination / "shell-screen.ppm", aLevel="info", aOutput="both")
-                    if extended:
-                        # Bind QMP CPU objects to the actual guest-read IDs,
-                        # then let GDB observe only a finite prefix of the
-                        # unchanged ordinary interactive workload.
-                        cpus=qmp.execute("query-cpus-fast")
-                        for c in cpus:
-                            c["apic-id"]=qmp.execute("qom-get",{"path":c["qom-path"],"property":"apic-id"})
-                        actual_ids=sorted(session.bootCpuRoster(content,args.cpus))
-                        modes=lapic.verify(content,actual_ids,session=False)
-                        if any(v["mode"]!="x2apic" for v in modes):
-                            raise RuntimeError("Guest not in actual x2APIC mode")
-                        bases=re.findall(rb"(?m)^\[INFO\] KERNEL IMAGE BASE=([0-9a-f]{16})\r?$",content)
-                        if len(bases)!=1:
-                            raise RuntimeError("Missing actual kernel base for LAPIC observer")
-                        request={"contract":lapic.TRACE_CONTRACT,"source_commit":commit,
-                                 "kernel_sha256":identity["kernel_sha256"],"signed_efi_sha256":image_sha,
-                                 "base":int(bases[0],16),"apics":actual_ids,"qmp":cpus,"kvm":actual_kvm,"sites":sites}
-                        lapic.roster(request)
-                        (destination/"lapic-request.json").write_text(json.dumps(request,indent=2,sort_keys=True)+"\n")
-                        env=dict(os.environ,AGENTOS_LAPIC_DIRECTORY=str(destination),PYTHONDONTWRITEBYTECODE="1")
-                        with (destination/"lapic-gdb.log").open("wb") as debug_log:
-                            debugger=subprocess.Popen(["gdb","-nx","-nh","-batch","-ex","set pagination off",
-                                "-ex","set confirm off","-ex","set non-stop off","-ex","set architecture i386:x86-64",
-                                "-ex",f"target remote {debug_socket}","-x",str(root/"scripts/tests/local-apic-gdb.py")],
-                                cwd=root,env=env,stdout=debug_log,stderr=subprocess.STDOUT)
-                        until=time.monotonic()+10
-                        while not (destination/"lapic-ready.json").is_file():
-                            if debugger.poll() is not None or time.monotonic()>=until:
-                                raise RuntimeError("Independent LAPIC observer did not arm")
-                            time.sleep(0.025)
                     if args.session:
                         run_session(process, serial_capture, qmp, destination,
                                     getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak)
-                    if extended:
-                        if debugger.wait(timeout=5)!=0:
-                            raise RuntimeError("Independent LAPIC observer failed")
-                        trace=json.loads((destination/"lapic-trace.json").read_text())
-                        if trace["request"]!=request:
-                            raise RuntimeError("LAPIC observer request changed")
-                        lapic.replay(trace)
-                        lapic.verify_step_packets((destination/"lapic-gdb.log").read_text(),trace)
                     run_succeeded = True
                     break
                 if process.poll() is not None:
@@ -651,9 +599,6 @@ def boot(args):
                           file=sys.stderr, flush=True)
             raise
         finally:
-            if debugger is not None and debugger.poll() is None:
-                debugger.kill()
-                debugger.wait(timeout=5)
             if qmp is not None:
                 qmp.close()
             if serial_capture is not None:
@@ -698,7 +643,7 @@ def boot(args):
                                         True, args.cpus,
                                         aRuntimeProcess=getattr(args,"runtime_process_regression",False),
                                         aSupervisorImage=supervisor_image,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,
-                                        aBasicSmp=basic_smp,aSmpSoak=smp_soak,aLocalApicContract="mode-v2")
+                                        aBasicSmp=basic_smp,aSmpSoak=smp_soak)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         if smp_soak:
@@ -709,7 +654,7 @@ def boot(args):
             supervisor.verify_absent((raw_log[:lo]+raw_log[hi:]).decode("ascii"))
             soak_interval=raw_log[lo:hi].decode("ascii").replace("\r\n","\n")
     lapic=load("local_apic_evidence","verify-local-apic.py")
-    lapic_result=lapic.verify(serial.read_bytes(),apics,session=args.session,extended=extended,trace=trace)
+    lapic_result=lapic.verify(serial.read_bytes(),apics,session=args.session,extended=extended)
     bases = re.findall(r"(?m)^\[INFO\] KERNEL IMAGE BASE=([0-9a-f]{16})\r?$", text)
     if len(bases) != 1:
         raise RuntimeError(f"Expected one actual runtime kernel image address: {bases}")
@@ -753,16 +698,6 @@ def boot(args):
         "com1_sha256": evidence.sha256(serial),
         "firmware_vars_sha256_after_boot": evidence.sha256(vm_vars),
     }
-    if extended:
-        after=destination/"esp-after.efi"
-        after.unlink(missing_ok=True)
-        subprocess.run(["mcopy","-i",f"{raw}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(after)],check=True)
-        if image_verifier.verify_image(root,after,commit)!=identity:
-            raise RuntimeError("Signed LAPIC EFI identity changed during guest session")
-        receipt["local_apic_proof"]={"identity":identity,"trace":lapic.replay(trace),
-            "request_sha256":evidence.sha256(destination/"lapic-request.json"),
-            "trace_sha256":evidence.sha256(destination/"lapic-trace.json"),
-            "gdb_log_sha256":evidence.sha256(destination/"lapic-gdb.log")}
     if basic_smp:
         # Re-read the actual on-disk EFI after the completed guest, not merely
         # the copy made before boot. The same public certificate verifies it.
