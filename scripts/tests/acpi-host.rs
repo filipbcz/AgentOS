@@ -324,6 +324,10 @@ fn ivrs_fixture(revision: u8, kind: u8) -> Vec<u8> {
 }
 
 fn discover_remapping(tables: &[Vec<u8>]) -> acpi::Platform {
+    discover_io_links(tables, &[], false)
+}
+
+fn discover_io_links(tables: &[Vec<u8>], io_entries: &[Vec<u8>], madt_last: bool) -> acpi::Platform {
     #[repr(align(4096))]
     struct Page([u8; 4096]);
     let mut storage = Box::new(Page([0; 4096]));
@@ -334,6 +338,8 @@ fn discover_remapping(tables: &[Vec<u8>]) -> acpi::Platform {
     madt[8] = 5;
     madt[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
     madt.extend_from_slice(&lapic_record(0, 1));
+    for io in io_entries { madt.extend_from_slice(io); }
+    assert!(madt.len() <= 256);
     let len = madt.len() as u32;
     madt[4..8].copy_from_slice(&len.to_le_bytes());
     fix_pm_checksum(&mut madt);
@@ -342,13 +348,14 @@ fn discover_remapping(tables: &[Vec<u8>]) -> acpi::Platform {
     let mut xsdt = vec![0u8; 36];
     xsdt[..4].copy_from_slice(b"XSDT");
     xsdt[8] = 1;
-    xsdt.extend_from_slice(&(base+256).to_le_bytes());
+    if !madt_last { xsdt.extend_from_slice(&(base+256).to_le_bytes()); }
     for (i, table) in tables.iter().enumerate() {
         let offset = 512 + i * 256;
         assert!(table.len() <= 256);
         storage.0[offset..offset+table.len()].copy_from_slice(table);
         xsdt.extend_from_slice(&(base+offset as u64).to_le_bytes());
     }
+    if madt_last { xsdt.extend_from_slice(&(base+256).to_le_bytes()); }
     let len = xsdt.len() as u32;
     xsdt[4..8].copy_from_slice(&len.to_le_bytes());
     fix_pm_checksum(&mut xsdt);
@@ -468,4 +475,205 @@ fn remapping_discovery_skips_bounded_unknown_records_without_authorizing_routing
     let p = discover_remapping(&[dmar, ivrs]);
     assert_eq!((p.dmar, p.ivrs), (D::IrDeclared, I::HardwareDescribed));
     assert!(p.topology.enabled().legacy_target(256).is_err());
+}
+
+fn io_madt(id: u8, address: u32, gsi: u32) -> Vec<u8> {
+    let mut record = vec![1, 12, id, 0];
+    record.extend_from_slice(&address.to_le_bytes());
+    record.extend_from_slice(&gsi.to_le_bytes());
+    record
+}
+
+fn drhd(segment: u16, base: u64, include_all: bool, scopes: &[&[u8]]) -> Vec<u8> {
+    let mut unit = vec![0; 16];
+    unit[4] = u8::from(include_all);
+    unit[6..8].copy_from_slice(&segment.to_le_bytes());
+    unit[8..16].copy_from_slice(&base.to_le_bytes());
+    for scope in scopes { unit.extend_from_slice(scope); }
+    let n = unit.len() as u16;
+    unit[2..4].copy_from_slice(&n.to_le_bytes());
+    unit
+}
+
+fn dmar_units(units: &[Vec<u8>]) -> Vec<u8> {
+    let mut records = Vec::new();
+    for unit in units { records.extend_from_slice(unit); }
+    let mut table = remapping_table(b"DMAR", 1, &records);
+    table[36] = 47;
+    table[37] = 1;
+    fix_pm_checksum(&mut table);
+    table
+}
+
+fn ivhd(kind: u8, segment: u16, base: u64, device: u16, entries: &[&[u8]]) -> Vec<u8> {
+    let mut unit = vec![0; if kind == 0x10 { 24 } else { 40 }];
+    unit[0] = kind;
+    unit[4..6].copy_from_slice(&device.to_le_bytes());
+    unit[6..8].copy_from_slice(&0x40u16.to_le_bytes());
+    unit[8..16].copy_from_slice(&base.to_le_bytes());
+    unit[16..18].copy_from_slice(&segment.to_le_bytes());
+    for entry in entries { unit.extend_from_slice(entry); }
+    let n = unit.len() as u16;
+    unit[2..4].copy_from_slice(&n.to_le_bytes());
+    unit
+}
+
+fn ivrs_units(units: &[Vec<u8>]) -> Vec<u8> {
+    let mut records = Vec::new();
+    for unit in units { records.extend_from_slice(unit); }
+    let mut table = remapping_table(b"IVRS", 2, &records);
+    table[36] = 1;
+    fix_pm_checksum(&mut table);
+    table
+}
+
+#[test]
+fn io_apic_dmar_explicit_identity_segment_and_source_not_cpu_or_gsi() {
+    use acpi::IoApicLink::*;
+    let ios = [io_madt(2, 0xfec0_0000, 0), io_madt(0, 0xfec0_1000, 24)];
+    // CPU ID 0 is also a valid, independent I/O APIC ID. GSI 0 belongs
+    // to IOAPIC 2; neither CPU ID nor GSI can select the firmware link.
+    let direct = drhd(0x1234, 0xfed9_0000, false, &[&[3,8,0,0,2,0x44,31,7]]);
+    let other = drhd(7, 0xfeda_0000, true, &[&[3,8,0,0,0,0x12,5,3]]);
+    for madt_last in [false, true] {
+        let p = discover_io_links(&[dmar_units(&[direct.clone(), other.clone()])], &ios, madt_last);
+        assert_eq!(p.io_count, 2);
+        assert_eq!((p.io_apics[0].firmware_id,p.io_apics[0].gsi,p.io_apics[0].address), (2,0,0xfec0_0000));
+        assert_eq!(p.io_apics[0].dmar_link, DmarDirect {segment:0x1234,unit:0xfed9_0000,source:0x44ff});
+        assert_eq!(p.io_apics[1].dmar_link, DmarDirect {segment:7,unit:0xfeda_0000,source:0x122b});
+        assert_eq!(p.io_apics[0].ivrs_link, Undescribed);
+        assert_eq!(p.topology.enabled().legacy_target(0).unwrap().id(), 0);
+        assert!(p.topology.enabled().legacy_target(256).is_err());
+        assert_eq!((p.serial_irq.gsi,p.keyboard_irq.gsi),(4,1));
+    }
+}
+
+#[test]
+fn io_apic_dmar_missing_bridge_path_and_unrelated_scope() {
+    use acpi::IoApicLink::*;
+    let ios = [io_madt(2,0xfec0_0000,0)];
+    assert_eq!(discover_io_links(&[],&ios,false).io_apics[0].dmar_link,Undescribed);
+    // INCLUDE_PCI_ALL, a PCI endpoint, a different IOAPIC, and an HPET
+    // with the same enumeration ID cannot supply this IOAPIC's source.
+    let unit=drhd(1,0xfed9_0000,true,&[&[3,8,0,0,3,0,31,0],&[4,8,0,0,2,0,31,1]]);
+    let pci=drhd(2,0xfeda_0000,false,&[&[1,8,0,0,0,0,2,0]]);
+    assert_eq!(discover_io_links(&[dmar_units(&[pci,unit])],&ios,false).io_apics[0].dmar_link,Undescribed);
+    let path=drhd(0x44,0xfed9_0000,false,&[&[3,10,0,0,2,0x21,4,0,6,7]]);
+    assert_eq!(discover_io_links(&[dmar_units(&[path])],&ios,true).io_apics[0].dmar_link,
+        DmarBridgePath {segment:0x44,unit:0xfed9_0000,bus:0x21,hops:2});
+}
+
+#[test]
+fn io_apic_dmar_conflicts_invalid_and_unsupported_are_not_routes() {
+    use acpi::IoApicLink::*;
+    let ios = [io_madt(2,0xfec0_0000,0)];
+    let scope = [3,8,0,0,2,0,31,0];
+    let a=drhd(0,0xfed9_0000,false,&[&scope]);
+    let b=drhd(1,0xfeda_0000,false,&[&scope]);
+    let repeated=drhd(0,0xfed9_0000,false,&[&scope,&scope]);
+    for table in [dmar_units(&[a.clone(),b]), dmar_units(&[repeated])] {
+        let p=discover_io_links(&[table],&ios,false);
+        assert_eq!(p.io_apics[0].dmar_link,Conflict);
+        assert!(p.topology.enabled().legacy_target(0).is_ok());
+    }
+    let table=dmar_units(&[a.clone()]);
+    let dup=[io_madt(2,0xfec0_0000,0),io_madt(2,0xfec0_1000,24)];
+    let p=discover_io_links(&[table.clone()],&dup,true);
+    for io in &p.io_apics[..p.io_count] { assert_eq!(io.dmar_link,Conflict); }
+    assert_eq!(p.io_count,2);
+    assert_eq!(discover_io_links(&[table.clone(),table.clone()],&ios,false).io_apics[0].dmar_link,Invalid);
+    for (offset,value) in [(9,table[9].wrapping_add(1)),(65,7),(66,1),(70,32),(71,8)] {
+        let mut bad=table.clone();
+        bad[offset]=value;
+        if offset != 9 { fix_pm_checksum(&mut bad); }
+        assert_eq!(discover_io_links(&[bad],&ios,false).io_apics[0].dmar_link,Invalid);
+    }
+    let mut future=table;
+    future[8]=0x7f;
+    fix_pm_checksum(&mut future);
+    assert_eq!(discover_io_links(&[future],&ios,false).io_apics[0].dmar_link,Unsupported);
+    let unknown=drhd(0,0xfed9_0000,false,&[&scope,&[0x7f,6,0,0,0,0]]);
+    assert_eq!(discover_io_links(&[dmar_units(&[unknown])],&ios,false).io_apics[0].dmar_link,Unsupported);
+}
+
+#[test]
+fn io_apic_ivrs_special_handle_segment_and_source() {
+    use acpi::IoApicLink::*;
+    let ios=[io_madt(2,0xfec0_0000,0),io_madt(0,0xfec0_1000,24)];
+    let all=[1,0,0,0];
+    let hpet=[0x48,0,0,0,0,0x99,0x88,2];
+    let special=[0x48,0,0,0,2,0xab,0xcd,1];
+    for kind in [0x10,0x11,0x40] {
+        let unit=ivhd(kind,0x34,0xfed8_0000,0x5678,&[&all,&hpet,&special]);
+        let p=discover_io_links(&[ivrs_units(&[unit])],&ios,true);
+        assert_eq!(p.io_apics[0].ivrs_link,IvrsSpecial {segment:0x34,unit:0xfed8_0000,
+            device:0x5678,capability:0x40,source:0xcdab});
+        assert_eq!(p.io_apics[1].ivrs_link,Undescribed);
+        assert_eq!(p.io_apics[0].dmar_link,Undescribed);
+        assert!(p.topology.enabled().legacy_target(0).is_ok());
+    }
+    let hid=[0xf0,0x34,0x12,0,b'A',b'M',b'D',b'I',b'0',b'0',b'0',b'1',0,0,0,0,0,0,0,0,0,0];
+    let unit=ivhd(0x40,0x34,0xfed8_0000,0x5678,&[&special,&hid]);
+    assert_eq!(discover_io_links(&[ivrs_units(&[unit])],&ios,false).io_apics[0].ivrs_link,
+        IvrsSpecial {segment:0x34,unit:0xfed8_0000,device:0x5678,capability:0x40,source:0xcdab});
+}
+
+#[test]
+fn io_apic_ivrs_conflict_malformed_and_alternative_formats() {
+    use acpi::IoApicLink::*;
+    let ios=[io_madt(2,0xfec0_0000,0)];
+    let special=[0x48,0,0,0,2,0x12,0x34,1];
+    let a=ivhd(0x11,0,0xfed8_0000,0x40,&[&special]);
+    let b=ivhd(0x11,1,0xfed8_4000,0x41,&[&special]);
+    let alt=ivhd(0x10,0,0xfed8_0000,0x40,&[&special]);
+    assert_eq!(discover_io_links(&[ivrs_units(&[a.clone(),b])],&ios,false).io_apics[0].ivrs_link,Conflict);
+    assert_eq!(discover_io_links(&[ivrs_units(&[alt,a.clone()])],&ios,false).io_apics[0].ivrs_link,Unsupported);
+    let duplicate=ivhd(0x11,0,0xfed8_0000,0x40,&[&special,&special]);
+    assert_eq!(discover_io_links(&[ivrs_units(&[duplicate])],&ios,false).io_apics[0].ivrs_link,Conflict);
+    let missing=ivhd(0x11,0,0xfed8_0000,0x40,&[&[1,0,0,0]]);
+    assert_eq!(discover_io_links(&[ivrs_units(&[missing])],&ios,false).io_apics[0].ivrs_link,Undescribed);
+    let unknown=ivhd(0x11,0,0xfed8_0000,0x40,&[&special,&[0x80,0,0,0]]);
+    assert_eq!(discover_io_links(&[ivrs_units(&[unknown])],&ios,false).io_apics[0].ivrs_link,Unsupported);
+    for entries in [vec![&special[..7]], vec![&[3,0,0,0][..],&special[..]],
+        vec![&[4,0,0,0][..]],vec![&[0x48,1,0,0,2,0x12,0x34,1][..]]] {
+        let bad=ivhd(0x11,0,0xfed8_0000,0x40,&entries);
+        let p=discover_io_links(&[ivrs_units(&[bad])],&ios,false);
+        assert_eq!(p.io_apics[0].ivrs_link,Invalid);
+        assert!(p.topology.enabled().legacy_target(0).is_ok());
+    }
+    let table=ivrs_units(&[a]);
+    assert_eq!(discover_io_links(&[table.clone(),table.clone()],&ios,false).io_apics[0].ivrs_link,Invalid);
+    let mut bad=table;
+    bad[9]=bad[9].wrapping_add(1);
+    assert_eq!(discover_io_links(&[bad],&ios,false).io_apics[0].ivrs_link,Invalid);
+    let malformed_hid=ivhd(0x40,0,0xfed8_0000,0x40,&[&special,&[0xf0,0,0,0]]);
+    assert_eq!(discover_io_links(&[ivrs_units(&[malformed_hid])],&ios,false).io_apics[0].ivrs_link,Invalid);
+}
+
+#[test]
+fn io_apic_madt_record_shape_and_diagnostics() {
+    use acpi::IoApicLink::*;
+    let mut bad=io_madt(2,0xfec0_0000,0);
+    bad[3]=1;
+    assert!(parse_madt(&[lapic_record(0,1),bad]).is_none());
+    let mut bad=io_madt(2,0xfec0_0000,0);
+    bad[1]=13;
+    bad.push(0);
+    assert!(parse_madt(&[lapic_record(0,1),bad]).is_none());
+    // Actual production formatting uses only explicitly declared data and
+    // never calls a partial bridge path "resolved" or a declaration "active".
+    let cases=[
+        (Undescribed,"no explicit description"),
+        (Invalid,"invalid description"),
+        (Unsupported,"unsupported description"),
+        (Conflict,"conflicting descriptions"),
+        (DmarDirect{segment:0xffff,unit:u64::MAX,source:0xffff},"declared seg=ffff"),
+        (DmarBridgePath{segment:0xffff,unit:u64::MAX,bus:255,hops:124},"unresolved seg=ffff"),
+        (IvrsSpecial{segment:0xffff,unit:u64::MAX,device:0xffff,capability:0xffff,source:0xffff},"declared seg=ffff"),
+    ];
+    for (link,prefix) in cases {
+        let line=format!("{}",link);
+        assert!(line.starts_with(prefix));
+        assert!(format!("IOAPIC FW=ff IVRS {}",line).len()<=96);
+    }
 }

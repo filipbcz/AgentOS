@@ -41,8 +41,57 @@ impl Firmware<'_> {
     }
 }
 
+// A link is solely an explicit firmware declaration for a MADT I/O APIC.
+// It never authorizes a register access, a route, or an APIC mode change.
+// In particular, a declared source ID is not a verified hardware requester.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IoApicLink {
+    Undescribed,
+    Invalid,
+    Unsupported,
+    Conflict,
+    DmarDirect { segment: u16, unit: u64, source: u16 },
+    DmarBridgePath { segment: u16, unit: u64, bus: u8, hops: u8 },
+    IvrsSpecial { segment: u16, unit: u64, device: u16, capability: u16, source: u16 },
+}
+
+impl IoApicLink {
+    fn claim(&mut self, claim: Self) {
+        *self = if *self == Self::Undescribed { claim } else { Self::Conflict };
+    }
+}
+
+impl core::fmt::Display for IoApicLink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Undescribed => f.write_str("no explicit description"),
+            Self::Invalid => f.write_str("invalid description"),
+            Self::Unsupported => f.write_str("unsupported description"),
+            Self::Conflict => f.write_str("conflicting descriptions"),
+            Self::DmarDirect { segment, unit, source } =>
+                write!(f, "declared seg={:04x} unit={:016x} RID={:04x}", segment, unit, source),
+            Self::DmarBridgePath { segment, unit, bus, hops } =>
+                write!(f, "unresolved seg={:04x} unit={:016x} bus={:02x} hops={}", segment, unit, bus, hops),
+            Self::IvrsSpecial { segment, unit, device, capability, source } =>
+                write!(f, "declared seg={:04x} unit={:016x} dev={:04x} cap={:04x} RID={:04x}",
+                    segment, unit, device, capability, source),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-pub struct IoApic { pub address: usize, pub gsi: u32 }
+pub struct IoApic {
+    pub address: usize,
+    pub gsi: u32,
+    // MADT type 1, byte 2: not a CPU ID, GSI, BDF or array slot.
+    pub(crate) firmware_id: u8,
+    pub(crate) dmar_link: IoApicLink,
+    pub(crate) ivrs_link: IoApicLink,
+}
+impl IoApic {
+    const EMPTY: Self = Self { address: 0, gsi: 0, firmware_id: 0,
+        dmar_link: IoApicLink::Undescribed, ivrs_link: IoApicLink::Undescribed };
+}
 #[derive(Clone, Copy)]
 pub struct IsaInterrupt { pub gsi: u32, pub low: bool, pub level: bool }
 
@@ -230,6 +279,146 @@ fn ivrs_description(table: Option<&[u8]>) -> IvrsDescription {
     if ivhd { HardwareDescribed } else { Invalid }
 }
 
+// Intel VT-d 5.0 section 8.3.1/8.3.1.1: type 3 explicitly identifies
+// the MADT I/O APIC. INCLUDE_PCI_ALL alone does not cover this source.
+// A one-hop entry gives the firmware source ID, including for an integrated
+// non-enumerable device. Multi-hop paths require real PCI bridge resolution.
+fn dmar_io_link(table: Option<&[u8]>, description: DmarDescription, id: u8) -> IoApicLink {
+    use IoApicLink::*;
+    match description {
+        DmarDescription::Absent => return Undescribed,
+        DmarDescription::Invalid => return Invalid,
+        DmarDescription::UnsupportedRevision => return Unsupported,
+        _ => (),
+    }
+    let Some(table) = table else { return Invalid; };
+    let mut rest = &table[48..];
+    let mut link = Undescribed;
+    let mut unsupported = false;
+    while !rest.is_empty() {
+        let Some((unit, next)) = remapping_record(rest) else { return Invalid; };
+        rest = next;
+        if unit[..2] != [0, 0] { continue; }
+        if drhd_framing(unit).is_none() { return Invalid; }
+        let segment = u16::from_le_bytes([unit[6], unit[7]]);
+        let base = u64_at(unit, 8).unwrap();
+        let mut scopes = &unit[16..];
+        while !scopes.is_empty() {
+            // drhd_framing has checked every bound, length and path pair.
+            let n = scopes[1] as usize;
+            let scope = &scopes[..n];
+            scopes = &scopes[n..];
+            if !matches!(scope[0], 1..=5) { unsupported = true; continue; }
+            if unit[4] & 1 != 0 && matches!(scope[0], 1 | 2) { return Invalid; }
+            if scope[0] != 3 { continue; }
+            if scope[2..4] != [0, 0] { return Invalid; }
+            if scope[4] != id { continue; }
+            let bus = scope[5];
+            if n == 8 {
+                let source = u16::from(bus) << 8 | u16::from(scope[6]) << 3 | u16::from(scope[7]);
+                link.claim(DmarDirect { segment, unit: base, source });
+            } else {
+                link.claim(DmarBridgePath { segment, unit: base, bus, hops: ((n - 6) / 2) as u8 });
+            }
+        }
+    }
+    if link == Conflict { Conflict } else if unsupported { Unsupported } else { link }
+}
+
+// AMD IOMMU 48882 rev 3.10, section 5.2.2.1, tables 87, 103, 105, 107, 108.
+// The IVHD header identifies the unit and its segment. Special device 48h,
+// variety 1, identifies an I/O APIC by MADT handle and its assigned DevIDb.
+// Neither an ALL/range entry nor an HPET handle identifies an I/O APIC.
+// Alternative IVHD versions require selection/consistency policy: report
+// mixed types as unsupported rather than treating alternatives as duplicates.
+fn ivrs_io_link(table: Option<&[u8]>, description: IvrsDescription, id: u8) -> IoApicLink {
+    use IoApicLink::*;
+    match description {
+        IvrsDescription::Absent => return Undescribed,
+        IvrsDescription::Invalid => return Invalid,
+        IvrsDescription::UnsupportedRevision => return Unsupported,
+        IvrsDescription::HardwareDescribed => (),
+    }
+    let Some(table) = table else { return Invalid; };
+    let mut rest = &table[48..];
+    let mut link = Undescribed;
+    let mut ivhd_type = None;
+    let mut mixed = false;
+    let mut unsupported = false;
+    while !rest.is_empty() {
+        let Some((unit, next)) = remapping_record(rest) else { return Invalid; };
+        rest = next;
+        let header = match unit[0] {
+            0x10 => 24,
+            0x11 | 0x40 => 40,
+            0x20..=0x22 => continue, // IVMD, not a source declaration.
+            _ => { unsupported = true; continue; }
+        };
+        if ivhd_type.is_some_and(|kind| kind != unit[0]) { mixed = true; }
+        ivhd_type = Some(unit[0]);
+        if unit.len() <= header || (unit[0] == 0x40 && table[36] & 1 == 0) { return Invalid; }
+        let device = u16::from_le_bytes([unit[4], unit[5]]);
+        let capability = u16::from_le_bytes([unit[6], unit[7]]);
+        let base = u64_at(unit, 8).unwrap();
+        let segment = u16::from_le_bytes([unit[16], unit[17]]);
+        // Minimum architectural alignment; actual aperture size, capabilities
+        // and ownership remain unknown, so the address is diagnostic only.
+        if base == 0 || base & 0x3fff != 0 || base.checked_add(0x4000).is_none() ||
+            !(0x40..=0xfc).contains(&capability) || capability & 3 != 0 { return Invalid; }
+
+        let mut entries = &unit[header..];
+        let mut range = None;
+        let mut variable = false;
+        while !entries.is_empty() {
+            let kind = entries[0];
+            let n = match kind {
+                0..=4 => 4,
+                0x42 | 0x43 | 0x46 | 0x47 | 0x48 => 8,
+                0xf0 if unit[0] == 0x40 => {
+                    let Some(&uid_len) = entries.get(21) else { return Invalid; };
+                    if !matches!((entries[20], uid_len), (0, 0) | (1, 4) | (2, 1..=255)) {
+                        return Invalid;
+                    }
+                    variable = true;
+                    22 + usize::from(uid_len)
+                }
+                _ => { unsupported = true; break; }
+            };
+            let Some(entry) = entries.get(..n) else { return Invalid; };
+            entries = &entries[n..];
+            if variable && kind != 0xf0 { return Invalid; }
+            let devid = u16::from_le_bytes([entry[1], entry[2]]);
+            // Ranges are immediately terminated by type 4. They do not
+            // identify an I/O APIC, but malformed framing must not hide one.
+            if let Some(first) = range.take() {
+                if kind != 4 || devid < first { return Invalid; }
+                continue;
+            }
+            match kind {
+                3 | 0x43 | 0x47 => range = Some(devid),
+                4 => return Invalid,
+                0x48 => {
+                    if devid != 0 { return Invalid; }
+                    match entry[7] {
+                        1 if entry[4] == id => {
+                            let source = u16::from_le_bytes([entry[5], entry[6]]);
+                            link.claim(IvrsSpecial { segment, unit: base, device, capability, source });
+                        }
+                        1 | 2 => (),
+                        _ => unsupported = true,
+                    }
+                }
+                _ => (),
+            }
+        }
+        if range.is_some() { return Invalid; }
+    }
+    // A mixed representation is not a conflict by itself. Do not select
+    // any candidate before understanding IVHD alternative representations.
+    if mixed { Unsupported } else if link == Conflict { Conflict }
+    else if unsupported { Unsupported } else { link }
+}
+
 pub struct Platform {
     pub(crate) dmar: DmarDescription,
     pub(crate) ivrs: IvrsDescription,
@@ -335,7 +524,7 @@ impl Platform {
     pub(crate) fn new() -> Self {
         Self { dmar: DmarDescription::Absent, ivrs: IvrsDescription::Absent,
         pci: PciWindows::new(), lapic: 0, pm_timer: None, hpet: 0, topology: CpuTopology::new(), legacy_pic: false, legacy_pit_probe: false, ps2_controller: true,
-        io_apics: [IoApic { address: 0, gsi: 0 }; 8], io_count: 0,
+        io_apics: [IoApic::EMPTY; 8], io_count: 0,
         serial_irq: IsaInterrupt { gsi: 4, low: false, level: false }, serial_override: false,
         keyboard_irq: IsaInterrupt { gsi: 1, low: false, level: false }, keyboard_override: false }
     }
@@ -356,11 +545,12 @@ impl Platform {
                     self.topology.add(u32::from(e[3]), u32_at(e, 4)?, true)?;
                 }
                 1 => {
+                    if e.len() != 12 || e[3] != 0 { return None; }
                     let address = u32_at(e, 4)? as usize;
                     let gsi = u32_at(e, 8)?;
                     if address == 0 || address % 4096 != 0 ||
                         self.io_apics[..self.io_count].iter().any(|io| io.address == address || io.gsi == gsi) { return None; }
-                    *self.io_apics.get_mut(self.io_count)? = IoApic { address, gsi };
+                    *self.io_apics.get_mut(self.io_count)? = IoApic { address, gsi, firmware_id: e[2], ..IoApic::EMPTY };
                     self.io_count += 1;
                 }
                 2 if e.get(2) == Some(&0) && (e.get(3) == Some(&4) || e.get(3) == Some(&1)) => {
@@ -404,14 +594,24 @@ pub unsafe fn discover(info: &BootInfo, map: &[u8]) -> Option<Platform> {
         (root.len()-36) % width != 0 { return None; }
     let mut p = Platform::new();
     let mut fadt_table = None;
+    let mut dmar_table = None;
+    let mut ivrs_table = None;
     let mut hpet_seen = false;
     for entry in root[36..].chunks_exact(width) {
         let address = if width == 8 { u64_at(entry, 0)? } else { u32_at(entry, 0)? as u64 };
         match fw.bytes(address, 4)? {
             b"MCFG" => p.pci.parse(fw.table(address)?)?,
             b"APIC" => p.madt(fw.table(address)?)?,
-            b"DMAR" => p.dmar.observe(fw.table(address)),
-            b"IVRS" => p.ivrs.observe(fw.table(address)),
+            b"DMAR" => {
+                let table = fw.table(address);
+                if p.dmar == DmarDescription::Absent { dmar_table = table; }
+                p.dmar.observe(table);
+            }
+            b"IVRS" => {
+                let table = fw.table(address);
+                if p.ivrs == IvrsDescription::Absent { ivrs_table = table; }
+                p.ivrs.observe(table);
+            }
             b"HPET" => {
                 if hpet_seen { return None; }
                 hpet_seen = true;
@@ -425,6 +625,20 @@ pub unsafe fn discover(info: &BootInfo, map: &[u8]) -> Option<Platform> {
                 fadt_table = Some(fadt);
             }
             _ => (),
+        }
+    }
+    // Resolve only after scanning the complete root, regardless of ACPI table
+    // order. No firmware slice survives discovery or the CR3 switch.
+    for i in 0..p.io_count {
+        let id = p.io_apics[i].firmware_id;
+        if p.io_apics[..p.io_count].iter().filter(|io| io.firmware_id == id).count() != 1 {
+            // Existing legacy routing uses validated GSI/address, not this ID.
+            // Keep it unchanged, but never attribute an ambiguous firmware ID.
+            p.io_apics[i].dmar_link = IoApicLink::Conflict;
+            p.io_apics[i].ivrs_link = IoApicLink::Conflict;
+        } else {
+            p.io_apics[i].dmar_link = dmar_io_link(dmar_table, p.dmar, id);
+            p.io_apics[i].ivrs_link = ivrs_io_link(ivrs_table, p.ivrs, id);
         }
     }
     if p.hpet != 0 {

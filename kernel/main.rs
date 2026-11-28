@@ -172,6 +172,14 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
         log.event(1, platform.ivrs.diagnostic());
         log.event(1, b"IOMMU handoff unverified; legacy IRQ routing not qualified by tables");
     }
+    for io in &platform.io_apics[..platform.io_count] {
+        if platform.dmar != acpi::DmarDescription::Absent || io.dmar_link == acpi::IoApicLink::Conflict {
+            log.io_apic_link(io.firmware_id, "DMAR", io.dmar_link);
+        }
+        if platform.ivrs != acpi::IvrsDescription::Absent || io.ivrs_link == acpi::IoApicLink::Conflict {
+            log.io_apic_link(io.firmware_id, "IVRS", io.ivrs_link);
+        }
+    }
     smp::copy_startup(info.ap_boot);
     let windows = platform.pci.windows();
     let Some(root) = paging::install(info, map, &mut frames, &platform, windows.iter().map(|w| w.mapping())) else {
@@ -319,6 +327,26 @@ impl<'a> BootLog<'a> {
             for x in 0..self.info.width as usize {
                 unsafe { write_volatile(self.info.framebuffer.add(y*self.info.stride as usize+x), 0x181818); }
             }
+        }
+    }
+    // The bounded boot log is the production consumer of firmware links.
+    // Never interpret these diagnostics as a routing or MMIO authorization.
+    fn io_apic_link(&mut self, id: u8, vendor: &str, link: acpi::IoApicLink) {
+        struct Line { bytes: [u8; 96], len: usize }
+        impl core::fmt::Write for Line {
+            fn write_str(&mut self, text: &str) -> core::fmt::Result {
+                let end = self.len.checked_add(text.len()).ok_or(core::fmt::Error)?;
+                self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?
+                    .copy_from_slice(text.as_bytes());
+                self.len = end;
+                Ok(())
+            }
+        }
+        let mut line = Line { bytes: [0; 96], len: 0 };
+        if core::fmt::write(&mut line, format_args!("IOAPIC FW={:02x} {} {}", id, vendor, link)).is_ok() {
+            self.event(1, &line.bytes[..line.len]);
+        } else {
+            self.event(0, b"I/O APIC firmware link diagnostic overflow");
         }
     }
     fn event(&mut self, level: u64, message: &[u8]) {
