@@ -570,6 +570,8 @@ def scenario(args):
                 apics=[int(x,16) for x in re.findall(
                     r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003\r?$",text)]
                 require(len(apics)==len(set(apics))==args.cpus,"Missing actual per-CPU timer wakes")
+                lapic=smoke.load("deferred_local_apic","verify-local-apic.py")
+                receipt["local_apic"]=lapic.verify(data,apics,session=True,extended=False)
                 if args.profile!="chain":
                     # Ordinary diagnostics of the actual boot-qualified
                     # fleet, not fabricated test-only CPU capabilities.
@@ -600,7 +602,7 @@ def scenario(args):
                 smoke.service_manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test")
                 receipt["runtime_session"]=smoke.session.verify(data,(dest/"com1-input.bin").read_bytes(),
                     True,args.cpus,aClockMaintenanceMs=1000,aRuntimeProcess=variant is not None,
-                    aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True)
+                    aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aLocalApicContract="mode-v2")
                 receipt["migration_contract"]="foreground-v1"
                 receipt["migration"]=receipt["runtime_session"].get("runtime_migration",{"absent":True})
                 receipt["fault_contract"]="staged-v1"
