@@ -85,12 +85,13 @@ def capture_cpus(qmp,cpus,kvm):
     qmp_ids(result,cpus)
     return result
 
-def verify_image(root,efi,commit):
+def verify_image(root,efi,commit,*,contract="staged-transfer-v1"):
     root=Path(root)
     out=root/"build"
     evidence=load("verify-vm-evidence.py")
     images=load("verify-supervisor-image.py")
     build=evidence.verify_build(root,commit)
+    images.verify_archive_contract(build,contract)
     require(build.get("profile")=="default","Not the production build")
     signed=Path(efi).read_bytes()
     require(signed==(out/"agentos.efi").read_bytes(),"Actual ESP EFI differs from distribution")
@@ -98,8 +99,8 @@ def verify_image(root,efi,commit):
     kernel,cpio=sections[".kernel"][1],sections[".initrd"][1]
     require(kernel==(out/"kernel.elf").read_bytes() and cpio==(out/"initramfs.cpio").read_bytes(),
             "Actual signed payload differs from build")
-    entries=images.verify_distribution(cpio)
-    require(len(entries)==13,"Unexpected distribution entries")
+    entries=images.verify_distribution(cpio,contract=contract)
+    require(len(entries)==(13 if contract==images.SHARED_TRANSFER else 12),"Unexpected distribution entries")
     require(hashlib.sha256(cpio).hexdigest()==build["initramfs_sha256"],"Wrong initramfs provenance")
     # Use the exact public certificate covered by the build provenance.
     cert=Path(efi).parent/"verified-db.pem"

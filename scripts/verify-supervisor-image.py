@@ -157,11 +157,38 @@ def cpio_entries(data):
         at=next_at
 
 
-def verify_distribution(archive):
-    """Validate the actual distribution CPIO, never just its manifest or receipt."""
+# Archive policy is selected explicitly, never inferred from a missing fixture.
+STAGED_TRANSFER = "staged-transfer-v1"
+SHARED_TRANSFER = "shared-transfer-v1"
+TRANSFER_PATH = "data/transfer.bin"
+TRANSFER_BYTES = bytes((i*73+i//251*19)%256 for i in range(8193))
+
+
+def verify_archive_contract(build, contract):
+    require(contract in (STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
+    if contract==STAGED_TRANSFER:
+        require(build.get("initramfs_contract")==contract,"Missing current initramfs contract in provenance")
+    else:
+        # The original schema-1 receipts predate the explicit archive field.
+        # Only an explicitly selected historical verifier may accept them.
+        require("initramfs_contract" not in build,"Not an original shared-transfer provenance")
+
+
+def verify_transfer(entries):
+    require(TRANSFER_PATH in entries and entries[TRANSFER_PATH][0][1]&0o170000==0o100000 and
+            entries[TRANSFER_PATH][1]==TRANSFER_BYTES,"Missing or changed transfer fixture")
+
+
+def verify_distribution(archive, *, contract=STAGED_TRANSFER):
+    """Validate actual CPIO using the chosen version, not payload autodetection."""
+    require(contract in (STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
     distribution=cpio_entries(archive)
     required={"stage","init","fault","shell","svc_ok","svc_fail","svc_hang",
-              "orphan_parent","manager","svc_alive","svc_flaky","data","data/transfer.bin"}
+              "orphan_parent","manager","svc_alive","svc_flaky","data"}
+    if contract==SHARED_TRANSFER:
+        required.add(TRANSFER_PATH)
+    else:
+        require(set(distribution)==required,"Current distribution must contain only ordinary entries (no transfer fixture)")
     forbidden={"receiver","forktest","demand","service","ipc-test.h","client.c","service.c",
                RUNNER,PIPE_RUNNER,PIPE_RECEIVER,COW_RUNNER,DEMAND_RUNNER,ADOPTION_RUNNER,IPC_RUNNER,IPC_SERVICE,MIGRATION_RUNNER,"migration.c","migration-workload.c",
                FAULT_RUNNER,FAULT_PROBE,"fault-workload.c","fault-probe.S",
@@ -173,25 +200,27 @@ def verify_distribution(archive):
     require(not any(marker in payload for _,payload in distribution.values()
                     for marker in (b"AGENTOS PIPE ",b"AGENTOS COW ",b"AGENTOS DEMAND ",b"AGENTOS ADOPTION TEST ",b"AGENTOS IPC ",b"AGENTOS MIGRATION",b"AGENTOS TEST FAULT ",b"AGENTOS TEST OOM ",b"AGENTOS TEST SMP SOAK ")),
             "Distribution contains historical or staged pipe/COW/demand/IPC/migration/syscall/fault workload code")
-    require(distribution["data/transfer.bin"][1]==bytes((i*73+i//251*19)%256 for i in range(8193)),
-            "Shared transfer fixture differs from expected bytes")
+    if contract==SHARED_TRANSFER:
+        verify_transfer(distribution)
     return distribution
 
 
 def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe_runner, pipe_receiver,
                     cow_runner, demand_runner, adoption_runner, ipc_runner, ipc_service, migration_runner,
-                    fault_runner, fault_probe, oom_runner, oom_pressure, oom_survivor):
+                    fault_runner, fault_probe, oom_runner, oom_pressure, oom_survivor, *, contract=STAGED_TRANSFER):
     for sections, archive in ((control,control_cpio),(test,test_cpio)):
         require(sections[".kernel"][1]==kernel and sections[".initrd"][1]==archive,
                 "Actual embedded kernel/initramfs differs from build files")
-    distribution, staged = verify_distribution(control_cpio), cpio_entries(test_cpio)
+    distribution, staged = verify_distribution(control_cpio,contract=contract), cpio_entries(test_cpio)
+    verify_transfer(staged)
     additions={RUNNER:runner,PIPE_RUNNER:pipe_runner,PIPE_RECEIVER:pipe_receiver,
                COW_RUNNER:cow_runner,DEMAND_RUNNER:demand_runner,ADOPTION_RUNNER:adoption_runner,
                IPC_RUNNER:ipc_runner,IPC_SERVICE:ipc_service,MIGRATION_RUNNER:migration_runner,
                FAULT_RUNNER:fault_runner,FAULT_PROBE:fault_probe,
                OOM_RUNNER:oom_runner,OOM_PRESSURE:oom_pressure,OOM_SURVIVOR:oom_survivor}
-    require(set(staged)==set(distribution)|set(additions),
-            "Staged archive must add exactly the separate test ELFs")
+    extra_data={TRANSFER_PATH} if contract==STAGED_TRANSFER else set()
+    require(set(staged)==set(distribution)|set(additions)|extra_data,
+            "Staged archive must add exactly the separate test ELFs and required fixture")
     require(all(staged[name]==entry for name,entry in distribution.items()),
             "A common CPIO entry changed")
     for name,payload in additions.items():
@@ -318,7 +347,7 @@ def reproduce(root, out, stage, write_maps):
             command(work,"sbverify","--cert","db.crt",str(image))
 
 
-def verify_identity(root=ROOT, *, write=False):
+def verify_identity(root=ROOT, *, write=False, contract=STAGED_TRANSFER):
     root=Path(root).resolve()
     out,stage=root/"build",root/"build/supervisor-staging"
     path=stage/"identity.json"
@@ -327,6 +356,7 @@ def verify_identity(root=ROOT, *, write=False):
     evidence=load(root,"verify-vm-evidence.py")
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=root,text=True).strip()
     build=evidence.verify_build(root,commit)
+    verify_archive_contract(build,contract)
     require(build.get("profile")=="default" and not subprocess.check_output(
         ["git","status","--porcelain","--untracked-files=normal"],cwd=root),
         "Staging requires the clean, ordinary production build")
@@ -341,7 +371,7 @@ def verify_identity(root=ROOT, *, write=False):
          stage/PIPE_RECEIVER,stage/COW_RUNNER,stage/DEMAND_RUNNER,stage/ADOPTION_RUNNER,stage/IPC_RUNNER,stage/IPC_SERVICE,stage/MIGRATION_RUNNER,stage/FAULT_RUNNER,stage/FAULT_PROBE,
          stage/OOM_RUNNER,stage/OOM_PRESSURE,stage/OOM_SURVIVOR))
     require(build["initramfs_sha256"]==digest(control_cpio),"Distribution receipt archive mismatch")
-    common=verify_contents(control,test,kernel,control_cpio,test_cpio,runner,pipe_runner,pipe_receiver,cow_runner,demand_runner,adoption_runner,ipc_runner,ipc_service,migration_runner,fault_runner,fault_probe,oom_runner,oom_pressure,oom_survivor)
+    common=verify_contents(control,test,kernel,control_cpio,test_cpio,runner,pipe_runner,pipe_receiver,cow_runner,demand_runner,adoption_runner,ipc_runner,ipc_service,migration_runner,fault_runner,fault_probe,oom_runner,oom_pressure,oom_survivor,contract=contract)
     for elf in (runner,pipe_runner,pipe_receiver,cow_runner,demand_runner,adoption_runner,ipc_runner,ipc_service,migration_runner,fault_runner,fault_probe,oom_runner,oom_pressure,oom_survivor):
         load(root,"verify-user-abi.py").verify(elf)
     oom_layout=load(root,"verify-oom-workload.py").verify_layout(oom_pressure)
@@ -370,6 +400,9 @@ def verify_identity(root=ROOT, *, write=False):
             "map_sha256":{v:sha(stage/(v+".map")) for v in ("control","test")},
             "control":describe(control_unsigned,control_signed,control),
             "test":describe(test_unsigned,test_signed,test)}
+    if contract==STAGED_TRANSFER:
+        result["initramfs_contract"]=contract
+        result["transfer_fixture"]={"path":TRANSFER_PATH,"size":len(TRANSFER_BYTES),"sha256":digest(TRANSFER_BYTES)}
     require(result["control"]["signed_sha256"]!=result["test"]["signed_sha256"],"Expected distinct signed images")
     if write:
         path.write_text(json.dumps(result,sort_keys=True,indent=2)+"\n",encoding="utf-8")
@@ -378,13 +411,13 @@ def verify_identity(root=ROOT, *, write=False):
     return result
 
 
-def verify_pair(root, cpus, no_hpet=False, guest_oom=False):
+def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=STAGED_TRANSFER):
     require(not guest_oom or not no_hpet,"OOM pair requires HPET")
     root=Path(root).resolve()
     clock_suffix="-no-hpet" if no_hpet else ""
     path=root/"build/supervisor-staging"/f"pair-cpu{cpus}{clock_suffix}.json"
     path.unlink(missing_ok=True)
-    identity=verify_identity(root)
+    identity=verify_identity(root,contract=contract)
     oom_layout=identity["oom_layout"] if guest_oom else None
     session=load(root,"verify-stage3-session.py")
     processes=load(root,"verify-processes.py")
@@ -470,17 +503,19 @@ def main():
     mode.add_argument("--cpus",type=int,choices=(1,2))
     parser.add_argument("--no-hpet",action="store_true")
     parser.add_argument("--guest-oom",action="store_true")
+    parser.add_argument("--archive-contract",choices=(STAGED_TRANSFER,SHARED_TRANSFER),default=STAGED_TRANSFER,
+                        help="Select shared-transfer-v1 only for original historical archives")
     args=parser.parse_args()
     if args.distribution_archive is not None:
         require(not args.no_hpet and not args.guest_oom,"Clock/OOM options require paired sessions")
-        verify_distribution(args.distribution_archive.read_bytes())
-        print("Verified distribution archive without historical/staged pipe workloads")
+        verify_distribution(args.distribution_archive.read_bytes(),contract=args.archive_contract)
+        print("Verified distribution archive: "+args.archive_contract)
     elif args.write_identity:
         require(not args.no_hpet and not args.guest_oom,"Clock/OOM options require paired sessions")
-        result=verify_identity(args.root,write=True)
+        result=verify_identity(args.root,write=True,contract=args.archive_contract)
         print("Verified signed image identity: "+json.dumps(result,sort_keys=True))
     else:
-        print("Verified paired real supervisor sessions: "+json.dumps(verify_pair(args.root,args.cpus,args.no_hpet,args.guest_oom),sort_keys=True))
+        print("Verified paired real supervisor sessions: "+json.dumps(verify_pair(args.root,args.cpus,args.no_hpet,args.guest_oom,contract=args.archive_contract),sort_keys=True))
     return 0
 
 

@@ -139,26 +139,37 @@ class SoakTests(unittest.TestCase):
         f=fixtures.ImageTests()
         f.setUp()
         elf=b"fixture "+v.MARKER
-        stage=image.append_client(f.control,elf)
-        def check(archive,staged,client=elf):
+        ordinary=f.entries[:-1]
+        control=fixtures.archive(ordinary)
+        stage=image.append_client(control,elf)
+        def check(archive,staged,client=elf,*,contract=image.images.STAGED_TRANSFER):
             a=fixtures.pe(f.kernel,archive)
             b=fixtures.pe(f.kernel,staged)
             return image.verify_contents(image.images.pe_sections(a)[2],image.images.pe_sections(b)[2],
-                                         f.kernel,archive,staged,client)
+                                         f.kernel,archive,staged,client,contract=contract)
         # Use the actual CPIO parsing contract. Synthetic PE is not signed guest evidence.
-        entries=image.images.cpio_entries(f.control)
+        entries=image.images.cpio_entries(control)
         staged_entries=image.images.cpio_entries(stage)
         self.assertEqual(set(staged_entries),set(entries)|{"smp-soak"})
         self.assertTrue(all(staged_entries[k]==value for k,value in entries.items()))
-        self.assertEqual(set(check(f.control,stage)),set(entries))
+        self.assertEqual(set(check(control,stage)),set(entries))
+        self.assertNotIn(image.images.TRANSFER_PATH,staged_entries)
+        historic=image.images.SHARED_TRANSFER
+        historical_stage=image.append_client(f.control,elf,contract=historic)
+        self.assertEqual(set(check(f.control,historical_stage,contract=historic)),set(entries)|{image.images.TRANSFER_PATH})
+        for a,b,contract in ((f.control,historical_stage,image.images.STAGED_TRANSFER),
+                             (control,stage,historic),
+                             (control,fixtures.archive([*f.entries,("smp-soak",elf)]),image.images.STAGED_TRANSFER)):
+            with self.assertRaises(ValueError):
+                check(a,b,contract=contract)
         for name,payload in (("smp-soak",b"fixture"),("subdir/smp-soak",b"fixture"),("renamed",elf)):
             with self.assertRaises(ValueError):
-                image.images.verify_distribution(fixtures.archive([*f.entries,(name,payload)]))
-        for bad in (f.control,fixtures.archive([*f.entries,("smp-soak",b"wrong")]),
-                    fixtures.archive([*f.entries,("smp-soak",elf),("extra",b"x")]),
-                    fixtures.archive([("init",b"wrong") if n=="init" else (n,p) for n,p in f.entries]+[("smp-soak",elf)])):
+                image.images.verify_distribution(fixtures.archive([*ordinary,(name,payload)]))
+        for bad in (control,fixtures.archive([*ordinary,("smp-soak",b"wrong")]),
+                    fixtures.archive([*ordinary,("smp-soak",elf),("extra",b"x")]),
+                    fixtures.archive([("init",b"wrong") if n=="init" else (n,p) for n,p in ordinary]+[("smp-soak",elf)])):
             with self.assertRaises(ValueError):
-                check(f.control,bad)
+                check(control,bad)
 
 if __name__=="__main__":
     unittest.main()

@@ -77,8 +77,7 @@ for app in init fault shell svc_ok svc_fail svc_hang orphan_parent manager svc_a
     ld --build-id=none -z noexecstack -s -T "$root/user/user.ld" -o "$app" "${objects[@]}"
     python3 "$root/scripts/verify-user-abi.py" "$app"
 done
-awk 'BEGIN {for (i=0;i<8193;i++) printf "%c",(i*73+int(i/251)*19)%256}' > data/transfer.bin
-files=(stage init fault shell svc_ok svc_fail svc_hang orphan_parent manager svc_alive svc_flaky data data/transfer.bin)
+files=(stage init fault shell svc_ok svc_fail svc_hang orphan_parent manager svc_alive svc_flaky data)
 touch -d @0 "${files[@]}"
 printf '%s\n' "${files[@]}" | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
 python3 "$root/scripts/verify-supervisor-image.py" --distribution-archive initramfs.cpio
@@ -131,6 +130,7 @@ receipt = {
     "rustc_version": run("/usr/bin/rustc", "--version"),
     "gcc_version": run("gcc-13", "-dumpfullversion"),
     "initramfs_sha256": digest(initrd),
+    "initramfs_contract": "staged-transfer-v1",
     "artifacts": {
         name: digest(out / name)
         for name in ("agentos.unsigned.efi", "agentos.efi", "db.cer", "db.esl")
@@ -230,7 +230,12 @@ if ((staging)); then
     AGENTOS_OOM_ELF="$work/oom-pressure" ./oom-loader-tests --ignored --exact loaderAcceptsActualOomPressureElf --nocapture
     cp supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor "$stage_out/"
     touch -d @0 supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor
-    printf '%s\n' "${files[@]}" supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
+    # The transfer fixture belongs only to the foreground test clients.
+    awk 'BEGIN {for (i=0;i<8193;i++) printf "%c",(i*73+int(i/251)*19)%256}' > data/transfer.bin
+    # Creating the file changes the common directory mtime; restore its
+    # canonical metadata before packing the separate test archive.
+    touch -d @0 data data/transfer.bin
+    printf '%s\n' "${files[@]}" data/transfer.bin supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
     cp initramfs.cpio "$stage_out/test.cpio"
     gcc-13 -c "$root/boot/payload.S" -o payload.o
     ld -nostdlib --build-id=none -znocombreloc -T layout.ld -shared -Bsymbolic \

@@ -26,8 +26,8 @@ evidence=load("verify-vm-evidence.py")
 require=images.require
 digest=images.digest
 
-def append_client(archive,elf):
-    original=images.verify_distribution(archive)
+def append_client(archive,elf,*,contract=images.STAGED_TRANSFER):
+    original=images.verify_distribution(archive,contract=contract)
     require(CLIENT not in original,"SMP workload in distribution")
     def encode(name,fields,payload):
         name=name.encode("ascii")+b"\0"
@@ -42,11 +42,11 @@ def append_client(archive,elf):
     return b"".join(encode(n,f,p) for n,(f,p) in original.items())+encode(CLIENT,fields,elf)+encode(
         "TRAILER!!!",(0,0,0,0,1,0,0,0,0,0,0,11,0),b"")
 
-def verify_contents(control,staged,kernel,archive,stage_archive,elf):
+def verify_contents(control,staged,kernel,archive,stage_archive,elf,*,contract=images.STAGED_TRANSFER):
     require(control[".kernel"][1]==staged[".kernel"][1]==kernel and
             control[".initrd"][1]==archive and staged[".initrd"][1]==stage_archive,
             "Signed SMP stage payload differs from common build")
-    original=images.verify_distribution(archive)
+    original=images.verify_distribution(archive,contract=contract)
     added=images.cpio_entries(stage_archive)
     require(set(added)==set(original)|{CLIENT} and all(added[k]==v for k,v in original.items()),
             "SMP stage changed common distribution entries")
@@ -55,11 +55,11 @@ def verify_contents(control,staged,kernel,archive,stage_archive,elf):
             "SMP client not the separate executable")
     return {n:{"size":len(p),"sha256":digest(p)} for n,(_,p) in sorted(original.items())}
 
-def verify_image(root,efi,commit):
+def verify_image(root,efi,commit,*,contract=images.STAGED_TRANSFER):
     root=Path(root)
     out=root/"build"
     stage=out/DIRECTORY
-    base=basic.verify_image(root,out/"agentos.efi",commit)
+    base=basic.verify_image(root,out/"agentos.efi",commit,contract=contract)
     signed=Path(efi).read_bytes()
     require(signed==(stage/"test.efi").read_bytes(),"Actual ESP differs from signed SMP stage")
     control=images.signed_payload((out/"agentos.unsigned.efi").read_bytes(),(out/"agentos.efi").read_bytes())
@@ -67,7 +67,7 @@ def verify_image(root,efi,commit):
     elf=(stage/CLIENT).read_bytes()
     load("verify-user-abi.py").verify(elf)
     common=verify_contents(control,staged,(out/"kernel.elf").read_bytes(),(out/"initramfs.cpio").read_bytes(),
-                           (stage/"test.cpio").read_bytes(),elf)
+                           (stage/"test.cpio").read_bytes(),elf,contract=contract)
     require((stage/"control.relinked.efi").read_bytes()==(out/"agentos.unsigned.efi").read_bytes(),
             "Common loader did not reproduce the ordinary EFI")
     cert=Path(efi).parent/"verified-soak-db.pem"
@@ -86,6 +86,7 @@ def build(root=ROOT):
     stage=out/DIRECTORY
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=root,text=True).strip()
     provenance=evidence.verify_build(root,commit)
+    images.verify_archive_contract(provenance,images.STAGED_TRANSFER)
     require(provenance.get("profile")=="default" and not subprocess.check_output(
         ["git","status","--porcelain","--untracked-files=normal"],cwd=root),
         "SMP staging needs the clean ordinary build")

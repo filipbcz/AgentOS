@@ -94,26 +94,66 @@ class ImageTests(unittest.TestCase):
         self.staged=archive([*self.entries,*self.additions])
         self.kernel=b"kernel fixture"
 
-    def check(self, control, staged, runner=None):
+    def check(self, control, staged, runner=None, *, contract=images.SHARED_TRANSFER):
         a=pe(self.kernel,control)
         b=pe(self.kernel,staged)
         return images.verify_contents(images.signed_payload(a,fake_certificate(a)),
             images.signed_payload(b,fake_certificate(b)),self.kernel,control,staged,
             self.runner if runner is None else runner,self.pipe_runner,self.pipe_receiver,
             self.cow_runner,self.demand_runner,self.adoption_runner,self.ipc_runner,self.ipc_service,self.migration_runner,self.fault_runner,self.fault_probe,
-            self.oom_runner,self.oom_pressure,self.oom_survivor)
+            self.oom_runner,self.oom_pressure,self.oom_survivor,contract=contract)
 
     def test_exact_archive_addition(self):
         result=self.check(self.control,self.staged)
         self.assertEqual(set(result),{name for name,_ in self.entries})
         self.assertNotIn(images.RUNNER,result)
 
+    def test_current_staging_only_transfer_contract(self):
+        ordinary=self.entries[:-1]
+        control=archive(ordinary)
+        current=images.STAGED_TRANSFER
+        historic=images.SHARED_TRANSFER
+        self.assertEqual(set(images.verify_distribution(control)),{n for n,_ in ordinary})
+        self.assertEqual(set(self.check(control,self.staged,contract=current)),{n for n,_ in ordinary})
+        self.assertEqual(images.cpio_entries(self.staged)[images.TRANSFER_PATH][1],images.TRANSFER_BYTES)
+        # Neither version can be selected by omitting or including the file.
+        for a,contract in ((self.control,current),(control,historic),(control,"unknown")):
+            with self.assertRaises(images.VerificationError):
+                images.verify_distribution(a,contract=contract)
+        for bad in (archive([*ordinary,*self.additions]),
+                    archive([*ordinary,(images.TRANSFER_PATH,b"wrong"),*self.additions]),
+                    archive([*ordinary,(images.TRANSFER_PATH,images.TRANSFER_BYTES[:-1]),*self.additions]),
+                    archive([*ordinary,(images.TRANSFER_PATH,bytes(8193)),*self.additions]),
+                    archive([*ordinary,("other/transfer.bin",images.TRANSFER_BYTES),*self.additions]),
+                    archive([*self.entries,*self.additions,(images.TRANSFER_PATH,images.TRANSFER_BYTES)]),
+                    archive([("init",b"changed"),*self.entries[1:],*self.additions]),
+                    archive([*self.entries,*self.additions,("extra",b"x")]),
+                    archive([*self.entries,*self.additions[:-1]])):
+            with self.assertRaises(images.VerificationError):
+                self.check(control,bad,contract=current)
+        for name in (images.TRANSFER_PATH,"other/transfer.bin","renamed"):
+            with self.assertRaises(images.VerificationError):
+                images.verify_distribution(archive([*ordinary,(name,images.TRANSFER_BYTES)]))
+        with self.assertRaises(images.VerificationError):
+            self.check(self.control,self.staged,contract=current)
+
+    def test_explicit_archive_provenance_contract(self):
+        current=images.STAGED_TRANSFER
+        historic=images.SHARED_TRANSFER
+        images.verify_archive_contract({"schema":1,"initramfs_contract":current},current)
+        images.verify_archive_contract({"schema":1},historic)
+        for build,contract in (({},current),({"initramfs_contract":historic},current),
+                               ({"initramfs_contract":current},historic),({"initramfs_contract":None},historic),
+                               ({},"unknown")):
+            with self.assertRaises(images.VerificationError):
+                images.verify_archive_contract(build,contract)
+
     def test_oom_payloads_and_marker_cannot_leak(self):
         for name,data in ((images.OOM_RUNNER,b"elf"),(images.OOM_PRESSURE,b"elf"),
                           (images.OOM_SURVIVOR,b"elf"),("nested/oom-pressure",b"elf"),
                           ("renamed",b"AGENTOS TEST OOM BEGIN")):
             with self.subTest(name=name),self.assertRaises(images.VerificationError):
-                images.verify_distribution(archive([*self.entries,(name,data)]))
+                images.verify_distribution(archive([*self.entries,(name,data)]),contract=images.SHARED_TRANSFER)
         for name in (images.OOM_RUNNER,images.OOM_PRESSURE,images.OOM_SURVIVOR):
             for changed in ([(n,v) for n,v in self.additions if n!=name],
                             [(n,b"wrong" if n==name else v) for n,v in self.additions]):
@@ -124,7 +164,7 @@ class ImageTests(unittest.TestCase):
         for name,data in ((images.FAULT_RUNNER,b"elf"),(images.FAULT_PROBE,b"elf"),
                           ("nested/fault-probe",b"elf"),("renamed",b"AGENTOS TEST FAULT PROBE")):
             with self.subTest(name=name),self.assertRaises(images.VerificationError):
-                images.verify_distribution(archive([*self.entries,(name,data)]))
+                images.verify_distribution(archive([*self.entries,(name,data)]),contract=images.SHARED_TRANSFER)
         for name in (images.FAULT_RUNNER,images.FAULT_PROBE):
             for changed in ([(n,v) for n,v in self.additions if n!=name],
                             [(n,b"wrong" if n==name else v) for n,v in self.additions]):
@@ -135,7 +175,7 @@ class ImageTests(unittest.TestCase):
         for name,data in ((images.MIGRATION_RUNNER,b"elf"),("nested/migration-runner",b"elf"),
                           ("renamed",b"AGENTOS MIGRATION OWNER")):
             with self.subTest(name=name),self.assertRaises(images.VerificationError):
-                images.verify_distribution(archive([*self.entries,(name,data)]))
+                images.verify_distribution(archive([*self.entries,(name,data)]),contract=images.SHARED_TRANSFER)
         for changed in ([(n,v) for n,v in self.additions if n!=images.MIGRATION_RUNNER],
                         [(n,b"wrong" if n==images.MIGRATION_RUNNER else v) for n,v in self.additions]):
             with self.assertRaises(images.VerificationError):
