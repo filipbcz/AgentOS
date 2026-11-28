@@ -404,6 +404,11 @@ def boot(args):
         profile += "-sv-"+supervisor_image
     elif getattr(args, "runtime_process_regression", False):
         profile += "-runtime-process-regression"
+    if extended:
+        # Keep AF_UNIX paths within sockaddr_un.sun_path on CI. This profile
+        # has a fixed ordinary 2-CPU KVM configuration, with optional
+        # foreground process regression, and needs no repeated suffixes.
+        profile = "qemu-cpu2-x2apic" + ("-fg" if getattr(args,"runtime_process_regression",False) else "")
     if basic_smp:
         profile += "-basic-smp"
     if smp_soak:

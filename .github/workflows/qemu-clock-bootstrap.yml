@@ -109,7 +109,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: |
-            build/check/qemu-cpu2-kvm-x2apic-session-runtime-process-regression/
+            build/check/qemu-cpu2-x2apic-fg/
             build/build-provenance.json
             build/agentos.efi
             build/db.esl
