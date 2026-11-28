@@ -42,6 +42,11 @@ static gRuntimeEnabled: AtomicBool = AtomicBool::new(false);
 static gTerminal: AtomicUsize = AtomicUsize::new(0);
 static gMigrations: AtomicUsize = AtomicUsize::new(0);
 static gRemoteWakeups: AtomicUsize = AtomicUsize::new(0);
+// Ordinary per-CPU IPI accounting: distinguish local wakeup traffic,
+// remote dispatch and completed ISR/EOI. Slots are not APIC identities.
+static gIpiSelf: [AtomicUsize;MAX_CPUS]=[EMPTY_CPU;MAX_CPUS];
+static gIpiRemote: [AtomicUsize;MAX_CPUS]=[EMPTY_CPU;MAX_CPUS];
+static gIpiHandled: [AtomicUsize;MAX_CPUS]=[EMPTY_CPU;MAX_CPUS];
 
 // All runqueue entries, including selection and the retiring-stack hazard,
 // are protected by their own CPU gate. IRQs must already be masked. A transfer
@@ -182,25 +187,20 @@ unsafe fn timestamp() -> u64 { crate::tsc::read() }
 struct IdleSample { wakes: u64, timers: u32, elapsed: u64, active: u64 }
 
 #[derive(Clone, Copy)]
-struct Lapic(usize);
+struct Lapic(crate::local_apic::LocalApic);
 impl Lapic {
-    unsafe fn read(self, offset: usize) -> u32 { ptr::read_volatile((self.0 + offset) as *const u32) }
-    unsafe fn write(self, offset: usize, value: u32) { ptr::write_volatile((self.0 + offset) as *mut u32, value); }
-    unsafe fn id(self) -> u32 { self.read(0x20) >> 24 }
+    unsafe fn read(self, offset:usize)->u32 { self.0.read(offset) }
+    unsafe fn write(self,offset:usize,value:u32) { self.0.write(offset,value) }
+    unsafe fn id(self)->u32 { self.0.id() }
 
-    unsafe fn validate_mode(self) -> Result<(), Error> {
-        if __cpuid(1).edx & (1 << 9) == 0 { return Err(b"missing APIC"); }
-        let (lo, hi): (u32, u32);
-        asm!("rdmsr", in("ecx") 0x1bu32, out("eax") lo, out("edx") hi);
-        if lo & 0x400 != 0 { return Err(b"x2APIC mode active; xAPIC MMIO transport unsupported"); }
-        if lo & 0xc00 != 0x800 || ((hi as usize) << 32 | (lo as usize & 0xfffff000)) != self.0 {
-            return Err(b"xAPIC base or mode");
-        }
-        Ok(())
-    }
-
-    unsafe fn enable(self) -> Result<(), Error> {
-        self.validate_mode()?;
+    unsafe fn enable(self,bsp:bool)->Result<(),Error> {
+        self.0.configure(bsp)?;
+        // Quiesce inherited unused LVTs in addition to the active timer/LINTs.
+        let max_lvt=(self.read(0x30)>>16)&0xff;
+        if max_lvt>=3 { self.write(0x370,MASK|0xff); }
+        if max_lvt>=4 { self.write(0x340,MASK); }
+        if max_lvt>=5 { self.write(0x330,MASK); }
+        if max_lvt>=6 { self.write(0x2f0,MASK); }
         self.write(0x80, 0);             // task priority
         self.write(0x350, MASK);          // LINT0 (firmware ExtINT)
         self.write(0x360, MASK);          // LINT1
@@ -239,14 +239,14 @@ impl Lapic {
         Ok((per_10ms, clock.tsc_hz().unwrap_or(tsc_hz)))
     }
 
-    unsafe fn send_runtime(self, target: LegacyDestination, command: u32) -> Result<(), Error> {
+    unsafe fn send_runtime(self, target: u32, command: u32) -> Result<(), Error> {
         let start = crate::system_clock::millis();
-        self.write(0x310, target.high());
-        self.write(0x300, command);
+        if self.0.pending() { return Err(b"previous IPI still pending"); }
+        self.0.dispatch(target,command)?;
         // An already completed delivery does not depend on clock health.
         // Bound a genuinely pending delivery even if all clocks stop.
         for _ in 0..100_000_000u32 {
-            if self.read(0x300) & (1 << 12) == 0 { return Ok(()); }
+            if !self.0.pending() { return Ok(()); }
             let (Some(before), Some(now)) = (start, crate::system_clock::millis()) else {
                 return Err(b"IPI system clock unavailable");
             };
@@ -256,10 +256,11 @@ impl Lapic {
         Err(b"IPI delivery polling limit")
     }
 
-    unsafe fn send(self, target: LegacyDestination, command: u32, clock: &BringupClock) -> Result<(), Error> {
-        self.write(0x310, target.high());
-        self.write(0x300, command);
-        clock.wait_until(1_000_000_000, || self.read(0x300) & (1 << 12) == 0)
+    unsafe fn send(self, target: u32, command: u32, clock: &BringupClock) -> Result<(), Error> {
+        if self.0.pending() { return Err(b"previous IPI still pending"); }
+        self.0.dispatch(target,command)?;
+        if !self.0.pending() { return Ok(()); }
+        clock.wait_until(1_000_000_000, || !self.0.pending())
             .map_err(|error| match error {
                 WaitError::Timeout => b"IPI delivery timeout" as Error,
                 WaitError::Unresponsive => b"IPI reference clock stopped" as Error,
@@ -332,10 +333,12 @@ impl Cpu {
         if aTarget.fWakePending.swap(true, Ordering::AcqRel) { return; }
         // Runtime IPI waits follow the same resilient absolute clock as
         // all other deadlines. Never retry the ICR command after timeout.
+        let counter=if self.expected_id==aTarget.expected_id { &gIpiSelf } else { &gIpiRemote };
+        counter[self.slot.index()].fetch_add(1,Ordering::Release);
         let delivery = if gRuntimeEnabled.load(Ordering::Acquire) {
-            self.apic.send_runtime(aTarget.legacy_target, RESCHEDULE)
+            self.apic.send_runtime(aTarget.expected_id, RESCHEDULE)
         } else { self.local_reference().ok_or(b"unqualified local TSC" as Error)
-            .and_then(|clock| self.apic.send(aTarget.legacy_target, RESCHEDULE, &clock)) };
+            .and_then(|clock| self.apic.send(aTarget.expected_id, RESCHEDULE, &clock)) };
         if delivery.is_err() {
             serial(b"SMP FAILED: reschedule IPI delivery\r\n"); halt();
         }
@@ -430,6 +433,10 @@ impl Cpu {
 
     unsafe fn run_task(&self) -> Result<(), Error> {
         let id = self.apic.id();
+        let mut mode=Diagnostic::new(b"AGENTOS LAPIC");
+        mode.field(b" APIC=",u64::from(id));
+        mode.field(b" BASE=",self.apic.0.base());
+        mode.publish(self);
         self.apic.write(0x320, TIMER);    // one-shot, unmasked
         for wakeup in 1..=WAKEUPS {
             self.apic.write(0x380, self.interval);
@@ -855,6 +862,9 @@ unsafe extern "C" fn timer_interrupt(context: *mut Context) -> usize {
         serial(b"SMP FAILED: unexpected timer interrupt\r\n"); halt();
     }
     cpu.apic.write(0xb0, 0);              // EOI before returning to the task
+    if cpu.apic.read(0x170)&1!=0 {
+        serial(b"SMP FAILED: timer EOI incomplete\r\n"); halt();
+    }
     if (*context).rip == ptr::addr_of!(after_hlt) as usize { cpu.hlt_wakes.fetch_add(1, Ordering::Release); }
     cpu.interrupts.fetch_add(1, Ordering::Release);
     let (pScheduled, pIdle) = {
@@ -924,6 +934,10 @@ unsafe extern "C" fn reschedule_interrupt(aContext: *mut Context) -> usize {
     }
     pCpu.fWakePending.store(false, Ordering::Release);
     pCpu.apic.write(0xb0, 0);
+    if pCpu.apic.read(0x170)&8!=0 {
+        serial(b"SMP FAILED: reschedule EOI incomplete\r\n"); halt();
+    }
+    gIpiHandled[pCpu.slot.index()].fetch_add(1,Ordering::Release);
     if (*aContext).user() && (*aContext).rsp >= 1usize << 47 { return user_fault(13, 0, 0); }
     pCpu.switch(aContext as usize, false)
 }
@@ -1244,7 +1258,7 @@ unsafe extern "C" fn dispatch_syscall(ctx: &mut Context) -> usize {
 #[no_mangle]
 unsafe extern "C" fn ap_main(cpu: &'static Cpu) -> ! {
     cpu.descriptors.as_ref().unwrap().load();
-    match cpu.apic.enable().and_then(|_| {
+    match cpu.apic.enable(false).and_then(|_| {
         cpu.initialize_local_cpu()?;
         // On the TSC-only bring-up path each AP must first measure its
         // own rate against PIT. Do not use the BSP's raw TSC as its clock.
@@ -1328,12 +1342,12 @@ unsafe fn start_ap(cpu: &Cpu, root: usize, base: usize, stack: usize, clock: &Br
     ((mailbox+44) as *mut u16).write(24);
     ((mailbox+48) as *mut usize).write(ap_main as *const () as usize);
     fence(Ordering::SeqCst);
-    cpu.apic.send(cpu.legacy_target, 0xc500, clock)?; // level-triggered INIT, assert
+    cpu.apic.send(cpu.expected_id, 0xc500, clock)?; // level-triggered INIT, assert
     clock.delay_ns(10_000_000).map_err(|_| b"AP INIT delay reference stopped" as Error)?;
     let sipi = 0x4600 | (base >> 12) as u32;
-    cpu.apic.send(cpu.legacy_target, sipi, clock)?;
+    cpu.apic.send(cpu.expected_id, sipi, clock)?;
     clock.delay_ns(200_000).map_err(|_| b"AP SIPI delay reference stopped" as Error)?;
-    cpu.apic.send(cpu.legacy_target, sipi, clock)?;
+    cpu.apic.send(cpu.expected_id, sipi, clock)?;
     clock.wait_until(2_000_000_000, || {
         let _ = crate::system_clock::millis();
         cpu.complete.load(Ordering::Acquire) != 0
@@ -1357,18 +1371,18 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     if !guarded { return Err(b"kernel stack guard probe"); }
     serial(b"AGENTOS KERNEL STACK GUARD OK\r\n");
     if platform.legacy_pic { out(0x21, 0xff); out(0xa1, 0xff); }
-    let apic = Lapic(platform.lapic);
-    // Validate the actual mode before reading the MMIO ID, then reject the
-    // entire unaddressable enabled topology before programming any IPI.
-    apic.validate_mode()?;
-    let bsp = apic.id();
     let roster = platform.topology.enabled();
+    // Until native interrupt remapping is implemented, reject the entire
+    // enabled topology that cannot be externally routed without truncation.
+    for &id in roster.ids() { roster.legacy_target(id)?; }
+    let apic = Lapic(crate::local_apic::LocalApic::select(platform.lapic)?);
+    let bsp = apic.id();
     let bsp_slot = roster.validate_legacy(bsp)?;
     if !platform.topology.online_capable().ids().is_empty() {
         log.event(1, b"MADT: online-capable CPUs offline; CPU hotplug unsupported");
     }
     let ids = roster.ids();
-    apic.enable()?;
+    apic.enable(true)?;
     let (clock,boot_rate) = if physical_ready {
         (BringupClock::Physical(ReferenceClock::select(platform.pm_timer,crate::hpet::reference())
             .ok_or(b"no progressing hardware reference clock" as Error)?),None)
@@ -1633,5 +1647,18 @@ pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), E
         crate::log_policy::Level::Info, b"service manager session stopped");
     serial(b"AGENTOS MANAGER SESSION STOP PID="); hex(pid as u64);
     serial(b" STATUS=0000000000000000 FRAMES=OK\r\n");
+    for pCpu in registeredCpus() {
+        let slot=pCpu.slot.index();
+        // Observe completed ISRs before local dispatch count: handled-self
+        // is a conservative lower bound on remote deliveries.
+        let handled=gIpiHandled[slot].load(Ordering::Acquire);
+        let mut line=Diagnostic::new(b"AGENTOS LAPIC IRQ");
+        line.field(b" APIC=",u64::from(pCpu.expected_id));
+        line.field(b" SELF=",gIpiSelf[slot].load(Ordering::Acquire) as u64);
+        line.field(b" REMOTE=",gIpiRemote[slot].load(Ordering::Acquire) as u64);
+        line.field(b" HANDLED=",handled as u64);
+        line.field(b" TIMERS=",pCpu.runtime_timer_irqs.load(Ordering::Acquire) as u64);
+        line.publish(cpu);
+    }
     Ok(())
 }

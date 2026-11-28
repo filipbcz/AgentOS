@@ -8,6 +8,7 @@ mod paging;
 mod exceptions;
 mod acpi;
 mod cpu_topology;
+mod local_apic;
 mod pci;
 mod pci_irq;
 mod dma;

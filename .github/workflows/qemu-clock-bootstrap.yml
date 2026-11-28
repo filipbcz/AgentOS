@@ -95,6 +95,12 @@ jobs:
           python3 scripts/qemu-no-acpi-timers.py --cpus "$CPU_COUNT" --accel kvm \
             --profile deferred --supervisor-image test \
             --ovmf-code "$code" --ovmf-vars "$vars" --timeout 180
+      - name: Active low-ID x2APIC on the ordinary signed image
+        if: matrix.cpus == 2
+        run: |
+          python3 scripts/qemu-smoke.py --cpus 2 --accel kvm --x2apic --session --runtime-process-regression \
+            --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+            --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --timeout 180
       - name: Preserve real platform, boot and failure evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -103,6 +109,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: |
+            build/check/qemu-cpu2-kvm-x2apic-session-runtime-process-regression/
             build/build-provenance.json
             build/agentos.efi
             build/db.esl

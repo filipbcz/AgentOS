@@ -47,6 +47,10 @@ for pTest in "${pTests[@]}"; do
     "$pPython" "$pTest" -v
 done
 
+printf 'Testing local APIC mode policy and full physical ICR encoding with %s\n' "$pRustc"
+"$pRustc" --edition 2021 --test "$pRoot/scripts/tests/local-apic-host.rs" -o "$pOut/local-apic-tests"
+"$pOut/local-apic-tests"
+
 printf 'Testing canonical input and the actual TTY driver with %s\n' "$pRustc"
 # This harness also includes line.rs's unit tests. Only port I/O and the IRQ
 # route are replaced; the input discipline and Terminal implementation are real.

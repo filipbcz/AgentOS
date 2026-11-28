@@ -549,8 +549,18 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                     "Foreground migration aliased the live PID1 address space")
         require(int(pExit[2],16) not in {x["cr3"] for x in pAdoption["natural_exits"]},
                 "Adoption descendant aliased the living PID1 address space")
-    require(aLog[pEnds[0].end():] in (b"[INFO] INTERACTIVE SHELL STOPPED\r\n",b""),
-            "Unexpected data after kernel session completion")
+    if b"AGENTOS LAPIC " in aLog:
+        spec=importlib.util.spec_from_file_location("localApic",Path(__file__).with_name("verify-local-apic.py"))
+        verifier=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        try:
+            verifier.verify(aLog,bootCpuRoster(aLog,aCpus,aBasicSmp=aBasicSmp),session=True)
+        except ValueError as error:
+            raise VerificationError(str(error)) from error
+    else:
+        # Preserve exact historical transcript contracts (before APIC accounting).
+        require(aLog[pEnds[0].end():] in (b"[INFO] INTERACTIVE SHELL STOPPED\r\n",b""),
+                "Unexpected data after kernel session completion")
     result={"root_pid":pRoot,"shell_pid":pShell,"core_pid":pCorePid,
             "restarted_pids":sorted(int(pMatch[1],16) for pMatch in pExits),"idle":pIdle}
     if aSmpSoak:

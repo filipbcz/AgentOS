@@ -58,6 +58,7 @@ def main():
     parser.add_argument("--no-hpet", action="store_true", help="Disable HPET in actual QEMU hardware")
     parser.add_argument("--accel", choices=("tcg","kvm"), default="tcg",
                         help="Use real KVM for matching control runs; ordinary regression defaults to TCG")
+    parser.add_argument("--x2apic",action="store_true",help="Require active low-ID x2APIC on two KVM CPUs")
     parser.add_argument("--session", action="store_true",
                         help="Drive UART/PS2 editing, service control, runtime idle and shutdown")
     parser.add_argument("--runtime-process-regression", action="store_true",
@@ -348,6 +349,10 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
 def boot(args):
     basic_smp=getattr(args,"basic_smp",False)
     smp_soak=getattr(args,"smp_soak",False)
+    extended=getattr(args,"x2apic",False)
+    if extended and (args.accel!="kvm" or args.cpus!=2 or not args.session or args.no_hpet or
+                     basic_smp or getattr(args,"supervisor_image",None) is not None):
+        raise ValueError("x2APIC proof requires the ordinary two-CPU KVM HPET session")
     if smp_soak and not basic_smp:
         raise ValueError("SMP soak requires the explicit 4/8 CPU session profile")
     if basic_smp:
@@ -391,6 +396,8 @@ def boot(args):
         profile += "-no-hpet"
     if args.accel != "tcg":
         profile += "-"+args.accel
+    if extended:
+        profile += "-x2apic"
     if args.session:
         profile += "-session"
     if supervisor_image is not None:
@@ -482,8 +489,8 @@ def boot(args):
         serial_options = ["-serial", f"file:{serial}"]
     qemu = [
         "qemu-system-x86_64",
-        "-machine", f"q35,accel={args.accel},smm=on,hpet=" + ("off" if args.no_hpet else "on"),
-        "-cpu", "host,x2apic=off,invtsc=on,enforce=on" if args.accel=="kvm" else "max",
+        "-machine", f"q35,accel={args.accel},smm=on,hpet=" + ("off" if args.no_hpet else "on") + (",kernel-irqchip=on" if extended else ""),
+        "-cpu", ("host,x2apic="+("on" if extended else "off")+",invtsc=on,enforce=on") if args.accel=="kvm" else "max",
         "-smp", str(args.cpus), "-m", str(args.memory_mib),
         "-global", "driver=cfi.pflash01,property=secure,value=on",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={args.ovmf_code}",
@@ -641,6 +648,8 @@ def boot(args):
             raw_log=serial.read_bytes()
             supervisor.verify_absent((raw_log[:lo]+raw_log[hi:]).decode("ascii"))
             soak_interval=raw_log[lo:hi].decode("ascii").replace("\r\n","\n")
+    lapic=load("local_apic_evidence","verify-local-apic.py")
+    lapic_result=lapic.verify(serial.read_bytes(),apics,session=args.session,extended=extended)
     bases = re.findall(r"(?m)^\[INFO\] KERNEL IMAGE BASE=([0-9a-f]{16})\r?$", text)
     if len(bases) != 1:
         raise RuntimeError(f"Expected one actual runtime kernel image address: {bases}")
@@ -659,6 +668,7 @@ def boot(args):
         "accelerator":args.accel,"qmp_kvm":actual_kvm,
         "qemu_version":subprocess.check_output(["qemu-system-x86_64","--version"],text=True).splitlines()[0],
         "source_commit": commit,
+        "local_apic": lapic_result,
         "physical_oom": oom_proof,
         "cpus": args.cpus,
         "memory_mib": args.memory_mib,
