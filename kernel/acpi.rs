@@ -94,7 +94,145 @@ impl PciWindows {
     }
 }
 
+// Firmware description only. Neither a well-framed table nor a declared
+// capability proves source coverage, register capabilities, or ownership of
+// inherited interrupt/DMA state. No address from these tables is mapped here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DmarDescription {
+    Absent, Invalid, UnsupportedRevision, NoIr, OptOut, IrDeclared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IvrsDescription {
+    Absent, Invalid, UnsupportedRevision, HardwareDescribed,
+}
+
+impl DmarDescription {
+    pub(crate) fn diagnostic(self) -> &'static [u8] {
+        match self {
+            Self::Absent => b"DMAR: absent from ACPI root",
+            Self::Invalid => b"DMAR: invalid or duplicate firmware description",
+            Self::UnsupportedRevision => b"DMAR: unrecognized revision",
+            Self::NoIr => b"DMAR: basic framing OK; interrupt remapping not declared",
+            Self::OptOut => b"DMAR: basic framing OK; firmware x2APIC opt-out",
+            Self::IrDeclared => b"DMAR: basic framing OK; interrupt remapping declared",
+        }
+    }
+
+    fn observe(&mut self, table: Option<&[u8]>) {
+        *self = if *self == Self::Absent { dmar_description(table) } else { Self::Invalid };
+    }
+}
+
+impl IvrsDescription {
+    pub(crate) fn diagnostic(self) -> &'static [u8] {
+        match self {
+            Self::Absent => b"IVRS: absent from ACPI root",
+            Self::Invalid => b"IVRS: invalid or duplicate firmware description",
+            Self::UnsupportedRevision => b"IVRS: unrecognized revision",
+            Self::HardwareDescribed => b"IVRS: basic framing OK; IOMMU described",
+        }
+    }
+
+    fn observe(&mut self, table: Option<&[u8]>) {
+        *self = if *self == Self::Absent { ivrs_description(table) } else { Self::Invalid };
+    }
+}
+
+fn description_header(table: &[u8], signature: &[u8; 4]) -> bool {
+    table.len() >= 48 && table.get(..4) == Some(signature.as_slice()) &&
+        u32_at(table, 4).map(|n| n as usize) == Some(table.len()) && checksum(table)
+}
+
+fn remapping_record(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let length = u16::from_le_bytes(rest.get(2..4)?.try_into().ok()?) as usize;
+    if length < 4 { return None; }
+    Some((rest.get(..length)?, rest.get(length..)?))
+}
+
+// Intel VT-d rev 5.0 section 8.3/8.3.1: DRHD's Size is a log2 page
+// count, not a byte count. Only check basic encoding, never dereference.
+fn drhd_framing(record: &[u8]) -> Option<()> {
+    if record.len() < 16 || record[4] & !1 != 0 || record[5] & 0xf0 != 0 {
+        return None;
+    }
+    let size = 4096u64 << record[5];
+    let base = u64_at(record, 8)?;
+    if base == 0 || base & (size - 1) != 0 || base.checked_add(size).is_none() {
+        return None;
+    }
+    let mut scopes = &record[16..];
+    while !scopes.is_empty() {
+        let length = *scopes.get(1)? as usize;
+        if length < 6 { return None; }
+        let entry = scopes.get(..length)?;
+        if matches!(entry[0], 1..=5) &&
+            (length < 8 || length % 2 != 0 ||
+             entry[6..].chunks_exact(2).any(|path| path[0] >= 32 || path[1] >= 8)) {
+            return None;
+        }
+        scopes = &scopes[length..];
+    }
+    Some(())
+}
+
+// Intel VT-d section 8.1/8.2. This is deliberately not a complete DMAR
+// semantic validator: other structures and source-to-unit coverage still
+// require the backend. Unknown records are skipped by their bounded length.
+fn dmar_description(table: Option<&[u8]>) -> DmarDescription {
+    use DmarDescription::*;
+    let Some(table) = table else { return Invalid; };
+    if !description_header(table, b"DMAR") { return Invalid; }
+    if table[8] != 1 { return UnsupportedRevision; }
+    if table[37] & !7 != 0 || table[38..48].iter().any(|&b| b != 0) { return Invalid; }
+    let mut rest = &table[48..];
+    let mut drhd = false;
+    while !rest.is_empty() {
+        let Some((record, next)) = remapping_record(rest) else { return Invalid; };
+        if record[..2] == [0, 0] {
+            if drhd_framing(record).is_none() { return Invalid; }
+            drhd = true;
+        }
+        rest = next;
+    }
+    if !drhd { return Invalid; }
+    if table[37] & 1 == 0 { NoIr }
+    else if table[37] & 2 != 0 { OptOut }
+    else { IrDeclared }
+}
+
+// AMD IOMMU rev 3.10 section 5.2: distinguish IVRS from Intel DMAR,
+// and check the basic IVDB framing/known IVHD fixed header sizes. No
+// inference of XTSup, device coverage or active state from this summary.
+fn ivrs_description(table: Option<&[u8]>) -> IvrsDescription {
+    use IvrsDescription::*;
+    let Some(table) = table else { return Invalid; };
+    if !description_header(table, b"IVRS") { return Invalid; }
+    if !matches!(table[8], 1 | 2) { return UnsupportedRevision; }
+    if table[40..48].iter().any(|&b| b != 0) { return Invalid; }
+    let mut rest = &table[48..];
+    let mut ivhd = false;
+    while !rest.is_empty() {
+        let Some((record, next)) = remapping_record(rest) else { return Invalid; };
+        let minimum = match record[0] {
+            0x10 => 24,
+            0x11 => 40,
+            0x40 if table[8] == 2 => 40,
+            0x40 => return Invalid,
+            _ => 0,
+        };
+        if minimum != 0 {
+            if record.len() < minimum || u64_at(record, 8) == Some(0) { return Invalid; }
+            ivhd = true;
+        }
+        rest = next;
+    }
+    if ivhd { HardwareDescribed } else { Invalid }
+}
+
 pub struct Platform {
+    pub(crate) dmar: DmarDescription,
+    pub(crate) ivrs: IvrsDescription,
     pub pci: PciWindows,
     pub lapic: usize,
     pub pm_timer: Option<PmTimer>,
@@ -195,7 +333,8 @@ pub(crate) fn timer_mmio_page_ok(map: &[u8], stride: usize, address: usize) -> b
 
 impl Platform {
     pub(crate) fn new() -> Self {
-        Self { pci: PciWindows::new(), lapic: 0, pm_timer: None, hpet: 0, topology: CpuTopology::new(), legacy_pic: false, legacy_pit_probe: false, ps2_controller: true,
+        Self { dmar: DmarDescription::Absent, ivrs: IvrsDescription::Absent,
+        pci: PciWindows::new(), lapic: 0, pm_timer: None, hpet: 0, topology: CpuTopology::new(), legacy_pic: false, legacy_pit_probe: false, ps2_controller: true,
         io_apics: [IoApic { address: 0, gsi: 0 }; 8], io_count: 0,
         serial_irq: IsaInterrupt { gsi: 4, low: false, level: false }, serial_override: false,
         keyboard_irq: IsaInterrupt { gsi: 1, low: false, level: false }, keyboard_override: false }
@@ -271,6 +410,8 @@ pub unsafe fn discover(info: &BootInfo, map: &[u8]) -> Option<Platform> {
         match fw.bytes(address, 4)? {
             b"MCFG" => p.pci.parse(fw.table(address)?)?,
             b"APIC" => p.madt(fw.table(address)?)?,
+            b"DMAR" => p.dmar.observe(fw.table(address)),
+            b"IVRS" => p.ivrs.observe(fw.table(address)),
             b"HPET" => {
                 if hpet_seen { return None; }
                 hpet_seen = true;

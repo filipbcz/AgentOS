@@ -282,3 +282,190 @@ fn madt_cpu_capacity_is_a_count_not_the_largest_id() {
     entries.push(x2apic_record(0,1));
     assert!(parse_madt(&entries).is_none());
 }
+
+// Exercise the actual XSDT discovery (not an independent parser). The
+// host allocation is the only described firmware page; DRHD/IVHD bases
+// are intentionally outside it and must never be read.
+fn remapping_table(signature: &[u8; 4], revision: u8, records: &[u8]) -> Vec<u8> {
+    let mut table = vec![0u8; 48];
+    table[..4].copy_from_slice(signature);
+    table[8] = revision;
+    table.extend_from_slice(records);
+    let len = table.len() as u32;
+    table[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_pm_checksum(&mut table);
+    table
+}
+
+fn dmar_fixture(flags: u8) -> Vec<u8> {
+    let mut unit = vec![0u8; 24];
+    unit[2..4].copy_from_slice(&24u16.to_le_bytes());
+    unit[4] = 1;
+    unit[8..16].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+    unit[16..24].copy_from_slice(&[3, 8, 0, 0, 2, 0, 31, 0]);
+    let mut table = remapping_table(b"DMAR", 1, &unit);
+    table[36] = 47;
+    table[37] = flags;
+    fix_pm_checksum(&mut table);
+    table
+}
+
+fn ivrs_fixture(revision: u8, kind: u8) -> Vec<u8> {
+    let len: usize = if kind == 0x10 { 24 } else { 40 };
+    let mut unit = vec![0u8; len];
+    unit[0] = kind;
+    unit[2..4].copy_from_slice(&(len as u16).to_le_bytes());
+    unit[6..8].copy_from_slice(&0x40u16.to_le_bytes());
+    unit[8..16].copy_from_slice(&0xfed8_0000u64.to_le_bytes());
+    let mut table = remapping_table(b"IVRS", revision, &unit);
+    table[36] = 1; // IVinfo.EFRSup
+    fix_pm_checksum(&mut table);
+    table
+}
+
+fn discover_remapping(tables: &[Vec<u8>]) -> acpi::Platform {
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let mut storage = Box::new(Page([0; 4096]));
+    let base = storage.0.as_ptr() as u64;
+    assert!(base < 1 << 47 && tables.len() <= 12);
+    let mut madt = vec![0u8; 44];
+    madt[..4].copy_from_slice(b"APIC");
+    madt[8] = 5;
+    madt[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+    madt.extend_from_slice(&lapic_record(0, 1));
+    let len = madt.len() as u32;
+    madt[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_pm_checksum(&mut madt);
+    storage.0[256..256+madt.len()].copy_from_slice(&madt);
+
+    let mut xsdt = vec![0u8; 36];
+    xsdt[..4].copy_from_slice(b"XSDT");
+    xsdt[8] = 1;
+    xsdt.extend_from_slice(&(base+256).to_le_bytes());
+    for (i, table) in tables.iter().enumerate() {
+        let offset = 512 + i * 256;
+        assert!(table.len() <= 256);
+        storage.0[offset..offset+table.len()].copy_from_slice(table);
+        xsdt.extend_from_slice(&(base+offset as u64).to_le_bytes());
+    }
+    let len = xsdt.len() as u32;
+    xsdt[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_pm_checksum(&mut xsdt);
+    storage.0[64..64+xsdt.len()].copy_from_slice(&xsdt);
+
+    let rsdp = &mut storage.0[..36];
+    rsdp[..8].copy_from_slice(b"RSD PTR ");
+    rsdp[15] = 2;
+    rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+    rsdp[24..32].copy_from_slice(&(base+64).to_le_bytes());
+    rsdp[8] = 0u8.wrapping_sub(rsdp[..20].iter().fold(0u8, |sum,b| sum.wrapping_add(*b)));
+    rsdp[32] = 0u8.wrapping_sub(rsdp.iter().fold(0u8, |sum,b| sum.wrapping_add(*b)));
+
+    let mut map = [0u8; 40];
+    map[..4].copy_from_slice(&9u32.to_le_bytes());
+    map[8..16].copy_from_slice(&base.to_le_bytes());
+    map[24..32].copy_from_slice(&1u64.to_le_bytes());
+    let info = BootInfo { rsdp: base, descriptor_size: 40, framebuffer: std::ptr::null_mut(),
+        stride: 0, height: 0 };
+    let platform = unsafe { acpi::discover(&info, &map) }.expect("MADT remains usable");
+    assert_eq!(platform.topology.enabled().ids(), &[0]);
+    platform
+}
+
+#[test]
+fn remapping_discovery_absence_and_vendor_declarations() {
+    use acpi::{DmarDescription as D, IvrsDescription as I};
+    let missing = discover_remapping(&[]);
+    assert_eq!((missing.dmar, missing.ivrs), (D::Absent, I::Absent));
+    for (flags, expected) in [(0, D::NoIr), (1, D::IrDeclared), (3, D::OptOut), (5, D::IrDeclared)] {
+        let p = discover_remapping(&[dmar_fixture(flags)]);
+        assert_eq!((p.dmar, p.ivrs), (expected, I::Absent));
+    }
+    for (rev, kind) in [(1, 0x10), (1, 0x11), (2, 0x40)] {
+        let p = discover_remapping(&[ivrs_fixture(rev, kind)]);
+        assert_eq!((p.dmar, p.ivrs), (D::Absent, I::HardwareDescribed));
+    }
+    let p = discover_remapping(&[dmar_fixture(1), ivrs_fixture(2, 0x40)]);
+    assert_eq!((p.dmar, p.ivrs), (D::IrDeclared, I::HardwareDescribed));
+}
+
+#[test]
+fn remapping_discovery_rejects_bad_envelopes_and_duplicates() {
+    use acpi::{DmarDescription as D, IvrsDescription as I};
+    for valid in [dmar_fixture(1), ivrs_fixture(1, 0x10)] {
+        for length in [4usize, 35, 36, 47, 48, valid.len()-1] {
+            let mut bad = valid[..length].to_vec();
+            if length >= 36 {
+                bad[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+                fix_pm_checksum(&mut bad);
+            }
+            let p = discover_remapping(&[bad]);
+            if valid[..4] == *b"DMAR" { assert_eq!(p.dmar, D::Invalid); }
+            else { assert_eq!(p.ivrs, I::Invalid); }
+        }
+        let mut bad = valid.clone();
+        bad[9] = bad[9].wrapping_add(1);
+        let p = discover_remapping(&[bad]);
+        if valid[..4] == *b"DMAR" { assert_eq!(p.dmar, D::Invalid); }
+        else { assert_eq!(p.ivrs, I::Invalid); }
+
+        let mut bad = valid.clone();
+        bad[4..8].copy_from_slice(&8192u32.to_le_bytes());
+        let p = discover_remapping(&[bad]);
+        if valid[..4] == *b"DMAR" { assert_eq!(p.dmar, D::Invalid); }
+        else { assert_eq!(p.ivrs, I::Invalid); }
+
+        let p = discover_remapping(&[valid.clone(), valid.clone()]);
+        if valid[..4] == *b"DMAR" { assert_eq!(p.dmar, D::Invalid); }
+        else { assert_eq!(p.ivrs, I::Invalid); }
+
+        let mut future = valid.clone();
+        future[8] = 0xfe;
+        fix_pm_checksum(&mut future);
+        let p = discover_remapping(&[future]);
+        if valid[..4] == *b"DMAR" { assert_eq!(p.dmar, D::UnsupportedRevision); }
+        else { assert_eq!(p.ivrs, I::UnsupportedRevision); }
+    }
+}
+
+#[test]
+fn remapping_discovery_rejects_malformed_known_unit_framing() {
+    use acpi::{DmarDescription as D, IvrsDescription as I};
+    for (offset, value) in [(37, 0x80), (38, 1), (50, 0), (50, 3), (50, 25),
+                            (53, 0x10), (56, 1), (65, 0), (70, 32), (71, 8)] {
+        let mut bad = dmar_fixture(1);
+        bad[offset] = value;
+        fix_pm_checksum(&mut bad);
+        assert_eq!(discover_remapping(&[bad]).dmar, D::Invalid, "offset {}", offset);
+    }
+    for (offset, value) in [(40, 1), (50, 0), (50, 4), (50, 25)] {
+        let mut bad = ivrs_fixture(1, 0x10);
+        bad[offset] = value;
+        fix_pm_checksum(&mut bad);
+        assert_eq!(discover_remapping(&[bad]).ivrs, I::Invalid, "offset {}", offset);
+    }
+    assert_eq!(discover_remapping(&[ivrs_fixture(1, 0x40)]).ivrs, I::Invalid);
+    let mut zero = ivrs_fixture(1, 0x10);
+    zero[56..64].fill(0);
+    fix_pm_checksum(&mut zero);
+    assert_eq!(discover_remapping(&[zero]).ivrs, I::Invalid);
+}
+
+#[test]
+fn remapping_discovery_skips_bounded_unknown_records_without_authorizing_routing() {
+    use acpi::{DmarDescription as D, IvrsDescription as I};
+    let mut dmar = dmar_fixture(1);
+    dmar.extend_from_slice(&[0xff, 0, 4, 0]);
+    let len = dmar.len() as u32;
+    dmar[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_pm_checksum(&mut dmar);
+    let mut ivrs = ivrs_fixture(2, 0x40);
+    ivrs.extend_from_slice(&[0xff, 0, 4, 0]);
+    let len = ivrs.len() as u32;
+    ivrs[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_pm_checksum(&mut ivrs);
+    let p = discover_remapping(&[dmar, ivrs]);
+    assert_eq!((p.dmar, p.ivrs), (D::IrDeclared, I::HardwareDescribed));
+    assert!(p.topology.enabled().legacy_target(256).is_err());
+}

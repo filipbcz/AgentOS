@@ -164,6 +164,14 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     serial(b"AGENTOS PHYSICAL FRAMES OK\r\n");
     let Some(platform) = acpi::discover(info, map) else { log.event(0, b"ACPI DISCOVERY FAILED"); halt(); };
     log.event(2, b"ACPI TABLES READY");
+    if platform.dmar == acpi::DmarDescription::Absent &&
+        platform.ivrs == acpi::IvrsDescription::Absent {
+        log.event(2, b"IOMMU: no DMAR or IVRS in ACPI root");
+    } else {
+        log.event(1, platform.dmar.diagnostic());
+        log.event(1, platform.ivrs.diagnostic());
+        log.event(1, b"IOMMU handoff unverified; legacy IRQ routing not qualified by tables");
+    }
     smp::copy_startup(info.ap_boot);
     let windows = platform.pci.windows();
     let Some(root) = paging::install(info, map, &mut frames, &platform, windows.iter().map(|w| w.mapping())) else {
