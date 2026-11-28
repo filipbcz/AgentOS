@@ -109,6 +109,15 @@ class ExternalProofTests(unittest.TestCase):
         data["events"].pop()
         with self.assertRaises(ValueError): lapic.replay(data)
 
+    def test_actual_hmp_crlf(self):
+        # GDB monitor replies retain QEMU's CRLF, unlike the older LF fixture.
+        trace=fake_trace()
+        for event in trace["events"]:
+            for key in ("before","after"):
+                if key in event:
+                    event[key]=event[key].replace("\n","\r\n")
+        self.assertEqual(lapic.replay(trace)["directions"],[(7,19),(19,7)])
+
     def test_actual_single_cpu_packets(self):
         trace=fake_trace()
         log="\n".join("Sending packet: $vCont;s:p1.%x#00"%e["thread"][1] for e in trace["events"])

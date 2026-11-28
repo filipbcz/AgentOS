@@ -124,7 +124,7 @@ def lapic_state(raw,index):
     h=re.findall(r"(?m)^dumping local APIC state for CPU\s+(\d+)\s*$",raw)
     require(h==[str(index)],"LAPIC state belongs to wrong CPU")
     def vectors(name):
-        rows=re.findall(r"(?m)^"+name+r"\s+([^\r\n]*)$",raw)
+        rows=re.findall(r"(?m)^"+name+r"[ \t]+([^\r\n]*)\r?$",raw)
         require(len(rows)==1,"Missing actual "+name)
         line=rows[0].strip()
         if line=="(none)": return set()
