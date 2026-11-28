@@ -336,3 +336,65 @@ fn adoptedNaturalExitsRemainCollectableOnlyOnceByOriginalRoot() {
     pRoot.release(&mut pFrames);
     assert_eq!(pFrames.used(), 0);
 }
+
+
+// The guest has exactly one system reaper. Independent registry families
+// remain supported and must not acquire or destroy each other's descendants.
+#[test]
+fn twoReaperFamiliesAdoptLiveAndExitedChildrenWithoutCrossAuthority() {
+    let pRegistry = lifecycle::Registry::new();
+    let mut pFrames = frames::Frames::new(8);
+    let pRootA = unsafe { pRegistry.register(&mut pFrames, 1, 0) }.unwrap();
+    let pParentA = unsafe { pRegistry.register(&mut pFrames, 2, 1) }.unwrap();
+    let pLiveA = unsafe { pRegistry.register(&mut pFrames, 3, 2) }.unwrap();
+    let pZombieA = unsafe { pRegistry.register(&mut pFrames, 4, 2) }.unwrap();
+    let pRootB = unsafe { pRegistry.register(&mut pFrames, 17, 0) }.unwrap();
+    let pParentB = unsafe { pRegistry.register(&mut pFrames, 18, 17) }.unwrap();
+    let pLiveB = unsafe { pRegistry.register(&mut pFrames, 19, 18) }.unwrap();
+    let pZombieB = unsafe { pRegistry.register(&mut pFrames, 20, 18) }.unwrap();
+    pZombieA.finish(&mut pFrames, 57);
+    pZombieB.finish(&mut pFrames, 58);
+    pParentA.finish(&mut pFrames, 0);
+    pParentB.finish(&mut pFrames, 0);
+    for (pRoot,pParent,pLive,pZombie,pStatus) in [
+        (1,2,&pLiveA,&pZombieA,57),(17,18,&pLiveB,&pZombieB,58)] {
+        let pState = pLive.snapshot(&mut pFrames);
+        assert_eq!((pState.fParent,pState.fReaper,pState.fStatus),(pRoot,pRoot,None));
+        assert!(!pState.fKillPending && !pState.fCollected);
+        let pState = pZombie.snapshot(&mut pFrames);
+        assert_eq!((pState.fParent,pState.fReaper,pState.fStatus),(pRoot,pRoot,Some(pStatus)));
+        assert_eq!(pRegistry.collect(&mut pFrames,pParent,pState.fPid),Err(-10));
+        let pForeign = if pRoot==1 {17} else {1};
+        assert_eq!(pRegistry.collect(&mut pFrames,pForeign,pState.fPid),Err(-10));
+        let pLivePid=pLive.snapshot(&mut pFrames).fPid;
+        assert_eq!(pRegistry.requestKill(&mut pFrames,pForeign,pLivePid),Err(-1));
+        assert_eq!(pRegistry.collect(&mut pFrames,pRoot,pState.fPid),Ok(pStatus));
+        assert_eq!(pRegistry.collect(&mut pFrames,pRoot,pState.fPid),Err(-10));
+        assert_eq!(pRegistry.collect(&mut pFrames,pRoot,pParent),Ok(0));
+    }
+    pParentA.release(&mut pFrames);
+    pParentB.release(&mut pFrames);
+    pZombieA.release(&mut pFrames);
+    pZombieB.release(&mut pFrames);
+    assert_eq!(pFrames.used(),4);
+    let pBeforeB=pLiveB.snapshot(&mut pFrames);
+    pRootA.finish(&mut pFrames,0);
+    assert!(pLiveA.snapshot(&mut pFrames).fKillPending);
+    assert_eq!(pLiveB.snapshot(&mut pFrames),pBeforeB);
+    pLiveA.finish(&mut pFrames,137);
+    pLiveA.release(&mut pFrames);
+    assert_eq!(pRegistry.collect(&mut pFrames,0,1),Ok(0));
+    pRootA.release(&mut pFrames);
+    assert!(pRegistry.sessionEmpty(&mut pFrames,1));
+    assert_eq!(pRegistry.collect(&mut pFrames,17,19),Err(-11));
+    pLiveB.finish(&mut pFrames,59);
+    assert_eq!(pRegistry.collect(&mut pFrames,17,19),Ok(59));
+    assert_eq!(pRegistry.collect(&mut pFrames,17,19),Err(-10));
+    pLiveB.release(&mut pFrames);
+    pRootB.finish(&mut pFrames,0);
+    assert_eq!(pRegistry.collect(&mut pFrames,0,17),Ok(0));
+    pRootB.release(&mut pFrames);
+    assert!(pRegistry.sessionEmpty(&mut pFrames,17));
+    assert!(!pRegistry.hasProcesses(&mut pFrames));
+    assert_eq!(pFrames.used(),0);
+}

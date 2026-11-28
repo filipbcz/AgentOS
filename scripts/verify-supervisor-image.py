@@ -411,7 +411,7 @@ def verify_identity(root=ROOT, *, write=False, contract=STAGED_TRANSFER):
     return result
 
 
-def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=STAGED_TRANSFER):
+def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=STAGED_TRANSFER, adoption_contract="pid1-coverage-v2"):
     require(not guest_oom or not no_hpet,"OOM pair requires HPET")
     root=Path(root).resolve()
     clock_suffix="-no-hpet" if no_hpet else ""
@@ -462,7 +462,7 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=STAGED_T
             raise VerificationError("Invalid boot root/orphan evidence: "+str(error)) from error
         require(receipt.get("boot_process_contract")=="root-orphan-v1" and
                 receipt.get("boot_roots")==boot_roots,"Missing explicitly verified boot root/orphan contract: "+variant)
-        result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout)
+        result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,aAdoptionContract=adoption_contract)
         require(receipt.get("migration_contract")=="foreground-v1" and receipt.get("migration")==result["runtime_migration"],
                 "Missing explicitly verified migration contract: "+variant)
         require(receipt.get("fault_contract")=="staged-v1" and receipt.get("fault")==result["runtime_fault"],
@@ -482,7 +482,7 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=STAGED_T
     # The independently verified foreground adoption scenario consumes
     # exactly three canonical gate lines only in the staged image. All ordinary
     # shell commands and every other input byte must still be identical.
-    gate=session.ADOPTION_INPUT+session.ADOPTION_BYTES
+    gate=session.ADOPTION_INPUT+session.adoption_bytes(cpus,adoption_contract)
     require(inputs[1].count(gate)==1 and
             inputs[0]==inputs[1].replace(gate,session.ADOPTION_INPUT,1) and
             all(receipts[0].get(k)==receipts[1].get(k) for k in
@@ -505,6 +505,7 @@ def main():
     parser.add_argument("--guest-oom",action="store_true")
     parser.add_argument("--archive-contract",choices=(STAGED_TRANSFER,SHARED_TRANSFER),default=STAGED_TRANSFER,
                         help="Select shared-transfer-v1 only for original historical archives")
+    parser.add_argument("--adoption-contract",choices=("pid1-adoption-v1","pid1-coverage-v2"),default="pid1-coverage-v2")
     args=parser.parse_args()
     if args.distribution_archive is not None:
         require(not args.no_hpet and not args.guest_oom,"Clock/OOM options require paired sessions")
@@ -515,7 +516,7 @@ def main():
         result=verify_identity(args.root,write=True,contract=args.archive_contract)
         print("Verified signed image identity: "+json.dumps(result,sort_keys=True))
     else:
-        print("Verified paired real supervisor sessions: "+json.dumps(verify_pair(args.root,args.cpus,args.no_hpet,args.guest_oom,contract=args.archive_contract),sort_keys=True))
+        print("Verified paired real supervisor sessions: "+json.dumps(verify_pair(args.root,args.cpus,args.no_hpet,args.guest_oom,contract=args.archive_contract,adoption_contract=args.adoption_contract),sort_keys=True))
     return 0
 
 

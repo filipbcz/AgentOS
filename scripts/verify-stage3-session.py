@@ -52,6 +52,13 @@ SUPERVISOR_MISSING = b"run: spawn failed (-2)\r\nagentos> "
 ADOPTION_COMMAND = "run /adoption-runner"
 ADOPTION_INPUT = (ADOPTION_COMMAND+"\r").encode("ascii")
 ADOPTION_BYTES = b"A\rB\rC\r"
+ADOPTION_HISTORICAL="pid1-adoption-v1"
+ADOPTION_COVERAGE="pid1-coverage-v2"
+
+
+def adoption_bytes(cpus,contract):
+    require(contract in (ADOPTION_HISTORICAL,ADOPTION_COVERAGE),"Unknown adoption contract")
+    return ADOPTION_BYTES+(b"D\r" if contract==ADOPTION_COVERAGE and cpus>1 else b"")
 ADOPTION_MARKER = b"AGENTOS ADOPTION TEST "
 REAP_MARKER = b"AGENTOS MANAGER REAP "
 
@@ -130,7 +137,7 @@ def supervisor_prefix(data, shell, shell_cr3, prior_pids, variant, apics, *, pip
     return offset+consumed,result,pids
 
 
-def adoption_prefix(data, root, shell, shell_cr3, prior_pids, variant, apics):
+def adoption_prefix(data, root, shell, shell_cr3, prior_pids, variant, apics, *, contract=ADOPTION_HISTORICAL):
     echo=(ADOPTION_COMMAND+"\r\n").encode("ascii")
     require(data.startswith(echo),"Missing ordinary adoption foreground command")
     if variant=="control":
@@ -141,7 +148,7 @@ def adoption_prefix(data, root, shell, shell_cr3, prior_pids, variant, apics):
     spec=importlib.util.spec_from_file_location("adoption_evidence",Path(__file__).with_name("verify-adoption.py"))
     module=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    consumed,result,pids=module.verify(data[len(echo):],root,shell,shell_cr3,prior_pids,apics,require)
+    consumed,result,pids=module.verify(data[len(echo):],root,shell,shell_cr3,prior_pids,apics,require,contract=contract)
     return len(echo)+consumed,result,pids
 
 
@@ -300,7 +307,8 @@ def verify_idle(aBytes, aCpus=1, aClockMaintenanceMs=1000):
 
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
-           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False):
+           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL):
+    require(aAdoptionContract in (ADOPTION_HISTORICAL,ADOPTION_COVERAGE),"Unknown adoption contract")
     require(not aSmpSoak or aBasicSmp,"SMP soak requires explicit 4/8 CPU session")
     if aBasicSmp:
         require(aCpus in (4,8) and aInput is not None and aKeyboard and aMigrationStaged and aFaultStaged and
@@ -341,7 +349,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             "Unexpected runner invocation outside its foreground interval")
     if aSupervisorImage!="test":
         require(not any(marker in aLog for marker in pWorkloadMarkers
-                        if not (aSmpSoak and marker==b"AGENTOS TEST ")),
+                        if not (aSmpSoak and (marker==b"AGENTOS TEST " or
+                             (marker==ADOPTION_MARKER and aAdoptionContract==ADOPTION_COVERAGE)))),
                 "Acceptance workload ran in the ordinary distribution")
     pTimerCpus = timerCpuCount(aLog,aCpus,aMigrationStaged=aMigrationStaged,aBasicSmp=aBasicSmp)
     pRoots,pChildren,pEnds = (list(pPattern.finditer(aLog)) for pPattern in
@@ -390,13 +399,20 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         except verifier.VerificationError as e:
             raise VerificationError(f"Invalid sustained SMP evidence: {e}") from e
         pSoakLog=pInteractive[:pConsumed]
-        require(all(aLog.count(marker)==pSoakLog.count(marker) for marker in pWorkloadMarkers),
-                "Acceptance evidence outside authenticated SMP interval")
         pStart=pChildren[0].end()+len(READY)
         require(aLog[pStart:pStart+pConsumed]==pSoakLog,"SMP interval boundary differs from actual log")
         pSoak["interval_bytes"]=[pStart,pStart+pConsumed]
         pPrefixPids.update(pNewPids)
         pInteractive=pInteractive[pConsumed:]
+        if aAdoptionContract==ADOPTION_COVERAGE:
+            pConsumed,pAdoption,pNewPids=adoption_prefix(
+                pInteractive,pRoot,pShell,int(pShellExits[0][2],16),
+                pPrior | pPrefixPids,"test",set(bootCpuRoster(aLog,aCpus,aBasicSmp=True)),contract=aAdoptionContract)
+            pSoakLog+=pInteractive[:pConsumed]
+            pPrefixPids.update(pNewPids)
+            pInteractive=pInteractive[pConsumed:]
+        require(all(aLog.count(marker)==pSoakLog.count(marker) for marker in pWorkloadMarkers),
+                "Acceptance evidence outside authenticated SMP interval")
     if aRuntimeProcess:
         # Account for every earlier actual PID, not just the current shell.
         pPrior={int(m[1],16) for m in re.finditer(
@@ -467,13 +483,13 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 pInteractive=pInteractive[pConsumed:]
             pConsumed,pAdoption,pNewPids=adoption_prefix(
                 pInteractive,pRoot,pShell,int(pShellExits[0][2],16),
-                pPrior | pPrefixPids,aSupervisorImage,set(pApicList))
+                pPrior | pPrefixPids,aSupervisorImage,set(pApicList),contract=aAdoptionContract)
             pWorkloadLog+=pInteractive[:pConsumed]
             pPrefixPids.update(pNewPids)
             pInteractive=pInteractive[pConsumed:]
             require(all(aLog.count(marker)==pWorkloadLog.count(marker) for marker in pWorkloadMarkers),
                     "Test evidence outside its authenticated foreground interval")
-    require(aLog.count(REAP_MARKER)==(4 if aSupervisorImage=="test" else 0),
+    require(aLog.count(REAP_MARKER)==(len(pAdoption["normal_collections"])+1 if pAdoption and not pAdoption["absent"] else 0),
             "Missing, duplicated or out-of-scenario unmanaged collection")
     pClean = without_kernel_events(pInteractive)
     pExpected = b"".join(
@@ -485,6 +501,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         require(aInput is not None,"Separate process regression requires actual transmitted bytes")
     if aInput is not None:
         pPrefix=(SMP_SOAK_INPUT if aSmpSoak else runtime_input() if aRuntimeProcess else b"")
+        if aSmpSoak and aAdoptionContract==ADOPTION_COVERAGE:
+            pPrefix+=ADOPTION_INPUT+adoption_bytes(aCpus,aAdoptionContract)
         if aSupervisorImage is not None:
             if aMigrationStaged:
                 pPrefix+=MIGRATION_INPUT
@@ -495,7 +513,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 pPrefix+=OOM_INPUT
             pPrefix+=ADOPTION_INPUT
             if aSupervisorImage=="test":
-                pPrefix+=ADOPTION_BYTES
+                pPrefix+=adoption_bytes(aCpus,aAdoptionContract)
         require(aInput==pPrefix+transmitted_input(pShell,aKeyboard),"Captured transmitted UART bytes differ from scenario")
     pRestart = pInteractive.find(b"service restart flaky\r\n")
     require(pRestart>=0,"No explicit service RESTART command")
@@ -519,7 +537,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     pTail = pPhase[pShellExits[0].end():]
     pShutdown = (f"AGENTOS MANAGER SHUTD ROOT={pRoot:016x} COUNT=00000003\r\n"
                  f"AGENTOS USER KILL PID={pCorePid:016x} PARENT={pRoot:016x} STATUS=0000000000000089\r\n")
-    if aSupervisorImage=="test":
+    if pAdoption and not pAdoption["absent"]:
         child=pAdoption["shutdown_pid"]
         pShutdown+=(f"AGENTOS USER KILL PID={child:016x} PARENT={pRoot:016x} STATUS=0000000000000089\r\n"
                     f"AGENTOS MANAGER REAP ROOT={pRoot:016x} PID={child:016x} STATUS=0000000000000089\r\n")
@@ -547,6 +565,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         if aMigrationStaged:
             require(int(pExit[2],16) not in ({pMigration["cr3"]} | {x["cr3"] for x in pMigration["worker_exits"]}),
                     "Foreground migration aliased the live PID1 address space")
+    if pAdoption and not pAdoption["absent"]:
         require(int(pExit[2],16) not in {x["cr3"] for x in pAdoption["natural_exits"]},
                 "Adoption descendant aliased the living PID1 address space")
     if b"AGENTOS LAPIC " in aLog:
@@ -565,6 +584,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             "restarted_pids":sorted(int(pMatch[1],16) for pMatch in pExits),"idle":pIdle}
     if aSmpSoak:
         result["runtime_smp_soak"]=pSoak
+        if aAdoptionContract==ADOPTION_COVERAGE:
+            result["runtime_adoption"]=pAdoption
     if aRuntimeProcess:
         result["runtime_process_regression"]=pRuntimeRecords
     if aSupervisorImage is not None:
@@ -594,6 +615,7 @@ def main():
     pParser.add_argument("--supervisor-image",choices=("control","test"))
     pParser.add_argument("--migration-staged",action="store_true",help="Use the explicit foreground migration contract")
     pParser.add_argument("--fault-staged",action="store_true",help="Require the separate syscall/fault locality workload")
+    pParser.add_argument("--adoption-contract",choices=(ADOPTION_HISTORICAL,ADOPTION_COVERAGE),default=ADOPTION_HISTORICAL)
     pArgs = pParser.parse_args()
     if pArgs.plan_pid is not None:
         require(not pArgs.runtime_process_regression and pArgs.supervisor_image is None,"Separate process regression uses the QEMU test driver")
@@ -609,7 +631,7 @@ def main():
         pResult = verify(pArgs.log.read_bytes(),pArgs.input.read_bytes() if pArgs.input else None,
                          pArgs.keyboard,pArgs.cpus,aRuntimeProcess=pArgs.runtime_process_regression,
                          aSupervisorImage=pArgs.supervisor_image,aMigrationStaged=pArgs.migration_staged,
-                         aFaultStaged=pArgs.fault_staged)
+                         aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1

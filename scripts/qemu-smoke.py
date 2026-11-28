@@ -296,10 +296,12 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
             reply=(session.SUPERVISOR_MISSING if supervisor_image=="control"
                    else b"exit status 0\r\nagentos> ")
             wait_session(process,capture,serial,lambda data: reply in data[offset:],session.OOM_COMMAND,30)
+    if supervisor_image is not None or smp_soak:
+        variant="test" if smp_soak else supervisor_image
         offset=serial.stat().st_size
-        print(f"QEMU {supervisor_image} signed image: {session.ADOPTION_COMMAND!r}",flush=True)
+        print(f"QEMU {variant} signed image: {session.ADOPTION_COMMAND!r}",flush=True)
         capture.send(session.ADOPTION_INPUT)
-        if supervisor_image=="test":
+        if variant=="test":
             for step,status in ((1,57),(2,58),(3,59)):
                 wait=re.compile(rb"AGENTOS ADOPTION TEST WAIT STEP="+f"{step:016x}".encode()+
                                 rb" PID=([0-9a-f]{16})\r\n")
@@ -313,7 +315,23 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
                     return record in view
                 wait_session(process,capture,serial,collected,f"actual PID1 collection at adoption gate {step}",30)
                 capture.send(session.ADOPTION_BYTES[2*(step-1):2*step])
-        reply=(session.SUPERVISOR_MISSING if supervisor_image=="control"
+            cpu_count=len(re.findall(rb"(?m)^AGENTOS TASK (?:BSP|AP) APIC=[0-9a-f]{16} TIMER-WAKES=0000000000000003\r?$",serial.read_bytes()))
+            if cpu_count>1:
+                def coverage_collected(data):
+                    view=data[offset:]
+                    begin=re.search(rb"AGENTOS ADOPTION TEST COVER_BEGIN STEP=([0-9a-f]{16}) PID=([0-9a-f]{16})\r\n",view)
+                    if not begin or int(begin[1],16)!=cpu_count+2:
+                        return False
+                    if b"AGENTOS ADOPTION TEST WAIT STEP=0000000000000004 PID="+begin[2]+b"\r\n" not in view:
+                        return False
+                    children=re.findall(rb"AGENTOS ADOPTION TEST SNAP ROLE=([0-9a-f]{16}) STEP=0000000000000000 PID=([0-9a-f]{16}) PARENT="+begin[2]+rb" ",view)
+                    if sorted(int(role,16) for role,_ in children)!=list(range(5,5+cpu_count+2)) or len({pid for _,pid in children})!=cpu_count+2:
+                        return False
+                    return all(b"AGENTOS MANAGER REAP ROOT=0000000000000001 PID="+pid+
+                               b" STATUS="+f"{60+int(role,16)-5:016x}".encode()+b"\r\n" in view for role,pid in children)
+                wait_session(process,capture,serial,coverage_collected,"actual PID1 SMP adoption collections",45)
+                capture.send(b"D\r")
+        reply=(session.SUPERVISOR_MISSING if variant=="control"
                else b"exit status 0\r\nagentos> ")
         wait_session(process,capture,serial,lambda data: reply in data[offset:],
                      session.ADOPTION_COMMAND,30)
@@ -387,7 +405,7 @@ def boot(args):
     if smp_soak:
         soak_image=load("smp_soak_image","smp-soak-image.py")
         image_path="build/smp-soak-staging/test.efi"
-        identity=soak_image.verify_image(root,root/image_path,commit)
+        identity=soak_image.verify_image(root,root/image_path,commit,adoption=True)
         image_sha=identity["signed_sha256"]
     profile = f"qemu-cpu{args.cpus}"
     if args.memory_mib != 256:
@@ -443,7 +461,7 @@ def boot(args):
     if evidence.sha256(copied) != image_sha:
         raise RuntimeError("EFI on QEMU ESP differs from the signed build output")
     if basic_smp:
-        identity=(soak_image.verify_image(root,copied,commit) if smp_soak
+        identity=(soak_image.verify_image(root,copied,commit,adoption=True) if smp_soak
                   else basic.verify_image(root,copied,commit))
     vm_vars = destination / "OVMF_VARS.secboot.fd"
     if vm_vars.exists():
@@ -643,7 +661,7 @@ def boot(args):
                                         True, args.cpus,
                                         aRuntimeProcess=getattr(args,"runtime_process_regression",False),
                                         aSupervisorImage=supervisor_image,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,
-                                        aBasicSmp=basic_smp,aSmpSoak=smp_soak)
+                                        aBasicSmp=basic_smp,aSmpSoak=smp_soak,aAdoptionContract=session.ADOPTION_COVERAGE)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         if smp_soak:
@@ -704,7 +722,7 @@ def boot(args):
         after=destination/"esp-after.efi"
         after.unlink(missing_ok=True)
         subprocess.run(["mcopy","-i",f"{raw}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(after)],check=True)
-        after_identity=(soak_image.verify_image(root,after,commit) if smp_soak
+        after_identity=(soak_image.verify_image(root,after,commit,adoption=True) if smp_soak
                         else basic.verify_image(root,after,commit))
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
@@ -712,7 +730,7 @@ def boot(args):
                                        physical_oom_dir=destination,source_commit=commit)
         if progress["boot_roots"]!=boot_roots:
             raise RuntimeError("Basic SMP boot root replay differs")
-        receipt["basic_smp"]={"contract":"staged-smp-soak-v1" if smp_soak else "ordinary-smp-v1","host":host,"qmp":qmp_roster,
+        receipt["basic_smp"]={"contract":"staged-smp-soak-adoption-v2" if smp_soak else "ordinary-smp-v1","host":host,"qmp":qmp_roster,
                               "identity":identity,"progress":progress,
                               "oversubscribed":args.cpus>host["effective_cpu_capacity"]}
         (destination/"basic-smp.json").write_text(json.dumps(receipt["basic_smp"],indent=2,sort_keys=True)+"\n")

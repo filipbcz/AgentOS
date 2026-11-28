@@ -12,9 +12,15 @@ struct Report {
 };
 struct Incoming { struct ipc_peer peer; struct Report report; };
 struct Command { struct ipc_peer peer; unsigned long token; };
-static int gChannel[roleCount][2];
+/* A separate, bounded coverage interval uses runnable adoptees rather than
+ * assuming that an online CPU or a repeated foreground run implies locality. */
+enum { coverFirst=5, coverMax=10, coverRounds=6, coverMs=20000 };
+static int gChannel[coverFirst+coverMax][2];
 static long gController, gParent;
-static long gWorkers[roleCount];
+static long gWorkers[coverFirst+coverMax];
+static unsigned gCoverEnd;
+static long gCoverLimit;
+static volatile unsigned long gCoverWork;
 
 static long deadline(unsigned delay) {
     long pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
@@ -167,10 +173,95 @@ static int exchange(unsigned role,unsigned step) {
     struct Report r;
     return sendCommand(role,step) && receiveReport(role,step,token(role,step),1,&r);
 }
+/* The existing single-CPU regression already covers its only CPU. For SMP,
+ * keep more actual live children runnable than CPUs, using ordinary fork,
+ * IPC and scheduler stats. No affinity, injected state or guessed CPU ID. */
+static int coverCommand(unsigned role,unsigned step) {
+    for (;;) {
+        struct Command p;
+        long result=os_call(SYS_IPC_TRY_RECV,gChannel[role][1],(long)&p,sizeof(p.token));
+        if (result==(long)sizeof(p.token))
+            return peer(&p.peer,gController) && p.token==token(role,step);
+        long now=os_call(SYS_MONOTONIC_MS,0,0,0);
+        if (result!=-11 || now<0 || now>=gCoverLimit) return 0;
+        for(unsigned i=0;i<4096;i++) gCoverWork=gCoverWork*33UL+i+role;
+        if (os_call(SYS_YIELD,0,0,0)!=0) return 0;
+    }
+}
+static int coverWorker(unsigned role) {
+    if (!closeFd(&gChannel[parentRole][1])) return 182;
+    for(unsigned i=coverFirst;i<gCoverEnd;i++)
+        if (i!=role && !closeFd(&gChannel[i][1])) return 183;
+    if (!sendReport(role,0,token(role,0),0,gParent)) return 184;
+    for(unsigned step=1;step<=coverRounds;step++)
+        if (!coverCommand(role,step) || !sendReport(role,step,token(role,step),0,1)) return 185;
+    if (!coverCommand(role,coverRounds+1) || !closeFd(&gChannel[role][1])) return 186;
+    return (int)(60+role-coverFirst);
+}
+static int coverIntermediate(void) {
+    gParent=os_call(SYS_GETPID,0,0,0);
+    if (gParent<=gController || !closeFd(&gChannel[parentRole][0])) return 187;
+    for(unsigned i=coverFirst;i<gCoverEnd;i++) if (!closeFd(&gChannel[i][0])) return 188;
+    for(unsigned i=coverFirst;i<gCoverEnd;i++) {
+        long child;
+        do {
+            long now=os_call(SYS_MONOTONIC_MS,0,0,0);
+            if (now<0 || now>=gCoverLimit) return 189;
+            child=os_call(SYS_FORK,0,0,0);
+            if (!child) done(coverWorker(i));
+            if (child==-11 && os_call(SYS_YIELD,0,0,0)!=0) return 190;
+        } while(child==-11);
+        if (child<0 || !closeFd(&gChannel[i][1]) || os_call(SYS_YIELD,0,0,0)!=0) return 191;
+    }
+    return receiveCommand(parentRole,1)?0:192;
+}
+static int cover(unsigned cpus) {
+    if (cpus==1) return 1;
+    if (cpus!=2 && cpus!=4 && cpus!=8) return 0;
+    unsigned workers=cpus+2;
+    gCoverEnd=coverFirst+workers;
+    gCoverLimit=deadline(coverMs);
+    if (gCoverLimit<0 || os_call(SYS_IPC_PAIR,(long)gChannel[parentRole],0,0)!=0) return 0;
+    for(unsigned i=coverFirst;i<gCoverEnd;i++) {
+        gChannel[i][0]=gChannel[i][1]=-1;
+        gWorkers[i]=0;
+        if (os_call(SYS_IPC_PAIR,(long)gChannel[i],0,0)!=0) return 0;
+    }
+    long parent=os_call(SYS_FORK,0,0,0);
+    if (parent<0) return 0;
+    if (!parent) done(coverIntermediate());
+    gWorkers[parentRole]=parent;
+    if (!closeFd(&gChannel[parentRole][1]) ||
+        !pairRecord("COVER_BEGIN",workers,(unsigned long)parent)) return 0;
+    struct Report r;
+    for(unsigned i=coverFirst;i<gCoverEnd;i++) {
+        if (!closeFd(&gChannel[i][1]) ||
+            !receiveReport(i,0,token(i,0),parent,&r) || gWorkers[i]<=parent) return 0;
+    }
+    if (!sendCommand(parentRole,1) || !collectParent(parent) ||
+        !pairRecord("COVER_PARENT",0,(unsigned long)parent)) return 0;
+    for(unsigned i=coverFirst;i<gCoverEnd;i++)
+        if (os_call(SYS_TRY_WAIT,gWorkers[i],0,0)!=-10 ||
+            os_call(SYS_KILL,gWorkers[i],0,0)!=-1) return 0;
+    for(unsigned step=1;step<=coverRounds;step++) {
+        long sampleAt=deadline(200);
+        if (sampleAt<0 || sampleAt>=gCoverLimit ||
+            os_call(SYS_SLEEP_UNTIL,sampleAt,0,0)!=0) return 0;
+        for(unsigned i=coverFirst;i<gCoverEnd;i++) if (!sendCommand(i,step)) return 0;
+        for(unsigned i=coverFirst;i<gCoverEnd;i++)
+            if (!receiveReport(i,step,token(i,step),1,&r)) return 0;
+    }
+    for(unsigned i=coverFirst;i<gCoverEnd;i++)
+        if (!sendCommand(i,coverRounds+1) || !closeFd(&gChannel[i][0])) return 0;
+    // The host advances D only after each actual PID1 collection. This is
+    // ordinary TTY input, not a guest kernel test interface.
+    return gate(4,parent);
+}
 int runAdoption(void) {
     struct Report r;
     gController=os_call(SYS_GETPID,0,0,0);
     if (gController<=1 || !sample(&r,4,0,token(4,0),0,-1) || !show(&r)) return 150;
+    unsigned cpus=(unsigned)r.stats[2];
     for(unsigned i=0;i<roleCount;i++) gChannel[i][0]=gChannel[i][1]=-1;
     for(unsigned i=0;i<shutdownRole;i++)
         if (os_call(SYS_IPC_PAIR,(long)gChannel[i],0,0)!=0) return 163;
@@ -195,6 +286,7 @@ int runAdoption(void) {
     if (!gate(2,gWorkers[pulseRole]) ||
         !exchange(liveRole,2) || !closeFd(&gChannel[liveRole][0])) return 172;
     if (!gate(3,gWorkers[liveRole])) return 173;
+    if (!cover(cpus)) return 193;
     if (os_call(SYS_IPC_PAIR,(long)gChannel[parentRole],0,0)!=0 ||
         os_call(SYS_IPC_PAIR,(long)gChannel[shutdownRole],0,0)!=0) return 179;
     parent=os_call(SYS_FORK,0,0,0);

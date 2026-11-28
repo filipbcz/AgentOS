@@ -498,9 +498,14 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
     return ("\r\n".join(records)+"\r\nagentos> ").encode("ascii")
 
 
-def adoption_transcript(shell=9,runner=100,apics=(7,)):
+def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
     """Synthetic rejection fixture only; the guest must provide real records."""
     parent,zombie,live,pulse,shutdown_parent,shutdown=range(runner+1,runner+7)
+    if coverage and len(apics)>1:
+        cover_parent=runner+5
+        cover_pids=list(range(cover_parent+1,cover_parent+1+len(apics)+2))
+        shutdown_parent=cover_pids[-1]+1
+        shutdown=shutdown_parent+1
     records=[session.ADOPTION_COMMAND]
     def fields(prefix,**kv):
         records.append(prefix+"".join(f" {k.upper()}={v:016x}" for k,v in kv.items()))
@@ -538,6 +543,21 @@ def adoption_transcript(shell=9,runner=100,apics=(7,)):
     reap(live,59)
     records.append("C")
     action("GO",3,live)
+    if coverage and len(apics)>1:
+        action("COVER_BEGIN",len(cover_pids),cover_parent)
+        for role,pid in enumerate(cover_pids,5):
+            snap(role,0,pid,cover_parent)
+        exit_line(cover_parent,0)
+        action("COVER_PARENT",0,cover_parent)
+        for step in range(1,7):
+            for role,pid in enumerate(cover_pids,5):
+                snap(role,step,pid,1)
+        for i,pid in enumerate(cover_pids):
+            exit_line(pid,60+i)
+            reap(pid,60+i)
+        action("WAIT",4,cover_parent)
+        records.append("D")
+        action("GO",4,cover_parent)
     snap(0,4,shutdown_parent,runner)
     snap(3,0,shutdown,shutdown_parent)
     exit_line(shutdown_parent,0)
@@ -550,6 +570,31 @@ def adoption_transcript(shell=9,runner=100,apics=(7,)):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_distinct_post_adoption_cpu_coverage(self):
+        for n in (1,2,4,8):
+            apics=tuple(range(7,7+2*n,2))
+            data=adoption_transcript(apics=apics,coverage=True)
+            def verify(raw,contract=session.ADOPTION_COVERAGE):
+                return session.adoption_prefix(raw,1,9,0x300000,{1,2,9},"test",set(apics),contract=contract)
+            end,proof,pids=verify(data)
+            self.assertEqual(end,len(data))
+            self.assertEqual(proof["coverage"]["covered_apics"],list(apics))
+            self.assertEqual(len({s["pid"] for s in proof["coverage"]["witnesses"]}),n)
+            if n>1:
+                with self.assertRaises(session.VerificationError):
+                    verify(data,session.ADOPTION_HISTORICAL)
+                with self.assertRaises(session.VerificationError):
+                    verify(adoption_transcript(apics=apics))
+                rows=data.splitlines(keepends=True)
+                coverage_rows=[i for i,row in enumerate(rows) if b"SNAP ROLE=" in row and
+                    int(row.split(b"ROLE=")[1][:16],16)>=5]
+                with self.assertRaises(session.VerificationError):
+                    verify(b"".join(row for i,row in enumerate(rows) if i!=coverage_rows[-1]))
+                with self.assertRaises(session.VerificationError):
+                    verify(b"".join(re.sub(rb" APIC=[0-9a-f]{16}",b" APIC="+f"{apics[0]:016x}".encode(),row) if i in coverage_rows else row
+                                    for i,row in enumerate(rows)))
+
+
     def verify(self,data,variant="test",prior=None,apics=(7,)):
         return session.supervisor_prefix(data,9,0x300000,{1,2,9} if prior is None else prior,variant,set(apics))
 

@@ -135,6 +135,31 @@ class SoakTests(unittest.TestCase):
                 with self.assertRaises(session.VerificationError):
                     session.verify(bad,inp,True,n,**opts)
 
+    def test_combined_soak_and_adoption_contract(self):
+        for n in (4,8):
+            interval,ids=transcript(n)
+            roster=b"".join(f"AGENTOS TASK {'BSP' if i==0 else 'AP'} APIC={cpu:016x} TIMER-WAKES=0000000000000003\r\n".encode()
+                            for i,cpu in enumerate(sorted(ids)))
+            ordinary=roster+session_fixture.transcript(True)
+            adoption=fixtures.adoption_transcript(runner=200,apics=tuple(sorted(ids)),coverage=True)
+            child=200+5+n+2+2
+            shutdown=(f"AGENTOS USER KILL PID={child:016x} PARENT=0000000000000001 STATUS=0000000000000089\r\n"
+                      f"AGENTOS MANAGER REAP ROOT=0000000000000001 PID={child:016x} STATUS=0000000000000089\r\n").encode()
+            ended=b"AGENTOS MANAGER ENDED ROOT="
+            full=ordinary.replace(session.READY,session.READY+interval+adoption,1).replace(ended,shutdown+ended,1)
+            inputs=session.SMP_SOAK_INPUT+session.ADOPTION_INPUT+session.adoption_bytes(n,session.ADOPTION_COVERAGE)+session.transmitted_input(9,True)
+            flags=dict(aBasicSmp=True,aSmpSoak=True,aMigrationStaged=True,aFaultStaged=True,aAdoptionContract=session.ADOPTION_COVERAGE)
+            proof=session.verify(full,inputs,True,n,**flags)
+            self.assertEqual(proof["runtime_adoption"]["coverage"]["covered_apics"],sorted(ids))
+            self.assertEqual(proof["runtime_adoption"]["shutdown_collection"],{"pid":child,"status":137})
+            lo,hi=proof["runtime_smp_soak"]["interval_bytes"]
+            self.assertEqual(full[lo:hi],interval)
+            for bad,inp,opts in ((full,inputs,{**flags,"aAdoptionContract":session.ADOPTION_HISTORICAL}),
+                                 (full.replace(adoption,b""),inputs,flags),
+                                 (full.replace(shutdown,b""),inputs,flags)):
+                with self.assertRaises(session.VerificationError):
+                    session.verify(bad,inp,True,n,**opts)
+
     def test_only_separate_client_may_extend_archive(self):
         f=fixtures.ImageTests()
         f.setUp()
@@ -142,6 +167,16 @@ class SoakTests(unittest.TestCase):
         ordinary=f.entries[:-1]
         control=fixtures.archive(ordinary)
         stage=image.append_client(control,elf)
+        adoption=b"fixture AGENTOS ADOPTION TEST "
+        combined=image.append_client(control,elf,adoption=adoption)
+        a=fixtures.pe(f.kernel,control)
+        b=fixtures.pe(f.kernel,combined)
+        image.verify_contents(image.images.pe_sections(a)[2],image.images.pe_sections(b)[2],
+                              f.kernel,control,combined,elf,adoption=adoption)
+        self.assertEqual(set(image.images.cpio_entries(combined)),set(image.images.cpio_entries(control))|{"smp-soak","adoption-runner"})
+        with self.assertRaises(ValueError):
+            image.verify_contents(image.images.pe_sections(a)[2],image.images.pe_sections(b)[2],
+                                  f.kernel,control,combined,elf)
         def check(archive,staged,client=elf,*,contract=image.images.STAGED_TRANSFER):
             a=fixtures.pe(f.kernel,archive)
             b=fixtures.pe(f.kernel,staged)
