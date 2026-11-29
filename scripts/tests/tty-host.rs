@@ -507,3 +507,137 @@ fn short_writes_and_irq_echo_coalesce_without_losing_pending_work() {
     assert_eq!(flush_screen(&term,&mut renderer),0);
     assert_eq!(read(&mut term,64),Ok((Some(8),b"echo hi\n".to_vec())));
 }
+
+
+// These are ordinary scan-set-1 keystrokes and prefixes, fed directly to
+// the decoder. No controller command or hardware access is involved.
+const PAUSE_SCAN: [u8; 6] = [0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5];
+
+fn decodedKeyboard(aKeyboard: &mut keyboard::Keyboard, aScans: &[u8]) -> Vec<u8> {
+    aScans.iter().filter_map(|&pScan| aKeyboard.feed(pScan)).collect()
+}
+
+#[test]
+fn keyboardInterruptedPauseKeepsOrdinaryTyping() {
+    for pCut in 1..PAUSE_SCAN.len() {
+        let mut pKeyboard = keyboard::Keyboard::new();
+        assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN[..pCut]).is_empty());
+        // A mismatch terminates the old prefix immediately. No matched
+        // fake Ctrl/Num Lock bytes become real keys or modifier changes.
+        assert_eq!(decodedKeyboard(&mut pKeyboard,
+            &[0x1e, 0x9e, 0x30, 0xb0, 0x2e, 0xae, 0x1c]), b"abc\r",
+            "Pause prefix length {pCut}");
+    }
+}
+
+#[test]
+fn keyboardInterruptedPauseAcceptsFreshPauseAndExtendedKeys() {
+    for pCut in 1..PAUSE_SCAN.len() {
+        let mut pKeyboard = keyboard::Keyboard::new();
+        assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN[..pCut]).is_empty());
+        // Includes the shared embedded E1 when pCut is 3.
+        assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN).is_empty());
+        assert_eq!(pKeyboard.feed(0x20), Some(b'd'));
+        pKeyboard.feed(0xa0);
+        assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN[..pCut]).is_empty());
+        assert_eq!(decodedKeyboard(&mut pKeyboard, &[
+            0xe0, 0xe0, 0x1d, 0x20, 0xa0, 0xe0, 0x9d,
+            0xe0, 0x38, 0x20, 0xa0, 0xe0, 0xb8, 0x20, 0xa0,
+            0xe0, 0x35, 0xe0, 0xb5
+        ]), b"\x04d/");
+    }
+    let mut pKeyboard = keyboard::Keyboard::new();
+    assert_eq!(pKeyboard.feed(0xe0), None);
+    assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN).is_empty());
+    assert_eq!(pKeyboard.feed(0x1e), Some(b'a'));
+}
+
+#[test]
+fn keyboardStandardPauseAndPrintScreenPreserveModifiers() {
+    let pCases: &[(&[u8], &[u8], Option<u8>)] = &[
+        (&[0x2a], &[0xaa], Some(b'D')),
+        (&[0x36], &[0xb6], Some(b'D')),
+        (&[0x1d], &[0x9d], Some(4)),
+        (&[0xe0, 0x1d], &[0xe0, 0x9d], Some(4)),
+        (&[0x38], &[0xb8], None),
+        (&[0xe0, 0x38], &[0xe0, 0xb8], None),
+    ];
+    for &(pMake, pBreak, pExpected) in pCases {
+        let mut pKeyboard = keyboard::Keyboard::new();
+        assert!(decodedKeyboard(&mut pKeyboard, pMake).is_empty());
+        // The ignored sequence itself must not change any held modifier.
+        assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN).is_empty());
+        assert!(decodedKeyboard(&mut pKeyboard, &[
+            0xe0, 0x46, 0xe0, 0xc6, // Ctrl-Pause
+            0xe0, 0x2a, 0xe0, 0x37, 0xe0, 0xb7, 0xe0, 0xaa,
+            0xe0, 0x37, 0xe0, 0xb7, // Shift/Ctrl-Print Screen
+            0x54, 0xd4,             // Alt-Print Screen
+        ]).is_empty());
+        assert_eq!(pKeyboard.feed(0x20), pExpected);
+        assert_eq!(pKeyboard.feed(0xa0), None);
+        assert!(decodedKeyboard(&mut pKeyboard, pBreak).is_empty());
+        assert_eq!(pKeyboard.feed(0x20), Some(b'd'));
+    }
+    let mut pKeyboard = keyboard::Keyboard::new();
+    pKeyboard.feed(0x3a); pKeyboard.feed(0xba);
+    assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN).is_empty());
+    assert_eq!(pKeyboard.feed(0x1e), Some(b'A'));
+    pKeyboard.feed(0x3a); pKeyboard.feed(0xba);
+    pKeyboard.feed(0x2a);
+    assert_eq!(decodedKeyboard(&mut pKeyboard,
+        &[0xe0, 0xaa, 0xe0, 0x35, 0xe0, 0xb5, 0xe0, 0x2a]), b"/");
+    assert_eq!(pKeyboard.feed(0x20), Some(b'D'));
+    pKeyboard.feed(0xaa);
+    // Unsupported but standard extended multimedia codes stay ignored.
+    assert!(decodedKeyboard(&mut pKeyboard, &[
+        0xe0, 0x10, 0xe0, 0x90, 0xe0, 0x20, 0xe0, 0xa0,
+        0xe0, 0x2e, 0xe0, 0xae
+    ]).is_empty());
+    assert_eq!(decodedKeyboard(&mut pKeyboard, &[0x10, 0x20, 0x2e]), b"qdc");
+}
+
+#[test]
+fn keyboardResetClearsPendingPrefixesAndModifiers() {
+    for pCut in 1..PAUSE_SCAN.len() {
+        let mut pKeyboard = keyboard::Keyboard::new();
+        pKeyboard.feed(0x2a);
+        assert!(decodedKeyboard(&mut pKeyboard, &PAUSE_SCAN[..pCut]).is_empty());
+        pKeyboard.reset();
+        assert_eq!(pKeyboard.feed(0x1e), Some(b'a'));
+    }
+    let mut pKeyboard = keyboard::Keyboard::new();
+    pKeyboard.feed(0xe0);
+    pKeyboard.reset();
+    assert_eq!(pKeyboard.feed(0x20), Some(b'd'));
+}
+
+#[test]
+fn localTtyResumesTypingAfterIncompletePauseWithoutUart() {
+    ports(|p| *p = Ports::default());
+    let mut terminal = unsafe { tty::Terminal::new(&acpi::Platform { ps2_controller: true }, 0, false) };
+    let mut pixels = vec![0u32; 96*27];
+    let (_backing, mut renderer) = attach_screen(&terminal, &mut pixels, 96, 27);
+    unsafe { terminal.enable(); }
+    let before = pixels.clone();
+
+    // Partial Pause spans ordinary receive callbacks. Its next mismatching
+    // byte is the first letter of a normal line of text, not an error IRQ.
+    ps2::inject(&[Ok(0xe1), Ok(0x1d)]);
+    unsafe { terminal.keyboard_interrupt(); }
+    assert!(!terminal.ready());
+    ps2::inject(&[Ok(0x45), Ok(0xe1)]);
+    unsafe { terminal.keyboard_interrupt(); }
+    assert!(!terminal.ready());
+    ps2::inject(&[Ok(0x1e), Ok(0x9e), Ok(0x23), Ok(0xa3),
+                  Ok(0x18), Ok(0x98), Ok(0x24), Ok(0xa4), Ok(0x1c)]);
+    unsafe { terminal.keyboard_interrupt(); }
+    assert_eq!(read(&mut terminal, 64), Ok((Some(5), b"ahoj\n".to_vec())));
+    assert!(flush_screen(&terminal, &mut renderer) > 0);
+    assert_ne!(pixels, before);
+    unsafe { terminal.disable(); }
+    ports(|p| {
+        assert_eq!(p.fSerialRouteAttempts, 0);
+        assert!(p.fWrites.is_empty() && p.fReadCount == 0 && p.fTransmit.is_empty());
+        assert_eq!((p.fPs2Enables, p.fPs2Restores, p.fPs2Drains), (1, 1, 3));
+    });
+}
