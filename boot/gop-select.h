@@ -1,6 +1,7 @@
 #ifndef AGENTOS_GOP_SELECT_H
 #define AGENTOS_GOP_SELECT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -69,5 +70,94 @@ static int gop_select(const GopAccess *access, GopFramebuffer *out) {
         }
     }
     return 0;
+}
+
+// The handle list is caller-owned writable pool memory on successful
+// enumeration. No ownership is transferred on failure. A protocol lookup
+// returns an existing instance, never connects a controller.
+typedef struct {
+    void *context;
+    void *(*lookup)(void *, void *);
+    int (*describe)(void *, GopAccess *);
+    int (*enumerate)(void *, size_t *, void ***);
+    int (*release)(void *, void **);
+} GopDiscovery;
+
+typedef enum {
+    GOP_SELECTED, GOP_UNAVAILABLE, GOP_ENUMERATION_FAILED, GOP_RELEASE_FAILED
+} GopDiscoveryResult;
+
+static int gop_instance(const GopDiscovery *discovery, void *instance,
+                        int current_only, GopFramebuffer *out) {
+    GopAccess access;
+    if (!instance || !discovery->describe(instance, &access)) return 0;
+    if (current_only) access.count = 0;
+    return gop_select(&access, out);
+}
+
+static int gop_contains(void *const *list, size_t count, void *value) {
+    for (size_t i = 0; i < count; ++i)
+        if (list[i] == value) return 1;
+    return 0;
+}
+
+// Prefer the current console's GOP, then any other usable current mode.
+// Only when none is usable attempt mode changes, console first. Distinct
+// handles may alias one protocol; compact the pool in place to avoid both
+// repeat activation and additional allocation. Publish only after cleanup.
+static GopDiscoveryResult gop_discover(const GopDiscovery *discovery,
+                                       void *preferred, GopFramebuffer *out) {
+    GopFramebuffer selected;
+    void *primary = preferred ? discovery->lookup(discovery->context, preferred) : NULL;
+    if (gop_instance(discovery, primary, 1, &selected)) {
+        *out = selected;
+        return GOP_SELECTED;
+    }
+    size_t count = 0;
+    void **handles = NULL;
+    if (!discovery->enumerate(discovery->context, &count, &handles)) {
+        // Enumeration may fail even though the independently opened console
+        // is usable after a mode change. Do not read failed-call outputs.
+        if (gop_instance(discovery, primary, 0, &selected)) {
+            *out = selected;
+            return GOP_SELECTED;
+        }
+        return GOP_ENUMERATION_FAILED;
+    }
+    GopDiscoveryResult result = GOP_ENUMERATION_FAILED;
+    if (handles && count && count <= SIZE_MAX / sizeof(*handles) &&
+        (uintptr_t)handles % _Alignof(void *) == 0 &&
+        (uintptr_t)handles <= UINTPTR_MAX - count * sizeof(*handles)) {
+        size_t unique = 0;
+        for (size_t i = 0; i < count; ++i) {
+            void *handle = handles[i];
+            if (handle && handle != preferred && !gop_contains(handles, unique, handle))
+                handles[unique++] = handle;
+        }
+        size_t instances = 0;
+        result = GOP_UNAVAILABLE;
+        for (size_t i = 0; i < unique; ++i) {
+            void *instance = discovery->lookup(discovery->context, handles[i]);
+            if (!instance || instance == primary || gop_contains(handles, instances, instance))
+                continue;
+            handles[instances++] = instance;
+            if (gop_instance(discovery, instance, 1, &selected)) {
+                result = GOP_SELECTED;
+                break;
+            }
+        }
+        if (result != GOP_SELECTED) {
+            if (gop_instance(discovery, primary, 0, &selected)) result = GOP_SELECTED;
+            else for (size_t i = 0; i < instances; ++i) {
+                if (gop_instance(discovery, handles[i], 0, &selected)) {
+                    result = GOP_SELECTED;
+                    break;
+                }
+            }
+        }
+    }
+    if (handles && !discovery->release(discovery->context, handles)) return GOP_RELEASE_FAILED;
+    if (result == GOP_SELECTED) *out = selected;
+    return result;
 }
 #endif

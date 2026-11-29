@@ -49,7 +49,131 @@ static int select_mode(Mock *mock, GopFramebuffer *out) {
     return gop_select(&access, out);
 }
 
+typedef struct { Mock *instance; unsigned lookups; } Handle;
+typedef struct {
+    void *listed[8], *pool[8];
+    size_t count;
+    unsigned enumerated, released;
+    int enum_error, null_pool, free_error;
+} Firmware;
+
+static void *lookup(void *context, void *handle) {
+    (void)context;
+    assert(handle);
+    Handle *entry = handle;
+    ++entry->lookups;
+    return entry->instance;
+}
+
+static int describe(void *instance, GopAccess *out) {
+    *out = (GopAccess){instance, 5, current, query, activate};
+    return 1;
+}
+
+static int enumerate(void *context, size_t *count, void ***buffer) {
+    Firmware *fw = context;
+    ++fw->enumerated;
+    if (fw->enum_error) return 0;
+    *count = fw->count;
+    *buffer = fw->null_pool ? NULL : fw->pool;
+    for (size_t i = 0; i < 8; ++i) fw->pool[i] = fw->listed[i];
+    return 1;
+}
+
+static int release(void *context, void **buffer) {
+    Firmware *fw = context;
+    assert(buffer == fw->pool && fw->released == 0);
+    ++fw->released;
+    return !fw->free_error;
+}
+
+static GopDiscoveryResult select_output(Firmware *fw, Handle *preferred, GopFramebuffer *out) {
+    GopDiscovery access = {fw, lookup, describe, enumerate, release};
+    return gop_discover(&access, preferred, out);
+}
+
+static void multiple_outputs(void) {
+    Mock primary = fixture(), alternate = fixture(), last = fixture();
+    Handle a = {&primary, 0}, b = {&alternate, 0}, c = {&last, 0}, alias = {&primary, 0};
+    alternate.modes[0].base += 0x200000;
+    Firmware fw = {.listed = {&b, &a, &c}, .count = 3};
+    GopFramebuffer out = {0};
+    assert(select_output(&fw, &a, &out) == GOP_SELECTED && out.base == primary.modes[0].base);
+    assert(a.lookups == 1 && !b.lookups && !c.lookups && !fw.enumerated && !fw.released);
+    assert(!primary.queried && !primary.activated);
+
+    // A valid current mode elsewhere is preferable to changing the console.
+    primary.modes[0] = mode(3);
+    fw = (Firmware){.listed = {NULL, &a, &alias, &b, &b, &c}, .count = 6};
+    assert(select_output(&fw, &a, &out) == GOP_SELECTED && out.base == alternate.modes[0].base);
+    assert(a.lookups == 2 && alias.lookups == 1 && b.lookups == 1 && !c.lookups);
+    assert(!primary.activated && !alternate.activated && !last.activated);
+    assert(fw.enumerated == 1 && fw.released == 1);
+
+    // When no current mode works, try to recover the preferred instance
+    // before switching modes on other outputs, irrespective of list order.
+    alternate.modes[0] = mode(3);
+    last.modes[0] = mode(3);
+    fw = (Firmware){.listed = {&b, &c, &a}, .count = 3};
+    assert(select_output(&fw, &a, &out) == GOP_SELECTED && primary.current == 1);
+    assert(primary.activated == 1 && !alternate.activated && !last.activated && fw.released == 1);
+
+    // No active console handle. The first instance cannot be activated;
+    // neither repeated handles nor alias instances may repeat its attempt.
+    primary = fixture(); alternate = fixture(); last = fixture();
+    for (unsigned i = 0; i < 5; ++i) primary.modes[i] = mode(3);
+    primary.modes[1] = mode(1);
+    primary.activation_error = 1;
+    alternate.modes[0] = mode(3);
+    alternate.modes[1].base += 0x400000;
+    last.modes[0] = mode(3);
+    a.lookups = b.lookups = c.lookups = alias.lookups = 0;
+    Handle failed = {NULL, 0};
+    fw = (Firmware){.listed = {NULL, &failed, &a, &a, &alias, &b, &c}, .count = 7};
+    assert(select_output(&fw, NULL, &out) == GOP_SELECTED && out.base == alternate.modes[1].base);
+    assert(failed.lookups == 1 && a.lookups == 1 && alias.lookups == 1 && b.lookups == 1 && c.lookups == 1);
+    assert(primary.queried == 5 && primary.activated == 1 && alternate.activated == 1 && !last.activated);
+    assert(fw.released == 1);
+
+    // ConsoleOutHandle can represent text output without any GOP protocol.
+    fw = (Firmware){.listed = {&failed, &b}, .count = 2};
+    assert(select_output(&fw, &failed, &out) == GOP_SELECTED && fw.released == 1);
+    assert(failed.lookups == 2 && alternate.activated == 1);
+}
+
+static void discovery_errors(void) {
+    Mock bad = fixture();
+    for (unsigned i = 0; i < 5; ++i) bad.modes[i] = mode(3);
+    Handle a = {&bad, 0};
+    GopFramebuffer out = {.base = 123};
+    Firmware fw = {.listed = {&a}, .count = 1};
+    assert(select_output(&fw, NULL, &out) == GOP_UNAVAILABLE && out.base == 123 && fw.released == 1);
+    assert(!bad.activated);
+
+    fw = (Firmware){.enum_error = 1};
+    assert(select_output(&fw, NULL, &out) == GOP_ENUMERATION_FAILED && !fw.released && out.base == 123);
+    fw = (Firmware){.count = 1, .null_pool = 1};
+    assert(select_output(&fw, NULL, &out) == GOP_ENUMERATION_FAILED && !fw.released && out.base == 123);
+    fw = (Firmware){0};
+    assert(select_output(&fw, NULL, &out) == GOP_ENUMERATION_FAILED && fw.released == 1 && out.base == 123);
+    fw = (Firmware){.count = SIZE_MAX};
+    assert(select_output(&fw, NULL, &out) == GOP_ENUMERATION_FAILED && fw.released == 1 && out.base == 123);
+
+    // A valid selection must not escape if the owned pool could not be freed.
+    bad = fixture();
+    fw = (Firmware){.listed = {&a}, .count = 1, .free_error = 1};
+    assert(select_output(&fw, NULL, &out) == GOP_RELEASE_FAILED && fw.released == 1 && out.base == 123);
+    assert(!bad.activated);
+
+    // Failed enumeration does not invalidate an already resolved console.
+    bad.modes[0] = mode(3);
+    fw = (Firmware){.enum_error = 1};
+    assert(select_output(&fw, &a, &out) == GOP_SELECTED && bad.current == 1 && !fw.released);
+}
+
 int main(void) {
+    multiple_outputs();
+    discovery_errors();
     GopFramebuffer out = {0};
     Mock mock = fixture();
     assert(select_mode(&mock, &out) && out.mode.format == 1);

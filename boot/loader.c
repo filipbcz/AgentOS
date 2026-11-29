@@ -115,6 +115,56 @@ static int gop_activate(void *context, uint32_t index) {
     return !EFI_ERROR(gop->SetMode(gop, index));
 }
 
+typedef struct {
+    EFI_HANDLE image;
+    EFI_STATUS status;
+} GopFirmware;
+
+static void *gop_lookup(void *context, void *handle) {
+    GopFirmware *fw = context;
+    void *instance = NULL;
+    // GET_PROTOCOL is a nonexclusive lookup, with no required CloseProtocol.
+    // Never connect a controller or ask firmware to create a new output.
+    EFI_STATUS status = BS->OpenProtocol(handle, &GraphicsOutputProtocol, &instance,
+                                         fw->image, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+    return status == EFI_SUCCESS ? instance : NULL;
+}
+
+static int gop_describe(void *instance, GopAccess *out) {
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = instance;
+    if (!gop->Mode || !gop->QueryMode || !gop->SetMode) return 0;
+    *out = (GopAccess){gop, gop->Mode->MaxMode, gop_current, gop_query, gop_activate};
+    return 1;
+}
+
+static int gop_enumerate(void *context, size_t *count, void ***buffer) {
+    GopFirmware *fw = context;
+    UINTN n = 0;
+    EFI_HANDLE *handles = NULL;
+    fw->status = BS->LocateHandleBuffer(ByProtocol, &GraphicsOutputProtocol, NULL, &n, &handles);
+    if (fw->status != EFI_SUCCESS) return 0;
+    *count = n;
+    *buffer = handles;
+    return 1;
+}
+
+static int gop_release_handles(void *context, void **buffer) {
+    GopFirmware *fw = context;
+    fw->status = BS->FreePool(buffer);
+    return fw->status == EFI_SUCCESS;
+}
+
+static EFI_STATUS gop_choose(EFI_HANDLE image, EFI_HANDLE preferred, GopFramebuffer *out) {
+    GopFirmware fw = {image, EFI_SUCCESS};
+    GopDiscovery discovery = {&fw, gop_lookup, gop_describe, gop_enumerate, gop_release_handles};
+    GopDiscoveryResult result = gop_discover(&discovery, preferred, out);
+    if (result == GOP_SELECTED) return EFI_SUCCESS;
+    if (result == GOP_UNAVAILABLE) return EFI_UNSUPPORTED;
+    // Preserve real firmware failures; an invalid successful enumeration
+    // (or unexpected warning) is not permission to hand off a framebuffer.
+    return EFI_ERROR(fw.status) ? fw.status : EFI_DEVICE_ERROR;
+}
+
 // Identity-mapped loader-owned data must stay out of the user PML4
 // slot beginning at 512 GiB. This is a kernel VA-layout constraint, not
 // a machine-specific memory address.
@@ -185,13 +235,9 @@ static BootInfo info = {.version = 3};
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *table) {
     InitializeLib(image, table);
     if (!flag(L"SecureBoot", 1) || !flag(L"SetupMode", 0)) return EFI_SECURITY_VIOLATION;
-    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop;
-    EFI_STATUS s = BS->LocateProtocol(&GraphicsOutputProtocol, NULL, (void **)&gop);
-    if (EFI_ERROR(s)) return s;
-    if (!gop || !gop->Mode || !gop->QueryMode || !gop->SetMode) return EFI_UNSUPPORTED;
-    GopAccess access = {gop, gop->Mode->MaxMode, gop_current, gop_query, gop_activate};
     GopFramebuffer framebuffer;
-    if (!gop_select(&access, &framebuffer)) return EFI_UNSUPPORTED;
+    EFI_STATUS s = gop_choose(image, table->ConsoleOutHandle, &framebuffer);
+    if (EFI_ERROR(s)) return s;
     info.fb = framebuffer.base;
     info.width = framebuffer.mode.width;
     info.height = framebuffer.mode.height;
@@ -201,7 +247,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *table) {
     s = BS->HandleProtocol(image, &LoadedImageProtocol, (void **)&loaded);
     if (EFI_ERROR(s)) return s;
     info.log_level = boot_log_level(loaded->DeviceHandle);
-    if ((info.log_level & LOG_SCREEN) && (info.log_level & 3)) Print(L"[INFO] UEFI SECURE BOOT ACTIVE\r\n");
+    if (table->ConOut && (info.log_level & LOG_SCREEN) && (info.log_level & 3)) Print(L"[INFO] UEFI SECURE BOOT ACTIVE\r\n");
     info.image_base = (UINTN)loaded->ImageBase;
     info.image_size = loaded->ImageSize;
     info.archive = (UINTN)archive_start;
@@ -218,7 +264,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *table) {
                                 firmware_map_release, firmware_exit_services};
     s = load_kernel(&entry, &kernel_base, &kernel_pages);
     if (EFI_ERROR(s)) return s;
-    if ((info.log_level & LOG_SERIAL) && (info.log_level & 3)) Print(L"[INFO] KERNEL ELF LOADED\r\n");
+    if (table->ConOut && (info.log_level & LOG_SERIAL) && (info.log_level & 3)) Print(L"[INFO] KERNEL ELF LOADED\r\n");
     s = allocate_data_pages(8, BOOT_DATA_LIMIT, &stack_base);
     if (EFI_ERROR(s)) goto fail;
     info.stack_base = stack_base;
