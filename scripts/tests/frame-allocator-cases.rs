@@ -1129,10 +1129,18 @@ fn bootstrapMetadataPreservesLastLowFrameWhenAnAlternativeExists() {
     let high = (7, limit + 0x200000, 4, 8);
     assert_eq!(bootstrapMetadataCandidate(&[low, high], 4), Some(high.1 as usize / PAGE));
     // No individual high descriptor fits, but an equivalent chain does.
+    // Separate it from low RAM to require an entirely high placement.
+    let a = (7, limit + 8*PAGE as u64, 2, 8);
+    let b = (7, limit + 10*PAGE as u64, 2, 8);
+    for entries in [[low, a, b], [low, b, a]] {
+        assert_eq!(bootstrapMetadataCandidate(&entries, 4), Some(boundary+8));
+    }
+    // Without the hole, shifting the compatible chain by one page
+    // preserves the lowest low frame; a wholly high placement is optional.
     let a = (7, limit, 2, 8);
     let b = (7, limit + 2*PAGE as u64, 2, 8);
     for entries in [[low, a, b], [low, b, a]] {
-        assert_eq!(bootstrapMetadataCandidate(&entries, 4), Some(boundary));
+        assert_eq!(bootstrapMetadataCandidate(&entries, 4), Some(boundary-3));
     }
     // The only admitted low page is the last legal 32-bit CR3 page.
     // The original placement spans it; shifting one page suffices.
@@ -1181,15 +1189,16 @@ fn bootstrapMetadataModelLeavesActualConstrainedAllocatorAnEligibleFrame() {
     let bytes = highest.div_ceil(WORD_BITS)*size_of::<usize>() + highest*size_of::<u16>();
     let pages = bytes.div_ceil(PAGE);
     assert!(pages > 512 && pages < 1024);
-    // A realistic metadata size exhausts the entire first low region;
-    // only the adjacent high pair can provide a replacement.
+    // A realistic metadata size exhausts the entire first low region.
+    // The adjacent high descriptors allow shifting the chain by one page,
+    // leaving just the first low frame outside the reserved metadata.
     let entries = [
         (7, ((boundary-pages)*PAGE) as u64, pages as u64, 8),
         (7, ((boundary+512)*PAGE) as u64, 512, 8),
         (7, (boundary*PAGE) as u64, 512, 8),
     ];
     let start = bootstrapMetadataCandidate(&entries, pages).unwrap();
-    assert_eq!(start, boundary);
+    assert_eq!(start, boundary-pages+1);
     let map = uefiGeometry(40, &entries);
     let free: Vec<_> = map.chunks_exact(40).filter_map(ram)
         .flat_map(|(first,end)| first..end)
