@@ -1104,3 +1104,109 @@ fn metadataSpanningDescriptorsReservesEveryPageAndPreservesFrameReferences() {
     assert_eq!(frames.available(), PAGES - metadata_pages);
     drop(frames);
 }
+
+
+// Explicit CPU width for pure bootstrap placement models, independent of
+// host CPUID. The production preflight must accept the exact bytes first.
+// Only the test owns this token; no synthetic physical address is touched.
+fn bootstrapMetadataCandidate(entries: &[(u32, u64, u64, u64)], pages: usize) -> Option<usize> {
+    let stride = 48;
+    let map = uefiGeometry(stride, entries);
+    let before = map.clone();
+    let gop = GopPages::new(0xe0000000, 640, 480, 640, 1).unwrap();
+    assert_eq!(validate_uefi_map(&map, stride, Some(36), Some(gop)), Ok(()));
+    let validated = ValidatedUefiMap { map: &map, stride };
+    let selected = validated.metadata_start(pages);
+    assert_eq!(map, before);
+    selected
+}
+
+#[test]
+fn bootstrapMetadataPreservesLastLowFrameWhenAnAlternativeExists() {
+    let limit = 1u64 << 32;
+    let boundary = limit as usize / PAGE;
+    let low = (7, limit - 4*PAGE as u64, 4, 8);
+    let high = (7, limit + 0x200000, 4, 8);
+    assert_eq!(bootstrapMetadataCandidate(&[low, high], 4), Some(high.1 as usize / PAGE));
+    // No individual high descriptor fits, but an equivalent chain does.
+    let a = (7, limit, 2, 8);
+    let b = (7, limit + 2*PAGE as u64, 2, 8);
+    for entries in [[low, a, b], [low, b, a]] {
+        assert_eq!(bootstrapMetadataCandidate(&entries, 4), Some(boundary));
+    }
+    // The only admitted low page is the last legal 32-bit CR3 page.
+    // The original placement spans it; shifting one page suffices.
+    let crossing = (7, limit - PAGE as u64, 6, 8);
+    assert_eq!(bootstrapMetadataCandidate(&[crossing], 4), Some(boundary));
+    let edge = (7, limit - PAGE as u64, 1, 8);
+    let c = (7, limit, 3, 8);
+    let d = (7, limit + 3*PAGE as u64, 3, 8);
+    assert_eq!(bootstrapMetadataCandidate(&[d, edge, c], 4), Some(boundary));
+}
+
+#[test]
+fn bootstrapMetadataKeepsExistingPlacementAndDoesNotInventLowRam() {
+    let limit = 1u64 << 32;
+    let boundary = limit as usize / PAGE;
+    let low = (7, 0x100000, 6, 8);
+    let high = (7, limit, 6, 8);
+    assert_eq!(bootstrapMetadataCandidate(&[low, high], 4), Some(0x100));
+    assert_eq!(bootstrapMetadataCandidate(&[low], 4), Some(0x100));
+    let other_low = (7, limit - PAGE as u64, 1, 8);
+    assert_eq!(bootstrapMetadataCandidate(&[low, other_low], 6), Some(0x100));
+    // High RAM alone cannot provide a 32-bit root, and an exactly sized
+    // low region cannot leave a page. Preserve the prior failure path.
+    assert_eq!(bootstrapMetadataCandidate(&[high], 6), Some(boundary));
+    assert_eq!(bootstrapMetadataCandidate(&[low], 6), Some(0x100));
+    // The replacement cannot bridge a hole, different attributes, or
+    // a non-allocatable region merely to preserve a low frame.
+    let low = (7, limit - 4*PAGE as u64, 4, 8);
+    let a = (7, limit, 2, 8);
+    for b in [(7, limit + 3*PAGE as u64, 2, 8),
+              (7, limit + 2*PAGE as u64, 2, 9),
+              (0, limit + 2*PAGE as u64, 2, 8),
+              (7, limit + 2*PAGE as u64, 2, 8 | (1u64 << 63))] {
+        // Keep the low region separate so a valid chain can't form
+        // between it and the first high descriptor.
+        let a = (a.0, a.1 + 8*PAGE as u64, a.2, a.3);
+        let b = (b.0, b.1 + 8*PAGE as u64, b.2, b.3);
+        assert_eq!(bootstrapMetadataCandidate(&[low, a, b], 4), Some(boundary-4));
+    }
+}
+
+#[test]
+fn bootstrapMetadataModelLeavesActualConstrainedAllocatorAnEligibleFrame() {
+    let boundary = (1usize << 32) / PAGE;
+    let highest = boundary + 1024;
+    let bytes = highest.div_ceil(WORD_BITS)*size_of::<usize>() + highest*size_of::<u16>();
+    let pages = bytes.div_ceil(PAGE);
+    assert!(pages > 512 && pages < 1024);
+    // A realistic metadata size exhausts the entire first low region;
+    // only the adjacent high pair can provide a replacement.
+    let entries = [
+        (7, ((boundary-pages)*PAGE) as u64, pages as u64, 8),
+        (7, ((boundary+512)*PAGE) as u64, 512, 8),
+        (7, (boundary*PAGE) as u64, 512, 8),
+    ];
+    let start = bootstrapMetadataCandidate(&entries, pages).unwrap();
+    assert_eq!(start, boundary);
+    let map = uefiGeometry(40, &entries);
+    let free: Vec<_> = map.chunks_exact(40).filter_map(ram)
+        .flat_map(|(first,end)| first..end)
+        .filter(|&page| !(start..start+pages).contains(&page)).collect();
+    // Real bitmap/refcount allocation on host-backed arrays only. Do not
+    // zero or dereference the modeled physical frames.
+    withFree(&free, |frames| {
+        let initial = frames.available();
+        let first = frames.alloc().unwrap();
+        let second = frames.alloc().unwrap();
+        frames.release(first);
+        frames.release(second);
+        assert_eq!(frames.available(), initial);
+        let root = frames.alloc_below(u32::MAX as u64).unwrap();
+        assert_eq!(root.address(), (boundary-pages)*PAGE);
+        assert_eq!(frames.references(root.address()), Some(1));
+        frames.release(root);
+        assert_eq!(frames.available(), initial);
+    });
+}

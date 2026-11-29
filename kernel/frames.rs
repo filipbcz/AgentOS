@@ -221,16 +221,42 @@ impl<'a> ValidatedUefiMap<'a> {
     // with identical UEFI attributes; never infer compatibility from bits
     // that happen to agree or change the allocator's memory-type policy.
     fn metadata_start(&self, pages: usize) -> Option<usize> {
-        if pages == 0 { return None; }
-        // Preserve the original fast path and descriptor-order preference.
-        if let Some((first, _)) = self.map.chunks_exact(self.stride).filter_map(ram)
-            .find(|(first, end)| end - first >= pages) {
-            return Some(first);
+        let start = self.metadata_start_from(pages, 0)?;
+        // paging::install must allocate one complete page below 4 GiB:
+        // the AP trampoline loads CR3 from EAX before entering long mode.
+        // The early Frames::probe returns its temporary pages before then.
+        let low_limit = u32::MAX as usize / PAGE + 1;
+        if start >= low_limit { return Some(start); }
+        let mut lowest = low_limit;
+        let mut low_end = 0;
+        for (first, end) in self.map.chunks_exact(self.stride).filter_map(ram) {
+            let end = end.min(low_limit);
+            if first < end {
+                lowest = lowest.min(first);
+                low_end = low_end.max(end);
+            }
         }
+        // Keep the previous placement unless it consumes ALL admitted low
+        // pages. In that case its start is the lowest admitted page, and
+        // any other successful placement must start strictly after it.
+        if start != lowest || start + pages < low_end { return Some(start); }
+        // A different placement, including a shifted start in the same
+        // compatible chain, leaves the first low page in the free bitmap.
+        // If none exists, keep the existing failure path at allocation.
+        self.metadata_start_from(pages, lowest + 1).or(Some(start))
+    }
+
+    fn metadata_start_from(&self, pages: usize, minimum: usize) -> Option<usize> {
+        if pages == 0 { return None; }
         let regions = || self.map.chunks_exact(self.stride).filter_map(|desc| {
             let (first, end) = ram(desc)?;
-            Some((first, end, field(desc, 32)))
+            let first = first.max(minimum);
+            (first < end).then_some((first, end, field(desc, 32)))
         });
+        // Preserve the original fast path and descriptor-order preference.
+        if let Some((first, _, _)) = regions().find(|(first, end, _)| end - first >= pages) {
+            return Some(first);
+        }
         // Start each maximal compatible chain only once, regardless of map
         // order. Each successor strictly increases end; disjoint intervals
         // have at most one such predecessor/successor. At most quadratic
