@@ -215,6 +215,39 @@ impl<'a> ValidatedUefiMap<'a> {
         validate_uefi_map(map, stride, address_size, Some(gop))?;
         Ok(Self { map, stride })
     }
+
+    // The immutable map has already passed the geometry, disjointness, CPU
+    // width, identity and GOP preflight. Only extend through admitted RAM
+    // with identical UEFI attributes; never infer compatibility from bits
+    // that happen to agree or change the allocator's memory-type policy.
+    fn metadata_start(&self, pages: usize) -> Option<usize> {
+        if pages == 0 { return None; }
+        // Preserve the original fast path and descriptor-order preference.
+        if let Some((first, _)) = self.map.chunks_exact(self.stride).filter_map(ram)
+            .find(|(first, end)| end - first >= pages) {
+            return Some(first);
+        }
+        let regions = || self.map.chunks_exact(self.stride).filter_map(|desc| {
+            let (first, end) = ram(desc)?;
+            Some((first, end, field(desc, 32)))
+        });
+        // Start each maximal compatible chain only once, regardless of map
+        // order. Each successor strictly increases end; disjoint intervals
+        // have at most one such predecessor/successor. At most quadratic
+        // scans over the original descriptors, with constant extra space.
+        for (first, mut end, attributes) in regions() {
+            if regions().any(|(_, last, attr)| last == first && attr == attributes) {
+                continue;
+            }
+            while end - first < pages {
+                let Some((_, next_end, _)) = regions().find(|(next, _, attr)|
+                    *next == end && *attr == attributes) else { break; };
+                end = next_end;
+            }
+            if end - first >= pages { return Some(first); }
+        }
+        None
+    }
 }
 
 impl Frames<'_> {
@@ -252,14 +285,14 @@ impl Frames<'_> {
     /// disjointness before any BootLog or allocator writes.
     /// Call exactly once on the BSP, before any CPU consumes conventional pages.
     pub(super) unsafe fn from_uefi(validated: ValidatedUefiMap<'_>) -> Option<Self> {
-        let ValidatedUefiMap { map, stride } = validated;
+        let (map, stride) = (validated.map, validated.stride);
         let regions = || map.chunks_exact(stride).filter_map(ram);
         let highest = regions().map(|(_, end)| end).max()?;
         let words = highest.div_ceil(WORD_BITS);
         let metadata_bytes = words.checked_mul(size_of::<usize>())?
             .checked_add(highest.checked_mul(size_of::<u16>())?)?;
         let metadata_pages = metadata_bytes.div_ceil(PAGE);
-        let (metadata, _) = regions().find(|(first, end)| end - first >= metadata_pages)?;
+        let metadata = validated.metadata_start(metadata_pages)?;
         let bitmap = (metadata * PAGE) as *mut usize;
         let refs = bitmap.add(words) as *mut u16;
         for i in 0..words { ptr::write_volatile(bitmap.add(i), 0); }

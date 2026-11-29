@@ -968,3 +968,139 @@ fn gopPreflightRejectsInvalidGeometryOrUnrepresentablePageRange() {
     let beyond = GopPages::new(limit - 16 * PAGE + 4, 200, 64, 256, 1).unwrap();
     assert_eq!(validate_uefi_map(&map, 40, Some(36), Some(beyond)), Err(MapError::GopAddress));
 }
+
+
+// Pure selection over a valid, immutable UEFI map; the synthetic addresses
+// below are never dereferenced. The real preflight still uses host CPUID.
+fn metadataCandidate(stride: usize, entries: &[(u32, u64, u64, u64)],
+                     pages: usize) -> Option<usize> {
+    let map = uefiGeometry(stride, entries);
+    let before = map.clone();
+    let gop = GopPages::new(0xe0000000, 640, 480, 640, 1).unwrap();
+    let selected = ValidatedUefiMap::new(&map, stride, gop).unwrap().metadata_start(pages);
+    assert_eq!(map, before);
+    selected
+}
+
+#[test]
+fn metadataUsesAdjacentEquivalentDescriptorsOnlyWhenSingleRegionFails() {
+    let a = (7, 0x100000, 2, 8);
+    let b = (7, 0x102000, 2, 8);
+    let c = (7, 0x104000, 1, 8);
+    let unrelated = (0, 0x200000, 1, 0);
+    for stride in [40, 48, 64] {
+        for entries in [[a, b, c, unrelated], [c, b, a, unrelated],
+                        [b, unrelated, c, a]] {
+            assert_eq!(metadataCandidate(stride, &entries, 5), Some(0x100));
+            assert_eq!(metadataCandidate(stride, &entries, 6), None);
+            assert_eq!(metadataCandidate(stride, &entries, 0), None);
+        }
+        // Preserve first adequate individual descriptor, in firmware order,
+        // even when the earlier compatible chain would also be sufficient.
+        let first = (7, 0x400000, 6, 8);
+        let second = (7, 0x300000, 5, 8);
+        assert_eq!(metadataCandidate(stride, &[a, b, c, first, second], 5), Some(0x400));
+        assert_eq!(metadataCandidate(stride, &[a, b, c, second, first], 5), Some(0x300));
+    }
+}
+
+#[test]
+fn metadataDoesNotBridgeHolesExcludedMemoryOrDifferentAttributes() {
+    let a = (7, 0x100000, 2, 8);
+    let c = (7, 0x104000, 2, 8);
+    for middle in [
+        (0, 0x102000, 2, 8),           // reserved
+        (4, 0x102000, 2, 8),           // unreclaimed boot services data
+        (11, 0x102000, 2, 8),          // MMIO
+        (7, 0x102000, 2, 8 | (1u64 << 63)), // runtime flag
+        (7, 0x102000, 2, 9),           // different cache capability
+        (7, 0x102000, 2, 8 | (1u64 << 16)), // different reliability capability
+        (7, 0x102000, 2, 8 | (1u64 << 50)), // different high attribute bit
+    ] {
+        assert_eq!(metadataCandidate(48, &[c, middle, a], 5), None);
+    }
+    assert_eq!(metadataCandidate(48, &[c, a], 3), None); // actual hole
+    // A later independent chain must remain selectable.
+    let d = (7, 0x200000, 2, 8);
+    let e = (7, 0x202000, 3, 8);
+    assert_eq!(metadataCandidate(48, &[a, e, c, d], 5), Some(0x200));
+    // Respect the existing low-memory clipping, not the raw descriptor size.
+    let low = [(7, 0xff000, 2, 8), (7, 0x101000, 1, 8)];
+    assert_eq!(metadataCandidate(40, &low, 2), Some(0x100));
+    assert_eq!(metadataCandidate(40, &low, 3), None);
+}
+
+#[cfg(all(target_os="linux", target_arch="x86_64"))]
+#[test]
+fn metadataSpanningDescriptorsReservesEveryPageAndPreservesFrameReferences() {
+    use core::ffi::c_void;
+    extern "C" {
+        fn mmap(addr:*mut c_void,len:usize,prot:i32,flags:i32,fd:i32,offset:i64)->*mut c_void;
+        fn munmap(addr:*mut c_void,len:usize)->i32;
+    }
+    // Use a single genuinely owned host mapping. Only its descriptor
+    // boundaries are modeled, not the underlying writable memory.
+    const PAGES: usize = 1024;
+    struct Region(*mut c_void);
+    impl Drop for Region {
+        fn drop(&mut self) { unsafe { munmap(self.0,PAGES*PAGE); } }
+    }
+    let memory = unsafe { mmap(ptr::null_mut(), PAGES*PAGE, 3, 0x22|0x40, -1, 0) };
+    assert_ne!(memory as usize, usize::MAX, "mmap MAP_32BIT");
+    let region = Region(memory);
+    let base = region.0 as usize;
+    assert!(base >= 0x100000 && base % PAGE == 0 && base + PAGES*PAGE <= 1usize << 31);
+    let first = base / PAGE;
+    let highest = first + PAGES;
+    let words = highest.div_ceil(WORD_BITS);
+    let bytes = words * size_of::<usize>() + highest * size_of::<u16>();
+    let metadata_pages = bytes.div_ceil(PAGE);
+    assert!(metadata_pages > 2 && metadata_pages < PAGES / 2);
+
+    // Every descriptor is too small by itself. The boundary between the
+    // first two falls inside the metadata, not just at its final byte.
+    let chunk = metadata_pages - 1;
+    let mut entries = Vec::new();
+    for offset in (0..PAGES).step_by(chunk) {
+        entries.push((7, (base + offset*PAGE) as u64, chunk.min(PAGES-offset) as u64, 8));
+    }
+    entries.reverse();
+    let map = uefiGeometry(48, &entries);
+    let before = map.clone();
+    let gop = GopPages::new(0xe0000000, 640, 480, 640, 1).unwrap();
+    let validated = ValidatedUefiMap::new(&map, 48, gop).unwrap();
+    assert_eq!(validated.metadata_start(metadata_pages), Some(first));
+    let mut frames = unsafe { Frames::from_uefi(validated) }.expect("contiguous metadata chain");
+    assert_eq!(map, before);
+    assert_eq!(frames.free.as_ptr() as usize, base);
+    assert_eq!(frames.refs.as_ptr() as usize, base + words * size_of::<usize>());
+    assert_eq!(frames.available(), PAGES - metadata_pages);
+    for index in first..first + metadata_pages {
+        assert_eq!(frames.free[index / WORD_BITS] & (1usize << (index % WORD_BITS)), 0);
+        assert_eq!(frames.refs[index], 0);
+    }
+
+    // Exercise real reference ownership and then exhaust and restore the
+    // ordinary frames, independently checking every returned address.
+    let frame = frames.alloc().unwrap();
+    let address = frame.address();
+    assert_eq!(address, base + metadata_pages*PAGE);
+    assert_eq!(frames.retain(address), Some(()));
+    assert_eq!(frames.references(address), Some(2));
+    frames.release(frame);
+    assert_eq!(frames.references(address), Some(1));
+    frames.release(unsafe { Frame::from_owned_address(address) });
+    assert_eq!(frames.references(address), None);
+    let mut held = Vec::new();
+    for index in first + metadata_pages..highest {
+        let frame = frames.alloc().expect("remaining ordinary frame");
+        assert_eq!(frame.address(), index*PAGE);
+        assert_eq!(frames.references(frame.address()), Some(1));
+        held.push(frame);
+    }
+    assert!(frames.alloc().is_none());
+    assert_eq!(frames.available(), 0);
+    for frame in held { frames.release(frame); }
+    assert_eq!(frames.available(), PAGES - metadata_pages);
+    drop(frames);
+}
