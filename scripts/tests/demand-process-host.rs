@@ -29,6 +29,9 @@ mod acpi {
 }
 
 mod frames {
+    // The mock replaces physical allocation only; keep the production
+    // four-level identity limit available to the actual paging module.
+    pub const IDENTITY_LIMIT: usize = 1 << 47;
     use super::*;
 
     #[repr(align(4096))]

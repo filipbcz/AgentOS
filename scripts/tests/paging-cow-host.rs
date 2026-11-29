@@ -19,6 +19,9 @@ mod acpi {
     impl Platform { pub fn pm_timer_mmio(&self) -> Option<usize> { None } }
 }
 mod frames {
+    // The mock replaces physical allocation only; keep the production
+    // four-level identity limit available to the actual paging module.
+    pub const IDENTITY_LIMIT: usize = 1 << 47;
     use super::*;
     #[repr(align(4096))]
     pub struct Page([u8;4096]);
