@@ -97,6 +97,9 @@ impl Keyboard {
             0x27 => (b';', b':'), 0x28 => (b'\'', b'"'),
             0x29 => (b'\x60', b'~'), 0x2b => (b'\\', b'|'),
             0x33 => (b',', b'<'), 0x34 => (b'.', b'>'),
+            0x37 => (b'*', b'*'),
+            0x4a => (b'-', b'-'),
+            0x4e => (b'+', b'+'),
             0x35 => (b'/', b'?'), _ => return None,
         };
         Some(if self.shift() { shifted } else { normal })

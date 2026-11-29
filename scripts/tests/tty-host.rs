@@ -641,3 +641,50 @@ fn localTtyResumesTypingAfterIncompletePauseWithoutUart() {
         assert_eq!((p.fPs2Enables, p.fPs2Restores, p.fPs2Drains), (1, 1, 3));
     });
 }
+
+#[test]
+fn localTtyKeypadOperatorsPreserveModifiers() {
+    ports(|p| *p = Ports::default());
+    let mut pTerminal = unsafe { tty::Terminal::new(&acpi::Platform { ps2_controller: true }, 0, false) };
+    unsafe { pTerminal.enable(); }
+    let pInput = |aScans: &[u8]| {
+        ps2::inject(&aScans.iter().copied().map(Ok).collect::<Vec<_>>());
+        unsafe { pTerminal.keyboard_interrupt(); }
+    };
+    let pOperators = [0x37, 0xb7, 0x4a, 0xca, 0x4e, 0xce, 0xe0, 0x35, 0xe0, 0xb5];
+    let pPrintScreen = [0xe0, 0x2a, 0xe0, 0x37, 0xe0, 0xb7, 0xe0, 0xaa,
+                        0xe0, 0x37, 0xe0, 0xb7];
+    pInput(&pPrintScreen);
+    pInput(&pOperators);
+    for (pMake, pBreak) in [(0x2a, 0xaa), (0x36, 0xb6)] {
+        pInput(&[pMake]);
+        pInput(&pPrintScreen);
+        pInput(&pOperators);
+        pInput(&[0x1e, 0x9e, pBreak, 0x1e, 0x9e]); // A, then a
+    }
+    let pModifiers: &[(&[u8], &[u8])] = &[
+        (&[0x1d], &[0x9d]), (&[0xe0, 0x1d], &[0xe0, 0x9d]),
+        (&[0x38], &[0xb8]), (&[0xe0, 0x38], &[0xe0, 0xb8]),
+    ];
+    for &(pMake, pBreak) in pModifiers {
+        pInput(pMake);
+        pInput(&pPrintScreen);
+        pInput(&pOperators);
+        pInput(&[0x1e, 0x9e]); // suppressed while Ctrl/Alt is held
+        pInput(pBreak);
+        pInput(&[0x2e, 0xae]); // ordinary c
+    }
+    // The ordinary punctuation keys retain their own Shift mapping.
+    pInput(&[0x0c, 0x8c, 0x35, 0xb5, 0x2a, 0x09, 0x89, 0x0d, 0x8d, 0xaa]);
+    pInput(&[0xe0, 0x9c]);
+    assert!(!pTerminal.ready());
+    pInput(&[0xe0, 0x1c, 0xe0, 0x9c]);
+    assert_eq!(read(&mut pTerminal, 64),
+               Ok((Some(25), b"*-+/*-+/Aa*-+/Aacccc-/*+\n".to_vec())));
+    assert!(!pTerminal.ready());
+    unsafe { pTerminal.disable(); }
+    ports(|p| {
+        assert_eq!(p.fSerialRouteAttempts, 0);
+        assert!(p.fWrites.is_empty() && p.fReadCount == 0 && p.fTransmit.is_empty());
+    });
+}
