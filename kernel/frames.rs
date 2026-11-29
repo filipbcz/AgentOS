@@ -1,5 +1,5 @@
 //! Conventional RAM is initialized on the BSP, then shared by all CPUs.
-use core::{arch::asm, cell::UnsafeCell, hint::spin_loop, mem::size_of, ptr, slice,
+use core::{arch::{asm, x86_64::__cpuid}, cell::UnsafeCell, hint::spin_loop, mem::size_of, ptr, slice,
            sync::atomic::{AtomicBool, Ordering}};
 
 const PAGE: usize = 4096;
@@ -113,14 +113,24 @@ pub(super) fn ram(desc: &[u8]) -> Option<(usize, usize)> {
 // Reserved, runtime, unknown and low-memory descriptors participate in
 // the same disjointness check, even though ram() would not allocate them.
 // No sorting, copying, physical memory access or allocator is needed.
-fn validate_uefi_map(map: &[u8], stride: usize) -> Option<()> {
+fn validate_uefi_map(map: &[u8], stride: usize, address_size: Option<u32>) -> Option<()> {
+    // CPUID.80000008H:EAX[7:0] (Intel SDM vol. 3A, AMD APM vol. 3)
+    // reports the CPU's physical address width, independently of the
+    // active virtual address layout. Require the same explicit enumeration
+    // as map_device_window; never assume a legacy or maximum width.
+    let bits = address_size? & 0xff;
+    if !(32..=52).contains(&bits) { return None; }
+    let physical_end = (1usize << bits) / PAGE;
     if map.is_empty() || stride < 40 || map.len() % stride != 0 { return None; }
     let mut previous_end = 0;
     let mut ordered_disjoint = true;
     for desc in map.chunks_exact(stride) {
         let range = physical_pages(desc)?;
-        if conventional_pages(desc, range).is_some_and(|(_, end)| end > IDENTITY_LIMIT / PAGE) {
-            return None;
+        if let Some((_, end)) = conventional_pages(desc, range) {
+            // Check the whole admitted interval, including the final page.
+            // Reserved descriptors still participate in geometry and overlap
+            // checks, but are neither allocated nor mapped as ordinary RAM.
+            if end > physical_end || end > IDENTITY_LIMIT / PAGE { return None; }
         }
         if range.0 < previous_end { ordered_disjoint = false; }
         previous_end = range.1;
@@ -170,10 +180,14 @@ impl Frames<'_> {
     }
     /// The caller owns the final version-1 firmware map after ExitBootServices
     /// and guarantees that its conventional RAM is writable and identity
-    /// mapped. Validate descriptor geometry/disjointness before touching RAM.
-    /// Call exactly once, before any CPU consumes conventional pages.
+    /// mapped. Validate descriptor geometry/disjointness and the BSP's
+    /// enumerated physical address width before touching allocator metadata.
+    /// Call exactly once on the BSP, before any CPU consumes conventional pages.
     pub unsafe fn from_uefi(map: &[u8], stride: usize) -> Option<Self> {
-        validate_uefi_map(map, stride)?;
+        let address_size = if __cpuid(0x80000000).eax >= 0x80000008 {
+            Some(__cpuid(0x80000008).eax)
+        } else { None };
+        validate_uefi_map(map, stride, address_size)?;
         let regions = || map.chunks_exact(stride).filter_map(ram);
         let highest = regions().map(|(_, end)| end).max()?;
         let words = highest.div_ceil(WORD_BITS);
