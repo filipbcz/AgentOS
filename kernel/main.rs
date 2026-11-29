@@ -188,17 +188,46 @@ unsafe fn publish_panic_display(info: &BootInfo, platform: &acpi::Platform) {
     let _ = fb_console::PANIC_DISPLAY.publish(geometry);
 }
 
+// Before the final-map/GOP preflight there is no qualified screen sink.
+// Keep the ordinary error history and optional serial policy, without
+// invoking BootLog::new or its serial-to-screen fallback on an unsafe GOP.
+fn boot_handoff_error(info: &BootInfo, message: &[u8]) -> ! {
+    let severity = log_policy::Level::Error;
+    let _ = logger::LOGGER.record(0, 0, severity, message);
+    if log_policy::Policy::new(info.log_level).enabled(severity, log_policy::Sink::Serial) {
+        unsafe {
+            serial(log_policy::Policy::prefix(severity));
+            serial(message);
+            serial(b"\r\n");
+        }
+    }
+    halt()
+}
+
 #[no_mangle]
 pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     const MESSAGE: &[u8] = b"AGENTOS KERNEL OK STAGE 1";
     init_serial();
     if info.version != 3 { serial(b"BOOT HANDOFF VERSION ERROR\r\n"); halt(); }
+    if info.descriptor_version != 1 || info.memory_map == 0 || info.map_size == 0 ||
+       info.map_size > isize::MAX as u64 ||
+       info.memory_map.checked_add(info.map_size).is_none() {
+        boot_handoff_error(info, b"INVALID MEMORY MAP");
+    }
+    let Some(gop) = frames::GopPages::new(info.framebuffer as usize, info.width,
+        info.height, info.stride, info.pixel_format) else {
+        boot_handoff_error(info, b"INVALID GOP FRAMEBUFFER GEOMETRY");
+    };
+    let map = core::slice::from_raw_parts(info.memory_map as *const u8, info.map_size as usize);
+    let validated = match frames::ValidatedUefiMap::new(map, info.descriptor_size as usize, gop) {
+        Ok(validated) => validated,
+        Err(reason) => boot_handoff_error(info, reason.diagnostic()),
+    };
+    // BootLog::new itself clears pixels. Neither that clear nor allocation
+    // metadata writes are permitted until the shared preflight has passed.
     let mut log = BootLog::new(info);
     log.event(1, b"KERNEL ENTRY");
-    if info.descriptor_version != 1 || info.memory_map == 0 || info.map_size == 0 ||
-       info.map_size > isize::MAX as u64 { log.event(0, b"INVALID MEMORY MAP"); halt(); }
-    let map = core::slice::from_raw_parts(info.memory_map as *const u8, info.map_size as usize);
-    let Some(mut frames) = frames::Frames::from_uefi(map, info.descriptor_size as usize) else {
+    let Some(mut frames) = frames::Frames::from_uefi(validated) else {
         log.event(0, b"FRAME MAP INVALID"); halt();
     };
     if !frames.probe() { log.event(0, b"FRAME PROBE FAILED"); halt(); }

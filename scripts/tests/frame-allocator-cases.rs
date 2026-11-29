@@ -341,7 +341,10 @@ fn exerciseSharedPhysicalExhaustion(aWorkers: usize) {
         pMap[pDesc+8..pDesc+16].copy_from_slice(&((pBase+pFirst*PAGE) as u64).to_le_bytes());
         pMap[pDesc+24..pDesc+32].copy_from_slice(&(pPages as u64).to_le_bytes());
     }
-    let pFrames: Frames<'static>=unsafe { Frames::from_uefi(&pMap,40) }.unwrap();
+    // The modeled GOP is outside this MAP_32BIT host RAM; never dereference it.
+    let pGop = GopPages::new(0xe0000000, 640, 480, 640, 1).unwrap();
+    let pValidated = ValidatedUefiMap::new(&pMap,40,pGop).unwrap();
+    let pFrames: Frames<'static>=unsafe { Frames::from_uefi(pValidated) }.unwrap();
     let pShared=SharedFrames::new(pFrames);
     let (pInitialBitmap,pInitialRefs,pInitialCount,pBaseline,pBitmap,pRefs,pExpected)=
         pShared.with_locked(|pFrames| {
@@ -525,7 +528,10 @@ fn concurrentLiveFrameOwnershipAndRecovery() {
             pMap[pDesc+8..pDesc+16].copy_from_slice(&((pBase+pFirst*PAGE) as u64).to_le_bytes());
             pMap[pDesc+24..pDesc+32].copy_from_slice(&(pPages as u64).to_le_bytes());
         }
-        let pFrames: Frames<'static>=unsafe { Frames::from_uefi(&pMap,40) }.unwrap();
+        // The modeled GOP is outside this MAP_32BIT host RAM; never dereference it.
+        let pGop = GopPages::new(0xe0000000, 640, 480, 640, 1).unwrap();
+        let pValidated = ValidatedUefiMap::new(&pMap,40,pGop).unwrap();
+        let pFrames: Frames<'static>=unsafe { Frames::from_uefi(pValidated) }.unwrap();
         let pShared=SharedFrames::new(pFrames);
         let (pInitialBitmap,pInitialRefs,pInitialCount,pBaseline,pBitmap,pRefs)=
             guarded(&pShared,|pFrames| {
@@ -728,12 +734,12 @@ fn uefiMapAcceptsAdjacentReservedHolesAndExtendedUnorderedRecords() {
     let expected = [(0x100, 0x101), (0x102, 0x104)];
     for stride in [40, 48, 64] {
         let map = uefiGeometry(stride, &entries);
-        assert_eq!(validate_uefi_map(&map, stride, Some(52)), Some(()));
+        assert_eq!(validate_uefi_map(&map, stride, Some(52), None), Ok(()));
         assert_eq!(map.chunks_exact(stride).filter_map(ram).collect::<Vec<_>>(), expected);
         let reordered = [entries[4], entries[2], entries[0], entries[5], entries[1], entries[3]];
         let map = uefiGeometry(stride, &reordered);
         let before = map.clone();
-        assert_eq!(validate_uefi_map(&map, stride, Some(52)), Some(()));
+        assert_eq!(validate_uefi_map(&map, stride, Some(52), None), Ok(()));
         assert_eq!(map, before);
         let mut actual = map.chunks_exact(stride).filter_map(ram).collect::<Vec<_>>();
         actual.sort_unstable();
@@ -744,14 +750,14 @@ fn uefiMapAcceptsAdjacentReservedHolesAndExtendedUnorderedRecords() {
 #[test]
 fn uefiMapRejectsEmptyTruncatedOrTooSmallDescriptorStride() {
     let mut map = uefiGeometry(48, &[(7, 0x100000, 4, 0)]);
-    assert!(validate_uefi_map(&[], 40, Some(52)).is_none());
+    assert!(validate_uefi_map(&[], 40, Some(52), None).is_err());
     for stride in [0, 1, 39, 47, 49] {
-        assert!(validate_uefi_map(&map, stride, Some(52)).is_none());
+        assert!(validate_uefi_map(&map, stride, Some(52), None).is_err());
     }
     assert!(physical_pages(&map[..39]).is_none());
     assert!(ram(&map[..39]).is_none());
     map.push(0);
-    assert!(validate_uefi_map(&map, 48, Some(52)).is_none());
+    assert!(validate_uefi_map(&map, 48, Some(52), None).is_err());
 }
 
 #[test]
@@ -766,7 +772,7 @@ fn uefiMapRejectsMalformedPhysicalGeometryRegardlessOfMemoryType() {
         ] {
             let entries = [(7, 0x100000, 1, 0), (kind, start, pages, attributes)];
             let map = uefiGeometry(40, &entries);
-            assert!(validate_uefi_map(&map, 40, Some(52)).is_none());
+            assert!(validate_uefi_map(&map, 40, Some(52), None).is_err());
         }
     }
 }
@@ -789,7 +795,7 @@ fn uefiMapRejectsEveryOverlappingPhysicalPairBeforeClippingOrTypeFiltering() {
             [pair[0], unrelated, pair[1]],
             [unrelated, pair[1], pair[0]],
         ] {
-            assert!(validate_uefi_map(&uefiGeometry(48, &entries), 48, Some(52)).is_none());
+            assert!(validate_uefi_map(&uefiGeometry(48, &entries), 48, Some(52), None).is_err());
         }
     }
 }
@@ -806,15 +812,15 @@ fn uefiMapKeepsPhysicalGeometrySeparateFromIdentityMappedRamLimit() {
         (0, limit, 1, 0),
         (11, last, 1, 0),
     ]);
-    assert_eq!(validate_uefi_map(&map, 40, Some(52)), Some(()));
+    assert_eq!(validate_uefi_map(&map, 40, Some(52), None), Ok(()));
     assert_eq!(physical_pages(&map[80..]), Some((usize::MAX / PAGE, usize::MAX / PAGE + 1)));
     assert_eq!(map.chunks_exact(40).filter_map(ram).collect::<Vec<_>>(),
                vec![(IDENTITY_LIMIT / PAGE - 1, IDENTITY_LIMIT / PAGE)]);
     // These conventional ranges were already unusable by the subsequent
     // paging::install. Reject before using them for allocator metadata.
     for (start, count) in [(limit, 1), (limit - PAGE as u64, 2)] {
-        assert!(validate_uefi_map(&uefiGeometry(40, &[(7, start, count, 0)]), 40, Some(52)).is_none());
-        assert_eq!(validate_uefi_map(&uefiGeometry(40, &[(0, start, count, 0)]), 40, Some(52)), Some(()));
+        assert!(validate_uefi_map(&uefiGeometry(40, &[(7, start, count, 0)]), 40, Some(52), None).is_err());
+        assert_eq!(validate_uefi_map(&uefiGeometry(40, &[(0, start, count, 0)]), 40, Some(52), None), Ok(()));
     }
 }
 
@@ -830,26 +836,26 @@ fn uefiMapChecksBspPhysicalWidthBeforeAdmittingConventionalRam() {
         let capacity = Some(bits | (48 << 8) | (40 << 16));
         for stride in [40, 48, 64] {
             let legal = uefiGeometry(stride, &[(7, limit - PAGE as u64, 1, 0)]);
-            assert_eq!(validate_uefi_map(&legal, stride, capacity), Some(()), "{bits}");
+            assert_eq!(validate_uefi_map(&legal, stride, capacity, None), Ok(()), "{bits}");
             for (start, pages) in [(limit, 1), (limit - PAGE as u64, 2)] {
                 let beyond = uefiGeometry(stride, &[(7, start, pages, 0)]);
-                assert!(validate_uefi_map(&beyond, stride, capacity).is_none(), "{bits}");
+                assert!(validate_uefi_map(&beyond, stride, capacity, None).is_err(), "{bits}");
             }
         }
     }
     // A range can fit the existing virtual limit while exceeding CPU width.
     let high = uefiGeometry(40, &[(7, 1u64 << 40, 2, 0)]);
-    assert!(validate_uefi_map(&high, 40, Some(40)).is_none());
-    assert_eq!(validate_uefi_map(&high, 40, Some(41)), Some(()));
+    assert!(validate_uefi_map(&high, 40, Some(40), None).is_err());
+    assert_eq!(validate_uefi_map(&high, 40, Some(41), None), Ok(()));
 }
 
 #[test]
 fn uefiMapRequiresEnumeratedSupportedPhysicalWidth() {
     let map = uefiGeometry(40, &[(7, 0x100000, 2, 0)]);
     for capacity in [None, Some(0), Some(31), Some(53), Some(255), Some(48 << 8)] {
-        assert!(validate_uefi_map(&map, 40, capacity).is_none());
+        assert!(validate_uefi_map(&map, 40, capacity, None).is_err());
     }
-    assert_eq!(validate_uefi_map(&map, 40, Some(32)), Some(()));
+    assert_eq!(validate_uefi_map(&map, 40, Some(32), None), Ok(()));
 }
 
 #[test]
@@ -867,15 +873,98 @@ fn uefiMapKeepsReservedGeometryIndependentOfBspPhysicalWidth() {
     for stride in [40, 64] {
         let mut map = uefiGeometry(stride, &entries);
         let before = map.clone();
-        assert_eq!(validate_uefi_map(&map, stride, Some(36)), Some(()));
+        assert_eq!(validate_uefi_map(&map, stride, Some(36), None), Ok(()));
         assert_eq!(map, before);
         assert_eq!(map.chunks_exact(stride).filter_map(ram).collect::<Vec<_>>(),
                    vec![(0x100, 0x102)]);
         // Reserved ranges must not bypass the established overlap check.
         map.extend_from_slice(&uefiGeometry(stride, &[(0, limit, 1, 0)]));
-        assert!(validate_uefi_map(&map, stride, Some(36)).is_none());
+        assert!(validate_uefi_map(&map, stride, Some(36), None).is_err());
         let mut ordinary = entries;
         ordinary[5].3 = 0;
-        assert!(validate_uefi_map(&uefiGeometry(stride, &ordinary), stride, Some(36)).is_none());
+        assert!(validate_uefi_map(&uefiGeometry(stride, &ordinary), stride, Some(36), None).is_err());
     }
+}
+
+#[test]
+fn gopPageFootprintIncludesStridePaddingAndBothPartialPages() {
+    let base = 0x900004;
+    // 256 stride * 64 rows * 4 bytes = 16 pages. Unaligned to a page
+    // but aligned to a pixel, so the mapping touches a seventeenth page.
+    let gop = GopPages::new(base, 200, 64, 256, 1).unwrap();
+    assert_eq!((gop.first, gop.end), (0x900, 0x911));
+    let aligned = GopPages::new(0x900000, 200, 64, 256, 0).unwrap();
+    assert_eq!((aligned.first, aligned.end), (0x900, 0x910));
+
+    for stride in [40, 48, 64] {
+        let adjacent = [(7, 0x8ff000, 1, 0), (7, 0x911000, 1, 0)];
+        let map = uefiGeometry(stride, &adjacent);
+        let before = map.clone();
+        assert_eq!(validate_uefi_map(&map, stride, Some(36), Some(gop)), Ok(()));
+        assert_eq!(map, before);
+        for (start, count) in [
+            (0x900000, 1), (0x908000, 1), (0x910000, 1),
+            (0x8ff000, 2), (0x910000, 2), (0x8ff000, 19),
+        ] {
+            let map = uefiGeometry(stride, &[(7, start, count, 0)]);
+            assert_eq!(validate_uefi_map(&map, stride, Some(36), Some(gop)),
+                       Err(MapError::GopRamOverlap));
+        }
+        // An exactly aligned exclusive end must not claim the next page.
+        let map = uefiGeometry(stride, &[(7, 0x910000, 1, 0)]);
+        assert_eq!(validate_uefi_map(&map, stride, Some(36), Some(aligned)), Ok(()));
+    }
+}
+
+#[test]
+fn gopPreflightAllowsHolesAndNonAllocatableFramebufferBacking() {
+    let gop = GopPages::new(0x900004, 200, 64, 256, 1).unwrap();
+    let ram_entry = (7, 0x100000, 4, 0);
+    // Reserved/MMIO or memory already allocated by a firmware boot driver
+    // remains outside the current allocator. GOP need not have a dedicated
+    // EFI descriptor; no new reclaim or memory typing is implied.
+    for (kind, attributes) in [(0, 0), (4, 0), (11, 0), (7, 1u64 << 63)] {
+        let backing = (kind, 0x900000, 17, attributes);
+        for entries in [[ram_entry, backing], [backing, ram_entry]] {
+            let map = uefiGeometry(48, &entries);
+            let before = map.clone();
+            assert_eq!(validate_uefi_map(&map, 48, Some(36), Some(gop)), Ok(()));
+            assert_eq!(map, before);
+            assert_eq!(map.chunks_exact(48).filter_map(ram).collect::<Vec<_>>(),
+                       vec![(0x100, 0x104)]);
+        }
+    }
+    // The existing low-memory exclusion is not ordinary allocatable RAM.
+    let low = GopPages::new(0xa0000, 200, 64, 256, 1).unwrap();
+    let map = uefiGeometry(40, &[ram_entry, (7, 0xa0000, 16, 0)]);
+    assert_eq!(validate_uefi_map(&map, 40, Some(36), Some(low)), Ok(()));
+    // The same kind of descriptor crossing the existing 1 MiB clip is
+    // rejected for the admitted pages, not merely for the type number.
+    let crossing = GopPages::new(0xff004, 200, 64, 256, 1).unwrap();
+    let map = uefiGeometry(40, &[(7, 0xff000, 17, 0)]);
+    assert_eq!(validate_uefi_map(&map, 40, Some(36), Some(crossing)),
+               Err(MapError::GopRamOverlap));
+    // A malformed map is not qualified just because the GOP is elsewhere.
+    let map = uefiGeometry(40, &[(0, 0x200000, 2, 0), (11, 0x201000, 1, 0)]);
+    assert_eq!(validate_uefi_map(&map, 40, Some(36), Some(gop)), Err(MapError::Invalid));
+}
+
+#[test]
+fn gopPreflightRejectsInvalidGeometryOrUnrepresentablePageRange() {
+    for (base, width, height, stride, format) in [
+        (0, 200, 64, 256, 1), (0x900002, 200, 64, 256, 1),
+        (0x900000, 199, 64, 256, 1), (0x900000, 200, 63, 256, 1),
+        (0x900000, 200, 64, 199, 1), (0x900000, 200, 64, 256, 2),
+        (0x900000, u32::MAX, u32::MAX, u32::MAX, 1),
+        (usize::MAX & !3, 200, 64, 256, 1),
+        (IDENTITY_LIMIT - PAGE, 200, 64, 256, 1),
+    ] {
+        assert!(GopPages::new(base, width, height, stride, format).is_none());
+    }
+    let map = uefiGeometry(40, &[(7, 0x100000, 4, 0)]);
+    let limit = 1usize << 36;
+    let gop = GopPages::new(limit - 16 * PAGE, 200, 64, 256, 1).unwrap();
+    assert_eq!(validate_uefi_map(&map, 40, Some(36), Some(gop)), Ok(()));
+    let beyond = GopPages::new(limit - 16 * PAGE + 4, 200, 64, 256, 1).unwrap();
+    assert_eq!(validate_uefi_map(&map, 40, Some(36), Some(beyond)), Err(MapError::GopAddress));
 }

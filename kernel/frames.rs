@@ -109,28 +109,76 @@ pub(super) fn ram(desc: &[u8]) -> Option<(usize, usize)> {
     conventional_pages(desc, physical_pages(desc)?)
 }
 
+// This is the page footprint of the visible mode handed off by GOP, not
+// a new device mapping or a claim about bytes outside that mode. Include
+// both partial boundary pages and all stride padding used by paging::install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GopPages {
+    first: usize,
+    end: usize,
+}
+
+impl GopPages {
+    pub(super) fn new(base: usize, width: u32, height: u32, stride: u32,
+                      format: u32) -> Option<Self> {
+        // Keep the existing gop-select.h / BootInfo v3 mode requirements.
+        if base < PAGE || base % 4 != 0 || width < 200 || height < 64 ||
+           stride < width || format > 1 { return None; }
+        let bytes = (stride as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let end = base.checked_add(bytes)?;
+        if end > IDENTITY_LIMIT { return None; }
+        Some(Self { first: base / PAGE, end: end.div_ceil(PAGE) })
+    }
+
+    fn overlaps(self, first: usize, end: usize) -> bool {
+        self.first < end && first < self.end
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MapError {
+    Invalid,
+    GopAddress,
+    GopRamOverlap,
+}
+
+impl MapError {
+    pub(super) fn diagnostic(self) -> &'static [u8] {
+        match self {
+            Self::Invalid => b"FRAME MAP INVALID",
+            Self::GopAddress => b"GOP FRAMEBUFFER OUTSIDE CPU ADDRESS WIDTH",
+            Self::GopRamOverlap => b"GOP FRAMEBUFFER OVERLAPS ALLOCATABLE RAM",
+        }
+    }
+}
+
 // Validate the final immutable map once, before any RAM is acquired.
 // Reserved, runtime, unknown and low-memory descriptors participate in
 // the same disjointness check, even though ram() would not allocate them.
 // No sorting, copying, physical memory access or allocator is needed.
-fn validate_uefi_map(map: &[u8], stride: usize, address_size: Option<u32>) -> Option<()> {
+fn validate_uefi_map(map: &[u8], stride: usize, address_size: Option<u32>,
+                     gop: Option<GopPages>) -> Result<(), MapError> {
     // CPUID.80000008H:EAX[7:0] (Intel SDM vol. 3A, AMD APM vol. 3)
     // reports the CPU's physical address width, independently of the
     // active virtual address layout. Require the same explicit enumeration
     // as map_device_window; never assume a legacy or maximum width.
-    let bits = address_size? & 0xff;
-    if !(32..=52).contains(&bits) { return None; }
+    let bits = address_size.ok_or(MapError::Invalid)? & 0xff;
+    if !(32..=52).contains(&bits) { return Err(MapError::Invalid); }
     let physical_end = (1usize << bits) / PAGE;
-    if map.is_empty() || stride < 40 || map.len() % stride != 0 { return None; }
+    if gop.is_some_and(|g| g.end > physical_end) { return Err(MapError::GopAddress); }
+    if map.is_empty() || stride < 40 || map.len() % stride != 0 { return Err(MapError::Invalid); }
     let mut previous_end = 0;
     let mut ordered_disjoint = true;
     for desc in map.chunks_exact(stride) {
-        let range = physical_pages(desc)?;
-        if let Some((_, end)) = conventional_pages(desc, range) {
-            // Check the whole admitted interval, including the final page.
-            // Reserved descriptors still participate in geometry and overlap
-            // checks, but are neither allocated nor mapped as ordinary RAM.
-            if end > physical_end || end > IDENTITY_LIMIT / PAGE { return None; }
+        let range = physical_pages(desc).ok_or(MapError::Invalid)?;
+        if let Some((first, end)) = conventional_pages(desc, range) {
+            // Check exactly the pages used by both Frames and paging::install.
+            // GOP supplies the framebuffer independently of the memory map;
+            // a hole or a non-allocatable descriptor is not itself a conflict.
+            if end > physical_end || end > IDENTITY_LIMIT / PAGE { return Err(MapError::Invalid); }
+            if gop.is_some_and(|g| g.overlaps(first, end)) {
+                return Err(MapError::GopRamOverlap);
+            }
         }
         if range.0 < previous_end { ordered_disjoint = false; }
         previous_end = range.1;
@@ -139,14 +187,34 @@ fn validate_uefi_map(map: &[u8], stride: usize, address_size: Option<u32>) -> Op
     // does not require that order here; verify all pairs in other maps.
     if !ordered_disjoint {
         for (i, desc) in map.chunks_exact(stride).enumerate() {
-            let (first, end) = physical_pages(desc)?;
+            let (first, end) = physical_pages(desc).ok_or(MapError::Invalid)?;
             for other in map.chunks_exact(stride).take(i) {
-                let (other_first, other_end) = physical_pages(other)?;
-                if first < other_end && other_first < end { return None; }
+                let (other_first, other_end) = physical_pages(other).ok_or(MapError::Invalid)?;
+                if first < other_end && other_first < end { return Err(MapError::Invalid); }
             }
         }
     }
-    Some(())
+    Ok(())
+}
+
+// A proof of preflight for these exact borrowed map bytes, including the
+// mandatory boot GOP. BootLog may start after this succeeds; the allocator
+// cannot consume an unchecked map. No second map, allocation or scan needed.
+pub(super) struct ValidatedUefiMap<'a> {
+    map: &'a [u8],
+    stride: usize,
+}
+
+impl<'a> ValidatedUefiMap<'a> {
+    pub(super) fn new(map: &'a [u8], stride: usize, gop: GopPages) -> Result<Self, MapError> {
+        let address_size = unsafe {
+            if __cpuid(0x80000000).eax >= 0x80000008 {
+                Some(__cpuid(0x80000008).eax)
+            } else { None }
+        };
+        validate_uefi_map(map, stride, address_size, Some(gop))?;
+        Ok(Self { map, stride })
+    }
 }
 
 impl Frames<'_> {
@@ -180,14 +248,11 @@ impl Frames<'_> {
     }
     /// The caller owns the final version-1 firmware map after ExitBootServices
     /// and guarantees that its conventional RAM is writable and identity
-    /// mapped. Validate descriptor geometry/disjointness and the BSP's
-    /// enumerated physical address width before touching allocator metadata.
+    /// mapped. Preflight already checked geometry, address width and GOP
+    /// disjointness before any BootLog or allocator writes.
     /// Call exactly once on the BSP, before any CPU consumes conventional pages.
-    pub unsafe fn from_uefi(map: &[u8], stride: usize) -> Option<Self> {
-        let address_size = if __cpuid(0x80000000).eax >= 0x80000008 {
-            Some(__cpuid(0x80000008).eax)
-        } else { None };
-        validate_uefi_map(map, stride, address_size)?;
+    pub(super) unsafe fn from_uefi(validated: ValidatedUefiMap<'_>) -> Option<Self> {
+        let ValidatedUefiMap { map, stride } = validated;
         let regions = || map.chunks_exact(stride).filter_map(ram);
         let highest = regions().map(|(_, end)| end).max()?;
         let words = highest.div_ceil(WORD_BITS);
