@@ -41,6 +41,40 @@ impl Firmware<'_> {
     }
 }
 
+// Device Scope.Length is one byte, with six fixed bytes and an even,
+// nonempty Path (VT-d 5.0 section 8.3.1). Preserve every D/F pair losslessly
+// as a packed devfn. No reference into firmware survives the CR3 switch.
+pub(crate) const MAX_DMAR_HOPS: usize = (u8::MAX as usize - 6) / 2;
+pub(crate) const MAX_IO_APICS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DmarPath {
+    pub(crate) segment: u16,
+    pub(crate) unit: u64,
+    pub(crate) start_bus: u8,
+    count: u8,
+    devfns: [u8; MAX_DMAR_HOPS],
+}
+impl DmarPath {
+    pub(crate) fn from_scope(segment: u16, unit: u64, scope: &[u8]) -> Option<Self> {
+        if scope.len() < 8 || scope.len() > u8::MAX as usize ||
+            scope[0] != 3 || scope[1] as usize != scope.len() ||
+            scope[2..4] != [0, 0] || scope.len() % 2 != 0 { return None; }
+        let count = (scope.len() - 6) / 2;
+        let mut path = Self { segment, unit, start_bus: scope[5], count: count as u8,
+            devfns: [0; MAX_DMAR_HOPS] };
+        for (i, pair) in scope[6..].chunks_exact(2).enumerate() {
+            if pair[0] >= 32 || pair[1] >= 8 { return None; }
+            path.devfns[i] = pair[0] << 3 | pair[1];
+        }
+        Some(path)
+    }
+
+    pub(crate) fn devfns(&self) -> &[u8] {
+        &self.devfns[..usize::from(self.count)]
+    }
+}
+
 // A link is solely an explicit firmware declaration for a MADT I/O APIC.
 // It never authorizes a register access, a route, or an APIC mode change.
 // In particular, a declared source ID is not a verified hardware requester.
@@ -50,14 +84,13 @@ pub(crate) enum IoApicLink {
     Invalid,
     Unsupported,
     Conflict,
-    DmarDirect { segment: u16, unit: u64, source: u16 },
-    DmarBridgePath { segment: u16, unit: u64, bus: u8, hops: u8 },
+    Dmar(DmarPath),
     IvrsSpecial { segment: u16, unit: u64, device: u16, capability: u16, source: u16 },
 }
 
 impl IoApicLink {
     fn claim(&mut self, claim: Self) {
-        *self = if *self == Self::Undescribed { claim } else { Self::Conflict };
+        *self = if matches!(self, Self::Undescribed) { claim } else { Self::Conflict };
     }
 }
 
@@ -68,10 +101,13 @@ impl core::fmt::Display for IoApicLink {
             Self::Invalid => f.write_str("invalid description"),
             Self::Unsupported => f.write_str("unsupported description"),
             Self::Conflict => f.write_str("conflicting descriptions"),
-            Self::DmarDirect { segment, unit, source } =>
-                write!(f, "declared seg={:04x} unit={:016x} RID={:04x}", segment, unit, source),
-            Self::DmarBridgePath { segment, unit, bus, hops } =>
-                write!(f, "unresolved seg={:04x} unit={:016x} bus={:02x} hops={}", segment, unit, bus, hops),
+            Self::Dmar(path) if path.devfns().len() == 1 => {
+                let source = u16::from(path.start_bus) << 8 | u16::from(path.devfns()[0]);
+                write!(f, "declared seg={:04x} unit={:016x} RID={:04x}", path.segment, path.unit, source)
+            }
+            Self::Dmar(path) =>
+                write!(f, "unresolved seg={:04x} unit={:016x} bus={:02x} hops={}",
+                    path.segment, path.unit, path.start_bus, path.devfns().len()),
             Self::IvrsSpecial { segment, unit, device, capability, source } =>
                 write!(f, "declared seg={:04x} unit={:016x} dev={:04x} cap={:04x} RID={:04x}",
                     segment, unit, device, capability, source),
@@ -313,16 +349,11 @@ fn dmar_io_link(table: Option<&[u8]>, description: DmarDescription, id: u8) -> I
             if scope[0] != 3 { continue; }
             if scope[2..4] != [0, 0] { return Invalid; }
             if scope[4] != id { continue; }
-            let bus = scope[5];
-            if n == 8 {
-                let source = u16::from(bus) << 8 | u16::from(scope[6]) << 3 | u16::from(scope[7]);
-                link.claim(DmarDirect { segment, unit: base, source });
-            } else {
-                link.claim(DmarBridgePath { segment, unit: base, bus, hops: ((n - 6) / 2) as u8 });
-            }
+            let Some(path) = DmarPath::from_scope(segment, base, scope) else { return Invalid; };
+            link.claim(Dmar(path));
         }
     }
-    if link == Conflict { Conflict } else if unsupported { Unsupported } else { link }
+    if matches!(link, Conflict) { Conflict } else if unsupported { Unsupported } else { link }
 }
 
 // AMD IOMMU 48882 rev 3.10, section 5.2.2.1, tables 87, 103, 105, 107, 108.
@@ -417,7 +448,7 @@ fn ivrs_io_link(table: Option<&[u8]>, description: IvrsDescription, id: u8) -> I
     }
     // A mixed representation is not a conflict by itself. Do not select
     // any candidate before understanding IVHD alternative representations.
-    if mixed { Unsupported } else if link == Conflict { Conflict }
+    if mixed { Unsupported } else if matches!(link, Conflict) { Conflict }
     else if unsupported { Unsupported } else { link }
 }
 
@@ -432,7 +463,7 @@ pub struct Platform {
     pub legacy_pic: bool,
     pub legacy_pit_probe: bool,
     pub ps2_controller: bool,
-    pub io_apics: [IoApic; 8],
+    pub io_apics: [IoApic; MAX_IO_APICS],
     pub io_count: usize,
     pub serial_irq: IsaInterrupt,
     pub keyboard_irq: IsaInterrupt,
@@ -526,7 +557,7 @@ impl Platform {
     pub(crate) fn new() -> Self {
         Self { dmar: DmarDescription::Absent, ivrs: IvrsDescription::Absent,
         pci: PciWindows::new(), lapic: 0, pm_timer: None, hpet: 0, topology: CpuTopology::new(), legacy_pic: false, legacy_pit_probe: false, ps2_controller: true,
-        io_apics: [IoApic::EMPTY; 8], io_count: 0,
+        io_apics: [IoApic::EMPTY; MAX_IO_APICS], io_count: 0,
         serial_irq: IsaInterrupt { gsi: 4, low: false, level: false }, serial_override: false,
         keyboard_irq: IsaInterrupt { gsi: 1, low: false, level: false }, keyboard_override: false }
     }

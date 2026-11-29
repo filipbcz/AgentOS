@@ -1,10 +1,28 @@
 //! Read-only PCI discovery on the bootstrap processor, before SMP or device IRQs.
-use crate::acpi::Ecam;
+use crate::acpi::{DmarPath, Ecam, IoApic, IoApicLink, MAX_DMAR_HOPS, MAX_IO_APICS};
 use core::{arch::asm, fmt::{self, Write}, ptr};
 
-enum Config { Ports, Ecam(Ecam) }
+#[derive(Clone, Copy)]
+pub(crate) enum Config { Ports, Ecam(Ecam) }
 
 impl Config {
+    // Use exactly the same transports as inventory. A missing segment/bus
+    // in MCFG never falls back to segment zero or a neighboring window.
+    fn for_bus(windows: &[Ecam], segment: u16, bus: u8) -> Result<Self, DmarPathResult> {
+        if windows.is_empty() {
+            return if segment == 0 { Ok(Self::Ports) }
+                else { Err(DmarPathResult::ConfigUnavailable(bus)) };
+        }
+        let mut selected = None;
+        for &w in windows {
+            if w.segment == segment && (w.first..=w.last).contains(&bus) {
+                if selected.is_some() { return Err(DmarPathResult::ConfigConflict(bus)); }
+                selected = Some(Self::Ecam(w));
+            }
+        }
+        selected.ok_or(DmarPathResult::ConfigUnavailable(bus))
+    }
+
     // Caller owns the CF8/CFC pair exclusively during early boot. ECAM pages
     // are supervisor-only, uncached and read-only in the active address space.
     unsafe fn read(&self, bus: u8, devfn: u8, offset: u8) -> u32 {
@@ -22,6 +40,224 @@ impl Config {
                 let address = w.base + ((bus as usize) << 20) + ((devfn as usize) << 12) + usize::from(offset);
                 ptr::read_volatile(address as *const u32)
             }
+        }
+    }
+}
+
+// These results concern the declared PCI path in the available boot-time
+// configuration snapshot only. ACPI namespace host bridges, actual IOAPIC
+// identity/source-id, remapper ownership and capabilities are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DmarPathResult {
+    ConfigUnavailable(u8),
+    ConfigConflict(u8),
+    MissingBridge(u16),
+    InvalidBridge(u16),
+    RouteConflict(u16),
+    UnobservedBridge(u16),
+    SharedSource { segment: u16, source: u16 },
+    Observed { segment: u16, source: u16, bridges: u8, endpoint_seen: bool },
+}
+
+impl fmt::Display for DmarPathResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use DmarPathResult::*;
+        match *self {
+            ConfigUnavailable(bus) => write!(f, "configuration unavailable bus={:02x}", bus),
+            ConfigConflict(bus) => write!(f, "configuration conflict bus={:02x}", bus),
+            MissingBridge(bdf) => write!(f, "bridge not present BDF={:04x}", bdf),
+            InvalidBridge(bdf) => write!(f, "invalid/changed bridge BDF={:04x}", bdf),
+            RouteConflict(bdf) => write!(f, "competing bridge route BDF={:04x}", bdf),
+            UnobservedBridge(bdf) => write!(f, "bridge not inventoried BDF={:04x}", bdf),
+            SharedSource { segment, source } =>
+                write!(f, "shared declared source seg={:04x} RID={:04x}", segment, source),
+            Observed { segment, source, bridges, endpoint_seen } => {
+                if bridges == 0 { f.write_str("direct declaration")?; }
+                else { write!(f, "bridges checked={}", bridges)?; }
+                write!(f, " seg={:04x} RID={:04x}; {}; root/ID unverified", segment, source,
+                    if endpoint_seen { "PCI fn seen" } else { "fn not seen" })
+            }
+        }
+    }
+}
+
+fn bdf(bus: u8, devfn: u8) -> u16 { u16::from(bus) << 8 | u16::from(devfn) }
+fn valid_vendor(id: u32) -> bool { !matches!(id as u16, 0 | 1 | 0xffff) }
+fn pci_bridge(id: u32, class_rev: u32, layout: u8) -> bool {
+    valid_vendor(id) && class_rev >> 16 == 0x0604 && layout == 1
+}
+fn bus_numbers(raw: u32) -> (u8, u8, u8) { (raw as u8, (raw >> 8) as u8, (raw >> 16) as u8) }
+fn valid_forwarding(bus: u8, primary: u8, secondary: u8, subordinate: u8) -> bool {
+    primary == bus && secondary != 0 && secondary <= subordinate &&
+        !(secondary..=subordinate).contains(&bus)
+}
+
+// Retain just the buses and limits of the selected bridges, rather than
+// building another PCI inventory. Cross-check them against the ordinary
+// scan, including competing bridges outside the selected chain.
+#[derive(Clone, Copy)]
+struct PathCheck {
+    buses: [u8; MAX_DMAR_HOPS],
+    limits: [u8; MAX_DMAR_HOPS],
+    seen: [bool; MAX_DMAR_HOPS],
+    fault: Option<DmarPathResult>,
+    endpoint_seen: bool,
+}
+impl PathCheck {
+    const EMPTY: Self = Self { buses: [0; MAX_DMAR_HOPS], limits: [0; MAX_DMAR_HOPS],
+        seen: [false; MAX_DMAR_HOPS], fault: None, endpoint_seen: false };
+
+    fn prepare(&mut self, path: &DmarPath, windows: &[Ecam],
+               read: &mut impl FnMut(Config, u8, u8, u8) -> u32) -> Result<(), DmarPathResult> {
+        use DmarPathResult::*;
+        let devfns = path.devfns();
+        self.buses[0] = path.start_bus;
+        for i in 0..devfns.len() - 1 {
+            let bus = self.buses[i];
+            let devfn = devfns[i];
+            let config = Config::for_bus(windows, path.segment, bus)?;
+            let id = read(config, bus, devfn, 0);
+            if id as u16 == 0xffff { return Err(MissingBridge(bdf(bus, devfn))); }
+            let class_rev = read(config, bus, devfn, 8);
+            let layout = ((read(config, bus, devfn, 0x0c) >> 16) as u8) & 0x7f;
+            if !pci_bridge(id, class_rev, layout) { return Err(InvalidBridge(bdf(bus, devfn))); }
+            // PCI-to-PCI Bridge Architecture 1.1 sections 3.2.5.2-4.
+            let (primary, secondary, subordinate) = bus_numbers(read(config, bus, devfn, 0x18));
+            if !valid_forwarding(bus, primary, secondary, subordinate) ||
+                self.buses[..=i].iter().any(|b| (secondary..=subordinate).contains(b)) ||
+                (i > 0 && (secondary < bus || subordinate > self.limits[i - 1])) {
+                return Err(InvalidBridge(bdf(bus, devfn)));
+            }
+            // Gaps in the forwarding range would hide competing bridges.
+            // Do not read them through a different segment or fallback.
+            for downstream in secondary..=subordinate {
+                Config::for_bus(windows, path.segment, downstream)?;
+            }
+            self.limits[i] = subordinate;
+            self.buses[i + 1] = secondary;
+        }
+        // An integrated/non-enumerable source can have no accessible config
+        // function. A missing config window is not a firmware-ID proof.
+        Config::for_bus(windows, path.segment, self.buses[devfns.len() - 1])?;
+        Ok(())
+    }
+
+    fn observe(&mut self, path: &DmarPath, bus: u8, devfn: u8, id: u32,
+               class_rev: u32, layout: u8, bridge_buses: Option<u32>) {
+        use DmarPathResult::*;
+        if self.fault.is_some() { return; }
+        let devfns = path.devfns();
+        let hops = devfns.len() - 1;
+        let path_buses = &self.buses[..=hops];
+        let address = bdf(bus, devfn);
+        if let Some(i) = (0..hops).find(|&i| self.buses[i] == bus && devfns[i] == devfn) {
+            let expected = (bus, self.buses[i + 1], self.limits[i]);
+            if self.seen[i] || !pci_bridge(id, class_rev, layout) ||
+                bridge_buses.map(bus_numbers) != Some(expected) {
+                self.fault = Some(InvalidBridge(address));
+            } else { self.seen[i] = true; }
+            return;
+        }
+        if bus == self.buses[hops] && devfn == devfns[hops] && valid_vendor(id) {
+            // A function at the candidate BDF is not independent evidence of
+            // which MADT IOAPIC generated a request (even class 0800).
+            self.endpoint_seen = true;
+        }
+        let on_path = path_buses.contains(&bus) ||
+            (0..hops).any(|i| (self.buses[i + 1]..=self.limits[i]).contains(&bus));
+        let Some(raw) = bridge_buses else {
+            if on_path && (matches!(layout, 1 | 2) || class_rev >> 16 == 0x0604) {
+                self.fault = Some(InvalidBridge(address));
+            }
+            return;
+        };
+        // An entirely unassigned bridge has no usable downstream range.
+        if raw & 0x00ff_ffff == 0 { return; }
+        let (primary, secondary, subordinate) = bus_numbers(raw);
+        let overlaps = |i: usize| secondary <= self.limits[i] &&
+            self.buses[i + 1] <= subordinate;
+        let claims_path_bus = path_buses.iter().any(|b| (secondary..=subordinate).contains(b));
+        if !valid_vendor(id) || !valid_forwarding(bus, primary, secondary, subordinate) {
+            if on_path || path_buses.contains(&primary) || claims_path_bus ||
+                (0..hops).any(overlaps) { self.fault = Some(InvalidBridge(address)); }
+            return;
+        }
+        // The declared start is a host-bridge bus, not an arbitrary
+        // downstream bus. No unselected bridge may cover it or any other
+        // bus on the selected path. Overlap elsewhere is valid only for a
+        // strictly downstream, wholly nested range.
+        if claims_path_bus || (0..hops).any(|i| overlaps(i) &&
+            !((self.buses[i + 1]..=self.limits[i]).contains(&bus) &&
+              secondary >= self.buses[i + 1] && subordinate <= self.limits[i])) {
+            self.fault = Some(RouteConflict(address));
+        }
+    }
+
+    fn result(&self, path: &DmarPath) -> DmarPathResult {
+        use DmarPathResult::*;
+        if let Some(fault) = self.fault { return fault; }
+        let devfns = path.devfns();
+        let hops = devfns.len() - 1;
+        for i in 0..hops {
+            if !self.seen[i] { return UnobservedBridge(bdf(self.buses[i], devfns[i])); }
+        }
+        Observed { segment: path.segment, source: bdf(self.buses[hops], devfns[hops]),
+            bridges: hops as u8, endpoint_seen: self.endpoint_seen }
+    }
+}
+
+pub(crate) struct IoApicPaths<'a> {
+    io_apics: &'a [IoApic],
+    checks: [PathCheck; MAX_IO_APICS],
+}
+
+impl<'a> IoApicPaths<'a> {
+    pub(crate) fn new(io_apics: &'a [IoApic], windows: &[Ecam],
+                      mut read: impl FnMut(Config, u8, u8, u8) -> u32) -> Self {
+        let mut paths = Self { io_apics, checks: [PathCheck::EMPTY; MAX_IO_APICS] };
+        for (io, check) in io_apics.iter().zip(paths.checks.iter_mut()) {
+            if let IoApicLink::Dmar(path) = &io.dmar_link {
+                check.fault = check.prepare(path, windows, &mut read).err();
+            }
+        }
+        paths
+    }
+
+    fn interested(&self, segment: u16) -> bool {
+        self.io_apics.iter().zip(&self.checks).any(|(io, check)| {
+            check.fault.is_none() &&
+                matches!(&io.dmar_link, IoApicLink::Dmar(path) if path.segment == segment)
+        })
+    }
+
+    pub(crate) fn observe(&mut self, segment: u16, bus: u8, devfn: u8, id: u32,
+                          class_rev: u32, layout: u8, bridge_buses: Option<u32>) {
+        for (io, check) in self.io_apics.iter().zip(self.checks.iter_mut()) {
+            if let IoApicLink::Dmar(path) = &io.dmar_link {
+                if path.segment == segment {
+                    check.observe(path, bus, devfn, id, class_rev, layout, bridge_buses);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn report(&self, mut report: impl FnMut(u8, DmarPathResult)) {
+        let mut results = [None; MAX_IO_APICS];
+        for (i, (io, check)) in self.io_apics.iter().zip(&self.checks).enumerate() {
+            if let IoApicLink::Dmar(path) = &io.dmar_link {
+                results[i] = Some(check.result(path));
+            }
+        }
+        for (i, result) in results.iter().enumerate() {
+            let Some(mut result) = *result else { continue; };
+            if let DmarPathResult::Observed { segment, source, .. } = result {
+                if results.iter().enumerate().any(|(j, other)| i != j &&
+                    matches!(*other, Some(DmarPathResult::Observed { segment: s, source: r, .. })
+                        if s == segment && r == source)) {
+                    result = DmarPathResult::SharedSource { segment, source };
+                }
+            }
+            report(self.io_apics[i].firmware_id, result);
         }
     }
 }
@@ -106,7 +342,7 @@ fn capabilities(read: &impl Fn(u8) -> u32, header: u8) -> Result<[u8; 3], Error>
 }
 
 unsafe fn scan(config: Config, segment: u16, first: u8, last: u8,
-               devices: &mut Devices) -> Result<usize, Error> {
+               devices: &mut Devices, paths: &mut IoApicPaths<'_>) -> Result<usize, Error> {
     let mut count = 0;
     for bus in first..=last {
         for device in 0..32 {
@@ -120,6 +356,13 @@ unsafe fn scan(config: Config, segment: u16, first: u8, last: u8,
                 let class_rev = read(8);
                 let header = (read(0x0c) >> 16) as u8;
                 let layout = header & 0x7f;
+                if paths.interested(segment) {
+                    // Type 1 and CardBus Type 2 both have bus numbers at
+                    // 0x18. Only Type 1 PCI-PCI bridges can be chosen hops;
+                    // other bridges may still conflict with their routing.
+                    let bridge_buses = if matches!(layout, 1 | 2) { Some(read(0x18)) } else { None };
+                    paths.observe(segment, bus, device * 8 + function, id, class_rev, layout, bridge_buses);
+                }
                 let [msi, msix, pcie] = capabilities(&read, layout)?;
                 if id == 0xc308_1415 && class_rev >> 8 == 0x070002 && layout == 0 &&
                     (msi != 0 || msix != 0) && devices.oxford.is_none() {
@@ -199,17 +442,22 @@ unsafe fn scan(config: Config, segment: u16, first: u8, last: u8,
     Ok(count)
 }
 
-pub unsafe fn inventory(windows: &[Ecam]) -> Result<Devices, Error> {
+pub unsafe fn inventory(windows: &[Ecam], io_apics: &[IoApic],
+                        report: impl FnMut(u8, DmarPathResult)) -> Result<Devices, Error> {
+    let mut paths = IoApicPaths::new(io_apics, windows, |config, bus, devfn, offset| {
+        config.read(bus, devfn, offset)
+    });
     let mut devices = Devices::default();
     let count = if windows.is_empty() {
         crate::serial(b"AGENTOS PCI CONFIG CF8\r\n");
-        scan(Config::Ports, 0, 0, 255, &mut devices)?
+        scan(Config::Ports, 0, 0, 255, &mut devices, &mut paths)?
     } else {
         crate::serial(b"AGENTOS PCI CONFIG ECAM\r\n");
         let mut count = 0;
-        for &w in windows { count += scan(Config::Ecam(w), w.segment, w.first, w.last, &mut devices)?; }
+        for &w in windows { count += scan(Config::Ecam(w), w.segment, w.first, w.last, &mut devices, &mut paths)?; }
         count
     };
     let _ = write!(Console, "AGENTOS PCI END FUNCTIONS={}\r\n", count);
+    paths.report(report);
     Ok(devices)
 }

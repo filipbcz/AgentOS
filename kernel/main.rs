@@ -207,7 +207,8 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     log.event(1, b"PAGING AND IDT READY");
     // Discovery and assigned BAR ownership do not need absolute time.
     // Preserve BSP-exclusive CF8/CFC and mapping initialization.
-    let mut devices=match pci::inventory(windows) {
+    let mut devices=match pci::inventory(windows, &platform.io_apics[..platform.io_count],
+        |id, result| log.io_apic_link(id, "DMAR PCI", result)) {
         Ok(devices)=>devices,
         Err(reason)=>{ serial(b"AGENTOS PCI FAILED: "); serial(reason); serial(b"\r\n"); halt(); }
     };
@@ -331,7 +332,7 @@ impl<'a> BootLog<'a> {
     }
     // The bounded boot log is the production consumer of firmware links.
     // Never interpret these diagnostics as a routing or MMIO authorization.
-    fn io_apic_link(&mut self, id: u8, vendor: &str, link: acpi::IoApicLink) {
+    fn io_apic_link(&mut self, id: u8, vendor: &str, link: impl core::fmt::Display) {
         struct Line { bytes: [u8; 96], len: usize }
         impl core::fmt::Write for Line {
             fn write_str(&mut self, text: &str) -> core::fmt::Result {
