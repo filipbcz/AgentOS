@@ -1,5 +1,6 @@
 #include "abi.h"
 #include "service_protocol.h"
+#include "write_all.h"
 
 /* The shell is the *only* authenticated command peer of the CPU-root
  * service manager. The endpoint is inherited at a documented fixed fd,
@@ -11,14 +12,13 @@ static unsigned length(const char *string) {
 }
 static int write_text(const char *s) {
     unsigned n=length(s);
-    return os_call(SYS_WRITE,1,(long)s,n)==(long)n;
+    return writeAll(s,n);
 }
 static int write_number(unsigned value) {
     char digits[11];
     unsigned pos=sizeof(digits);
     do {digits[--pos]=(char)('0'+value%10);value/=10;}while(value);
-    return os_call(SYS_WRITE,1,(long)(digits+pos),sizeof(digits)-pos)==
-        (long)(sizeof(digits)-pos);
+    return writeAll(digits+pos,sizeof(digits)-pos);
 }
 
 static int exchange(unsigned op,unsigned service,struct svc_response *out) {

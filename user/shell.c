@@ -1,25 +1,15 @@
 #include "abi.h"
 #include "service_protocol.h"
+#include "write_all.h"
 int manager_connect(void);
 int manager_command(unsigned op,unsigned service);
 
-enum { commandCapacity = 256, outputChunk = 256 };
+enum { commandCapacity = 256 };
 
 static unsigned textLength(const char *aText) {
     unsigned pLength = 0;
     while (aText[pLength]) pLength++;
     return pLength;
-}
-
-static int writeAll(const char *aData, unsigned aLength) {
-    while (aLength) {
-        unsigned pCount = aLength < outputChunk ? aLength : outputChunk;
-        long pWritten = os_call(SYS_WRITE, 1, (long)aData, pCount);
-        if (pWritten <= 0 || (unsigned long)pWritten > pCount) return 0;
-        aData += pWritten;
-        aLength -= (unsigned)pWritten;
-    }
-    return 1;
 }
 
 static int writeText(const char *aText) { return writeAll(aText, textLength(aText)); }
