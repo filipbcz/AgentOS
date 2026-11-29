@@ -120,7 +120,7 @@ unsafe fn input(port: u16) -> u8 {
     value
 }
 
-const COM: u16 = 0x3f8;
+const COM: u16 = acpi::LEGACY_COM1;
 static SERIAL_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static SERIAL_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -214,6 +214,12 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     serial(b"AGENTOS PHYSICAL FRAMES OK\r\n");
     let Some(platform) = acpi::discover(info, map) else { log.event(0, b"ACPI DISCOVERY FAILED"); halt(); };
     log.event(2, b"ACPI TABLES READY");
+    log.event(1, platform.spcr.diagnostic());
+    log.event(1, if serial_available() {
+        b"Legacy COM1 initialized; IRQ not yet verified"
+    } else {
+        b"Legacy COM1 unavailable; independent GOP/input fallback"
+    });
     if platform.dmar == acpi::DmarDescription::Absent &&
         platform.ivrs == acpi::IvrsDescription::Absent {
         log.event(2, b"IOMMU: no DMAR or IVRS in ACPI root");

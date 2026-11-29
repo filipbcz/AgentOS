@@ -452,7 +452,145 @@ fn ivrs_io_link(table: Option<&[u8]>, description: IvrsDescription, id: u8) -> I
     else if unsupported { Unsupported } else { link }
 }
 
+// SPCR v1--v4 and DBG2 Table 3 describe a firmware console, not device
+// presence or ownership. Only compare with the existing byte-I/O COM1
+// driver and the MADT-resolved ISA IRQ4; never use SPCR to access hardware.
+pub(crate) const LEGACY_COM1: u16 = 0x3f8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpcrDescription {
+    Absent, Invalid, UnsupportedRevision, Disabled, UnsupportedTransport,
+    UnsupportedRouting, UnsupportedSettings, MatchingCom1,
+}
+
+impl SpcrDescription {
+    pub(crate) fn diagnostic(self) -> &'static [u8] {
+        match self {
+            Self::Absent => b"SPCR: not supplied; independent legacy COM1 probe",
+            Self::Invalid => b"SPCR: invalid or ambiguous declaration; not adopted",
+            Self::UnsupportedRevision => b"SPCR: unknown revision; not adopted",
+            Self::Disabled => b"SPCR: firmware redirection disabled",
+            Self::UnsupportedTransport => b"SPCR: transport differs from supported legacy COM1",
+            Self::UnsupportedRouting => b"SPCR: IRQ differs from legacy COM1 route or is unqualified",
+            Self::UnsupportedSettings => b"SPCR: COM1 settings differ from current driver",
+            Self::MatchingCom1 => b"SPCR: matches legacy COM1 description; not a device probe",
+        }
+    }
+}
+
+// v4 adds a mandatory NUL-terminated ASCII namespace reference (or ".").
+// This only checks the encoding; it does not resolve a namespace object.
+fn spcr_namespace(table: &[u8]) -> Option<()> {
+    let len = u16::from_le_bytes(table.get(84..86)?.try_into().ok()?) as usize;
+    let offset = u16::from_le_bytes(table.get(86..88)?.try_into().ok()?) as usize;
+    let end = offset.checked_add(len)?;
+    if offset < 88 || len < 2 || end != table.len() { return None; }
+    let name = table.get(offset..end)?.strip_suffix(&[0])?;
+    if name == b"." { return Some(()); }
+    let path = name.strip_prefix(b"\\")?;
+    let valid = path.split(|&b| b == b'.').all(|part| {
+        (1..=4).contains(&part.len()) &&
+            (part[0].is_ascii_uppercase() || part[0] == b'_') &&
+            part.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+    });
+    valid.then_some(())
+}
+
+pub(crate) fn spcr_description(table: Option<&[u8]>, platform: &Platform) -> SpcrDescription {
+    use SpcrDescription::*;
+    let Some(t) = table else { return Invalid; };
+    if t.len() < 36 || t.get(..4) != Some(b"SPCR") ||
+        u32_at(t, 4).map(|n| n as usize) != Some(t.len()) || !checksum(t) {
+        return Invalid;
+    }
+    let revision = t[8];
+    match revision {
+        0 => return Invalid,
+        1..=3 if t.len() != 80 => return Invalid,
+        4 if spcr_namespace(t).is_none() => return Invalid,
+        1..=4 => (),
+        _ => return UnsupportedRevision,
+    }
+    if t[37..40] != [0; 3] || t[63] != 0 ||
+        (revision <= 2 && u32_at(t, 76) != Some(0)) { return Invalid; }
+    let interface = t[36];
+    if (revision == 1 && interface > 1) || (revision >= 2 && interface == 7) {
+        return Invalid;
+    }
+    let address = u64_at(t, 44).unwrap();
+    if address == 0 { return Disabled; }
+    let (space, width, offset, access) = (t[40], t[41], t[42], t[43]);
+    if matches!(space, 0x0c..=0x7e) || access > 4 { return Invalid; }
+    // The fixed 16550 interfaces span eight consecutive byte registers.
+    // DBG2 subtype 0x12 specifies stride and transfer size in its GAS.
+    // Validate that entire aperture for recognized 16550 layouts, even for
+    // an unsupported address/transport; other devices are not mapped here.
+    let gas_16550 = revision >= 2 && interface == 0x12;
+    let register_bytes = if access == 0 { 1u64 } else { 1u64 << (access - 1) };
+    let extent = if gas_16550 {
+        if !matches!(width, 8 | 16 | 32 | 64) || offset != 0 || access == 0 ||
+            u64::from(width) < register_bytes * 8 { return Invalid; }
+        7 * u64::from(width / 8) + register_bytes
+    } else if interface <= 1 {
+        7 + register_bytes
+    } else {
+        register_bytes
+    };
+    if matches!(space, 0 | 1) {
+        let Some(last) = address.checked_add(extent - 1) else { return Invalid; };
+        if space == 1 && last > u64::from(u16::MAX) { return Invalid; }
+    }
+    let irq_type = t[52];
+    let irq = t[53];
+    let allowed_irq_bits = if revision == 4 { 0x1f } else { 0x0f };
+    if irq_type & !allowed_irq_bits != 0 ||
+        (irq_type & !1).count_ones() > 1 ||
+        (irq_type & 1 != 0 && !matches!(irq, 2..=7 | 9..=12 | 14..=15)) {
+        return Invalid;
+    }
+    let gsi = u32_at(t, 54).unwrap();
+    if !matches!(t[58], 0 | 3 | 4 | 6 | 7) || t[59] != 0 ||
+        t[60] != 1 || t[61] & !7 != 0 || t[62] > 3 { return Invalid; }
+    let precise = if revision == 4 { u32_at(t, 80).unwrap() } else { 0 };
+    if precise != 0 && t[58] != 0 { return Invalid; }
+    let device = u16::from_le_bytes([t[64], t[65]]);
+    let vendor = u16::from_le_bytes([t[66], t[67]]);
+    let pci_flags = u32_at(t, 71).unwrap();
+    let non_pci = device == u16::MAX && vendor == u16::MAX;
+    if (device == u16::MAX) != (vendor == u16::MAX) ||
+        pci_flags & !1 != 0 || t[69] >= 32 || t[70] >= 8 ||
+        (non_pci && t[68..76] != [0; 8]) { return Invalid; }
+
+    // Rev1 interface 1 is a 16450, rev2+ interface 1 is the DBGP subset.
+    // Neither declaration guarantees the full register set used here.
+    if !non_pci || !(interface == 0 || gas_16550) || space != 1 ||
+        width != 8 || offset != 0 || !matches!(access, 0 | 1) ||
+        address != u64::from(LEGACY_COM1) {
+        return UnsupportedTransport;
+    }
+    // The runtime driver uses the MADT's IRQ4 -> GSI and an I/O APIC.
+    // Inactive IRQ/GSI fields carry no meaning. PIC-only, polled, foreign
+    // interrupt controllers, inconsistent PCAT declarations and alternate
+    // GSIs do not qualify this route. Actual I/O APIC coverage/readback
+    // remains the existing runtime driver's responsibility.
+    if irq_type & 2 == 0 || (irq_type & 1 != 0) != platform.legacy_pic ||
+        (irq_type & 1 != 0 && irq != 4) || gsi != platform.serial_irq.gsi ||
+        !platform.io_apics[..platform.io_count].iter().any(|io| io.gsi <= gsi) {
+        return UnsupportedRouting;
+    }
+    // The current driver programs the legacy 1.8432 MHz clock divisor and
+    // 115200/8N1 without flow control. Zero clock/rate are indeterminate,
+    // not a claim that firmware's current settings are known or preserved.
+    let clock = u32_at(t, 76).unwrap();
+    if !matches!(clock, 0 | 1_843_200) || !matches!(t[58], 0 | 7) ||
+        !matches!(precise, 0 | 115_200) || t[61] != 0 {
+        return UnsupportedSettings;
+    }
+    MatchingCom1
+}
+
 pub struct Platform {
+    pub(crate) spcr: SpcrDescription,
     pub(crate) dmar: DmarDescription,
     pub(crate) ivrs: IvrsDescription,
     pub pci: PciWindows,
@@ -555,7 +693,7 @@ pub(crate) fn timer_mmio_page_ok(map: &[u8], stride: usize, address: usize) -> b
 
 impl Platform {
     pub(crate) fn new() -> Self {
-        Self { dmar: DmarDescription::Absent, ivrs: IvrsDescription::Absent,
+        Self { spcr: SpcrDescription::Absent, dmar: DmarDescription::Absent, ivrs: IvrsDescription::Absent,
         pci: PciWindows::new(), lapic: 0, pm_timer: None, hpet: 0, topology: CpuTopology::new(), legacy_pic: false, legacy_pit_probe: false, ps2_controller: true,
         io_apics: [IoApic::EMPTY; MAX_IO_APICS], io_count: 0,
         serial_irq: IsaInterrupt { gsi: 4, low: false, level: false }, serial_override: false,
@@ -630,6 +768,8 @@ pub unsafe fn discover(info: &BootInfo, map: &[u8]) -> Option<Platform> {
     let mut dmar_table = None;
     let mut ivrs_table = None;
     let mut hpet_seen = false;
+    let mut spcr_seen = false;
+    let mut spcr_table = None;
     for entry in root[36..].chunks_exact(width) {
         let address = if width == 8 { u64_at(entry, 0)? } else { u32_at(entry, 0)? as u64 };
         match fw.bytes(address, 4)? {
@@ -644,6 +784,12 @@ pub unsafe fn discover(info: &BootInfo, map: &[u8]) -> Option<Platform> {
                 let table = fw.table(address);
                 if p.ivrs == IvrsDescription::Absent { ivrs_table = table; }
                 p.ivrs.observe(table);
+            }
+            b"SPCR" => {
+                // Optional metadata: even a malformed/duplicate table must
+                // not disable the independently detected legacy console.
+                spcr_table = if spcr_seen { None } else { fw.table(address) };
+                spcr_seen = true;
             }
             b"HPET" => {
                 if hpet_seen { return None; }
@@ -662,6 +808,7 @@ pub unsafe fn discover(info: &BootInfo, map: &[u8]) -> Option<Platform> {
     }
     // Resolve only after scanning the complete root, regardless of ACPI table
     // order. No firmware slice survives discovery or the CR3 switch.
+    if spcr_seen { p.spcr = spcr_description(spcr_table, &p); }
     for i in 0..p.io_count {
         let id = p.io_apics[i].firmware_id;
         if p.io_apics[..p.io_count].iter().filter(|io| io.firmware_id == id).count() != 1 {
