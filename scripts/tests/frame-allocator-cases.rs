@@ -697,3 +697,123 @@ fn concurrentLiveFrameOwnershipAndRecovery() {
 
     for pWorkers in [2,4,8,16] { exercise(pWorkers); }
 }
+
+
+// Synthetic descriptor bytes only. These cases exercise the production
+// preflight and classifier, never dereferencing the described addresses.
+fn uefiGeometry(stride: usize, entries: &[(u32, u64, u64, u64)]) -> Vec<u8> {
+    assert!(stride >= 40);
+    let mut map = vec![0; stride * entries.len()];
+    for (desc, &(kind, start, pages, attributes)) in map.chunks_exact_mut(stride).zip(entries) {
+        desc[..4].copy_from_slice(&kind.to_le_bytes());
+        desc[8..16].copy_from_slice(&start.to_le_bytes());
+        desc[24..32].copy_from_slice(&pages.to_le_bytes());
+        desc[32..40].copy_from_slice(&attributes.to_le_bytes());
+        // Extensions to a version-1 record need not be zero.
+        desc[40..].fill(0xa5);
+    }
+    map
+}
+
+#[test]
+fn uefiMapAcceptsAdjacentReservedHolesAndExtendedUnorderedRecords() {
+    let entries = [
+        (7, 0xff000, 2, 0),           // low-memory clipping, one usable page
+        (0, 0x101000, 1, 0),          // adjacent reserved page
+        (7, 0x102000, 2, 0),          // adjacent usable pages
+        (7, 0x108000, 1, 1u64 << 63), // runtime-marked, not allocated
+        (11, 0xfed00000, 1, 0),       // MMIO, with an ordinary hole before it
+        (0x80000000, 0x100000000, 1, 0), // opaque OEM type, not allocated
+    ];
+    let expected = [(0x100, 0x101), (0x102, 0x104)];
+    for stride in [40, 48, 64] {
+        let map = uefiGeometry(stride, &entries);
+        assert_eq!(validate_uefi_map(&map, stride), Some(()));
+        assert_eq!(map.chunks_exact(stride).filter_map(ram).collect::<Vec<_>>(), expected);
+        let reordered = [entries[4], entries[2], entries[0], entries[5], entries[1], entries[3]];
+        let map = uefiGeometry(stride, &reordered);
+        let before = map.clone();
+        assert_eq!(validate_uefi_map(&map, stride), Some(()));
+        assert_eq!(map, before);
+        let mut actual = map.chunks_exact(stride).filter_map(ram).collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn uefiMapRejectsEmptyTruncatedOrTooSmallDescriptorStride() {
+    let mut map = uefiGeometry(48, &[(7, 0x100000, 4, 0)]);
+    assert!(validate_uefi_map(&[], 40).is_none());
+    for stride in [0, 1, 39, 47, 49] {
+        assert!(validate_uefi_map(&map, stride).is_none());
+    }
+    assert!(physical_pages(&map[..39]).is_none());
+    assert!(ram(&map[..39]).is_none());
+    map.push(0);
+    assert!(validate_uefi_map(&map, 48).is_none());
+}
+
+#[test]
+fn uefiMapRejectsMalformedPhysicalGeometryRegardlessOfMemoryType() {
+    for (kind, attributes) in [(7, 0), (7, 1u64 << 63), (0, 0), (9, 0), (11, 0), (0x80000000, 0)] {
+        for (start, pages) in [
+            (0x200001, 1),     // unaligned
+            (0x200000, 0),     // empty
+            (0, u64::MAX),     // page-number addition / address range overflow
+            (0x200000, 1u64 << 52), // size cannot fit from this start
+            (u64::MAX & !4095, 2), // last legal page plus a nonexistent page
+        ] {
+            let entries = [(7, 0x100000, 1, 0), (kind, start, pages, attributes)];
+            let map = uefiGeometry(40, &entries);
+            assert!(validate_uefi_map(&map, 40).is_none());
+        }
+    }
+}
+
+#[test]
+fn uefiMapRejectsEveryOverlappingPhysicalPairBeforeClippingOrTypeFiltering() {
+    let cases = [
+        [(7, 0x100000, 4, 0), (7, 0x100000, 4, 0)], // duplicate
+        [(7, 0x100000, 4, 0), (7, 0x103000, 2, 0)], // partial overlap
+        [(7, 0x100000, 4, 0), (0, 0x101000, 1, 0)], // reserved inside RAM
+        [(11, 0xfed00000, 4, 0), (0, 0xfed02000, 1, 0)], // neither is allocatable
+        [(7, 0x100000, 4, 0), (7, 0x102000, 1, 1u64 << 63)], // runtime
+        [(7, 0x1000, 2, 0), (0, 0x2000, 1, 0)], // below RAM clipping boundary
+    ];
+    for pair in cases {
+        let unrelated = (0, 0x400000000, 1, 0);
+        for entries in [
+            [pair[0], pair[1], unrelated],
+            [pair[1], pair[0], unrelated],
+            [pair[0], unrelated, pair[1]],
+            [unrelated, pair[1], pair[0]],
+        ] {
+            assert!(validate_uefi_map(&uefiGeometry(48, &entries), 48).is_none());
+        }
+    }
+}
+
+#[test]
+fn uefiMapKeepsPhysicalGeometrySeparateFromIdentityMappedRamLimit() {
+    // The UEFI format permits the last UINT64 page. Its exclusive page
+    // number is representable, even though its exclusive byte address is
+    // not. This says nothing about actual hardware backing or CPU width.
+    let last = u64::MAX & !4095;
+    let limit = IDENTITY_LIMIT as u64;
+    let map = uefiGeometry(40, &[
+        (7, limit - PAGE as u64, 1, 0),
+        (0, limit, 1, 0),
+        (11, last, 1, 0),
+    ]);
+    assert_eq!(validate_uefi_map(&map, 40), Some(()));
+    assert_eq!(physical_pages(&map[80..]), Some((usize::MAX / PAGE, usize::MAX / PAGE + 1)));
+    assert_eq!(map.chunks_exact(40).filter_map(ram).collect::<Vec<_>>(),
+               vec![(IDENTITY_LIMIT / PAGE - 1, IDENTITY_LIMIT / PAGE)]);
+    // These conventional ranges were already unusable by the subsequent
+    // paging::install. Reject before using them for allocator metadata.
+    for (start, count) in [(limit, 1), (limit - PAGE as u64, 2)] {
+        assert!(validate_uefi_map(&uefiGeometry(40, &[(7, start, count, 0)]), 40).is_none());
+        assert_eq!(validate_uefi_map(&uefiGeometry(40, &[(0, start, count, 0)]), 40), Some(()));
+    }
+}

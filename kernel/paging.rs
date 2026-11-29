@@ -2,7 +2,7 @@
 //! The owner CPU serializes updates with IRQs masked; frame allocation and
 //! COW reference changes also hold SharedFrames. Processes do not migrate yet.
 #![allow(non_snake_case)]
-use crate::{frames::{ram, Frame, Frames}, BootInfo};
+use crate::{frames::{ram, Frame, Frames, IDENTITY_LIMIT}, BootInfo};
 use core::{arch::{asm, x86_64::__cpuid}, ptr};
 
 const PAGE: usize = 4096;
@@ -414,7 +414,7 @@ impl Tables<'_, '_> {
     unsafe fn identity(&mut self, start: usize, size: usize, flags: u64) -> Option<()> {
         if size == 0 { return Some(()); }
         let end = start.checked_add(size)?;
-        if start < PAGE || end > 1 << 47 { return None; }
+        if start < PAGE || end > IDENTITY_LIMIT { return None; }
         let first_page = start & !(PAGE - 1);
         for page in (first_page..end).step_by(PAGE) {
             let mut node = self.root;

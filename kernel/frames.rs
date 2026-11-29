@@ -3,6 +3,10 @@ use core::{arch::asm, cell::UnsafeCell, hint::spin_loop, mem::size_of, ptr, slic
            sync::atomic::{AtomicBool, Ordering}};
 
 const PAGE: usize = 4096;
+// The existing four-level, lower-canonical-half identity mapping limit.
+// Check admitted RAM against it before writing allocator metadata, not
+// only when paging::install later builds the replacement page tables.
+pub(super) const IDENTITY_LIMIT: usize = 1 << 47;
 const WORD_BITS: usize = usize::BITS as usize;
 
 // Ownership of an allocated frame can be moved, but not copied.
@@ -79,17 +83,60 @@ fn field(desc: &[u8], offset: usize) -> usize {
     u64::from_le_bytes(desc[offset..offset + 8].try_into().unwrap()) as usize
 }
 
-pub(super) fn ram(desc: &[u8]) -> Option<(usize, usize)> {
-    if desc[..4] != 7u32.to_le_bytes() || field(desc, 32) >> 63 != 0 {
-        return None;
-    }
+// UEFI 2.11 section 7.2.3, descriptor version 1 on x64. Decode the
+// physical geometry independently of the type and allocation policy.
+// A half-open interval in page numbers also represents the final legal
+// UINT64 page without overflowing an exclusive byte address.
+fn physical_pages(desc: &[u8]) -> Option<(usize, usize)> {
+    if desc.len() < 40 { return None; }
     let start = field(desc, 8);
+    let count = field(desc, 24);
+    if start % PAGE != 0 || count == 0 { return None; }
     let first = start / PAGE;
-    let end = first.checked_add(field(desc, 24))?;
-    if start % PAGE != 0 || end > isize::MAX as usize / PAGE { return None; }
+    let end = first.checked_add(count)?;
+    (end <= usize::MAX / PAGE + 1).then_some((first, end))
+}
+
+fn conventional_pages(desc: &[u8], (first, end): (usize, usize)) -> Option<(usize, usize)> {
+    if desc[..4] != 7u32.to_le_bytes() || field(desc, 32) >> 63 != 0 ||
+       end > isize::MAX as usize / PAGE { return None; }
     // Keep low memory available for legacy firmware structures and future AP startup.
     let first = first.max(0x100000 / PAGE);
     (first < end).then_some((first, end))
+}
+
+pub(super) fn ram(desc: &[u8]) -> Option<(usize, usize)> {
+    conventional_pages(desc, physical_pages(desc)?)
+}
+
+// Validate the final immutable map once, before any RAM is acquired.
+// Reserved, runtime, unknown and low-memory descriptors participate in
+// the same disjointness check, even though ram() would not allocate them.
+// No sorting, copying, physical memory access or allocator is needed.
+fn validate_uefi_map(map: &[u8], stride: usize) -> Option<()> {
+    if map.is_empty() || stride < 40 || map.len() % stride != 0 { return None; }
+    let mut previous_end = 0;
+    let mut ordered_disjoint = true;
+    for desc in map.chunks_exact(stride) {
+        let range = physical_pages(desc)?;
+        if conventional_pages(desc, range).is_some_and(|(_, end)| end > IDENTITY_LIMIT / PAGE) {
+            return None;
+        }
+        if range.0 < previous_end { ordered_disjoint = false; }
+        previous_end = range.1;
+    }
+    // Ascending disjoint ranges need only the linear pass above. UEFI
+    // does not require that order here; verify all pairs in other maps.
+    if !ordered_disjoint {
+        for (i, desc) in map.chunks_exact(stride).enumerate() {
+            let (first, end) = physical_pages(desc)?;
+            for other in map.chunks_exact(stride).take(i) {
+                let (other_first, other_end) = physical_pages(other)?;
+                if first < other_end && other_first < end { return None; }
+            }
+        }
+    }
+    Some(())
 }
 
 impl Frames<'_> {
@@ -121,11 +168,12 @@ impl Frames<'_> {
         snapshot.count = self.available;
         Some(snapshot)
     }
-    /// The caller owns the final firmware map after ExitBootServices, the
-    /// descriptors are disjoint, and conventional RAM is identity mapped.
+    /// The caller owns the final version-1 firmware map after ExitBootServices
+    /// and guarantees that its conventional RAM is writable and identity
+    /// mapped. Validate descriptor geometry/disjointness before touching RAM.
     /// Call exactly once, before any CPU consumes conventional pages.
     pub unsafe fn from_uefi(map: &[u8], stride: usize) -> Option<Self> {
-        if stride < 40 || map.len() % stride != 0 { return None; }
+        validate_uefi_map(map, stride)?;
         let regions = || map.chunks_exact(stride).filter_map(ram);
         let highest = regions().map(|(_, end)| end).max()?;
         let words = highest.div_ceil(WORD_BITS);
