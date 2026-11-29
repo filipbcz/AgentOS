@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use core::{arch::asm, panic::PanicInfo, ptr::write_volatile};
+use core::{arch::asm, panic::PanicInfo};
 mod frames;
 mod stack;
 mod paging;
@@ -84,20 +84,29 @@ fn halt() -> ! {
 #[panic_handler]
 #[allow(non_snake_case)]
 fn panic(aInfo: &PanicInfo) -> ! {
+    // No IRQ reentry, scheduler/TTY lock, or wait for another CPU. Claim
+    // before formatting; a recursive or simultaneous panic just halts.
+    unsafe { asm!("cli", options(nomem, nostack)); }
+    let Some(output) = fb_console::PANIC_DISPLAY.begin() else { halt(); };
     // Keep failure evidence available even before a terminal exists. Bounded
     // formatting uses no allocator and cannot recursively overflow its buffer.
-    struct PanicText { fBytes: [u8; 256], fLength: usize }
+    struct PanicText { fBytes: [u8; fb_console::PANIC_TEXT_BYTES], fLength: usize }
     impl core::fmt::Write for PanicText {
         fn write_str(&mut self, aText: &str) -> core::fmt::Result {
             let pLength = aText.len().min(self.fBytes.len() - self.fLength);
             self.fBytes[self.fLength..self.fLength + pLength].copy_from_slice(&aText.as_bytes()[..pLength]);
             self.fLength += pLength;
-            Ok(())
+            // Stop further formatting once the same bounded prefix is full.
+            if pLength == aText.len() { Ok(()) } else { Err(core::fmt::Error) }
         }
     }
-    let mut pText = PanicText { fBytes: [0; 256], fLength: 0 };
+    let mut pText = PanicText { fBytes: [0; fb_console::PANIC_TEXT_BYTES], fLength: 0 };
     let _ = core::fmt::write(&mut pText, format_args!("AGENTOS KERNEL PANIC: {}\r\n", aInfo));
-    unsafe { serial(&pText.fBytes[..pText.fLength]); }
+    let message = &pText.fBytes[..pText.fLength];
+    // Prefer the already published local display, independent of BOOT.LOG
+    // policy or UART presence. The early (unpublished) case writes no GOP.
+    let _ = output.paint(message);
+    unsafe { panic_serial(message); }
     halt()
 }
 
@@ -136,6 +145,47 @@ unsafe fn serial(message: &[u8]) {
     }
     SERIAL_LOCK.store(false, core::sync::atomic::Ordering::Release);
     if flags & 0x200 != 0 { asm!("sti", options(nomem, nostack)); }
+}
+
+// Panic already masked local IRQs. Never enter serial()'s blocking gate:
+// the current or a stopped CPU could own it. The existing bounded UART
+// transport remains available if the optional device and gate are usable.
+unsafe fn panic_serial(message: &[u8]) {
+    use core::sync::atomic::Ordering;
+    if !serial_available() ||
+        SERIAL_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    for &byte in message {
+        if !legacy_uart::transmit(COM, byte) { break; }
+    }
+    SERIAL_LOCK.store(false, Ordering::Release);
+}
+
+// The loader checked GOP mode, format and the actual framebuffer size
+// (gop_framebuffer_valid). Call only after paging::install returned its
+// active CR3, whose identity mapping covers stride*height*4 bytes. Do not
+// publish a range in the private user PML4 slot or on another known device
+// page: equal MMIO PTE flags alone are not evidence of disjoint ownership.
+unsafe fn publish_panic_display(info: &BootInfo, platform: &acpi::Platform) {
+    let Some(geometry) = fb_console::Geometry::new(info.framebuffer, info.width as usize,
+        info.height as usize, info.stride as usize, info.pixel_format) else { return; };
+    let range = geometry.byte_range();
+    if range.start < 4096 || range.end > 1 << 47 ||
+        (range.start < paging::USER_END && paging::USER_BASE < range.end) { return; }
+    let first = range.start & !4095;
+    let last = (range.end - 1) & !4095;
+    let shares_page = |address: usize| (first..=last).contains(&(address & !4095));
+    if shares_page(platform.lapic) || shares_page(platform.hpet) ||
+        platform.pm_timer_mmio().is_some_and(shares_page) ||
+        platform.io_apics[..platform.io_count].iter().any(|io| shares_page(io.address)) ||
+        platform.pci.windows().iter().any(|w| {
+            let (start, size) = w.mapping();
+            start.checked_add(size).map_or(true, |end| start <= last && first < end)
+        }) { return; }
+    // All later process roots inherit the permanent kernel mapping outside
+    // slot 1. GOP is never remapped or reclaimed during the current session.
+    let _ = fb_console::PANIC_DISPLAY.publish(geometry);
 }
 
 #[no_mangle]
@@ -185,6 +235,7 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     let Some(root) = paging::install(info, map, &mut frames, &platform, windows.iter().map(|w| w.mapping())) else {
         log.event(0, b"PAGING INIT FAILED"); halt();
     };
+    publish_panic_display(info, &platform);
     // IST stacks use the guarded pool in the newly active kernel page tables.
     let Some(descriptors) = exceptions::Descriptors::new(&mut frames) else { log.event(0, b"IDT INIT FAILED"); halt(); };
     descriptors.load();
@@ -308,7 +359,8 @@ fn draw(info: &BootInfo, line: &[u8], left: usize, top: usize, scale: usize) {
                     let x = left + (i * 6 + column) * scale + dx;
                     let y = top + row * scale + dy;
                     if x < info.width as usize && y < info.height as usize {
-                        unsafe { write_volatile(info.framebuffer.add(y * info.stride as usize + x), 0xffffff); }
+                        if !unsafe { fb_console::PANIC_DISPLAY.normal_pixel(
+                            info.framebuffer.wrapping_add(y * info.stride as usize + x), 0xffffff) } { return; }
                     }
                 }}
             }
@@ -326,7 +378,8 @@ impl<'a> BootLog<'a> {
     fn clear_from(&mut self, top: usize) {
         for y in top..self.info.height as usize {
             for x in 0..self.info.width as usize {
-                unsafe { write_volatile(self.info.framebuffer.add(y*self.info.stride as usize+x), 0x181818); }
+                if !unsafe { fb_console::PANIC_DISPLAY.normal_pixel(
+                    self.info.framebuffer.wrapping_add(y*self.info.stride as usize+x), 0x181818) } { return; }
             }
         }
     }

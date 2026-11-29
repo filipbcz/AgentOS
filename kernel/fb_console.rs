@@ -1,6 +1,7 @@
 //! Text ring and exclusive write-only GOP renderer. Producers update RAM;
 //! the scheduled display owner paints immutable snapshots outside device gates.
-use core::ptr::write_volatile;
+use core::{cell::UnsafeCell, mem::MaybeUninit, ptr::write_volatile,
+           sync::atomic::{AtomicBool, AtomicU8, Ordering}};
 const W: usize = 6;
 const H: usize = 9;
 const BG: u32 = 0x181818;
@@ -139,9 +140,150 @@ impl Geometry {
         let bytes=self.cols.checked_mul(self.rows)?.checked_mul(3)?;
         (bytes<=isize::MAX as usize).then_some(bytes)
     }
+    pub(crate) fn byte_range(&self) -> core::ops::Range<usize> {
+        // Geometry::new checked both operations before constructing this.
+        let start = self.base as usize;
+        start..start + self.stride * self.height * 4
+    }
     fn pixel(&self,x:usize,y:usize,color:u32) {
-        // The renderer's sole framebuffer accessor is write-only.
-        unsafe{write_volatile(self.base.add(y*self.stride+x),color);}
+        // MMIO need not belong to a Rust allocation. No pixel reads.
+        unsafe{write_volatile(self.base.wrapping_add(y*self.stride+x),color);}
+    }
+    fn normal_pixel(&self,x:usize,y:usize,color:u32)->bool {
+        unsafe{PANIC_DISPLAY.normal_pixel(self.base.wrapping_add(y*self.stride+x),color)}
+    }
+}
+
+// The emergency sink owns only immutable, permanently mapped GOP geometry,
+// not the terminal, its text backing, a boot stack pointer or an IRQ lock.
+// One BSP publication and one panic claimant; neither waits for a peer.
+pub(crate) const PANIC_TEXT_BYTES: usize = 256;
+const PANIC_COLUMNS: usize = 80;
+const PANIC_BG: u32 = 0;
+const EMPTY: u8 = 0;
+const PUBLISHING: u8 = 1;
+const READY: u8 = 2;
+
+pub(crate) struct PanicDisplay {
+    state: AtomicU8,
+    claimed: AtomicBool,
+    geometry: UnsafeCell<MaybeUninit<Geometry>>,
+}
+// A successful EMPTY->PUBLISHING transition gives one writer exclusive
+// access; READY Release publishes the immutable geometry to Acquire readers.
+// The separate one-shot claim prevents simultaneous emergency painters.
+// Normal writers use only the atomic flag, never the geometry cell.
+unsafe impl Sync for PanicDisplay {}
+pub(crate) static PANIC_DISPLAY: PanicDisplay = PanicDisplay::new();
+
+impl PanicDisplay {
+    pub(crate) const fn new() -> Self {
+        Self { state: AtomicU8::new(EMPTY), claimed: AtomicBool::new(false),
+            geometry: UnsafeCell::new(MaybeUninit::uninit()) }
+    }
+
+    /// Caller guarantees the geometry describes a validated, exclusively
+    /// assigned GOP aperture mapped for the lifetime of this sink in every
+    /// kernel context where it is reachable. No mapping or probing here.
+    pub(crate) unsafe fn publish(&self, geometry: Geometry) -> bool {
+        if self.started() ||
+            self.state.compare_exchange(EMPTY, PUBLISHING, Ordering::Acquire,
+                Ordering::Relaxed).is_err() { return false; }
+        (*self.geometry.get()).write(geometry);
+        self.state.store(READY, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn started(&self) -> bool { self.claimed.load(Ordering::Acquire) }
+
+    /// Claim even when no display is available: recursion/another panic
+    /// must not enter formatting or race the first emergency writer.
+    pub(crate) fn begin(&self) -> Option<PanicOutput<'_>> {
+        self.claimed.compare_exchange(false, true, Ordering::AcqRel,
+            Ordering::Relaxed).ok()?;
+        // Never wait for an incomplete publication. A panic before READY
+        // has no GOP target, even if another context later publishes one.
+        let geometry = if self.state.load(Ordering::Acquire) == READY {
+            Some(unsafe { *(*self.geometry.get()).assume_init_ref() })
+        } else { None };
+        Some(PanicOutput { geometry, _owner: self })
+    }
+
+    /// Existing boot and terminal painters abandon normal output as soon
+    /// as they see the claim. No waiting for an in-flight MMIO store: it
+    /// may finish after the claim, but there is no subsequent batch.
+    pub(crate) unsafe fn normal_pixel(&self, address: *mut u32, color: u32) -> bool {
+        if self.started() { return false; }
+        write_volatile(address, color);
+        true
+    }
+}
+
+// Consumed on paint: a claimant can perform at most one bounded rendering.
+// Holding this token never borrows the normal Console or Renderer.
+pub(crate) struct PanicOutput<'a> {
+    geometry: Option<Geometry>,
+    _owner: &'a PanicDisplay,
+}
+impl PanicOutput<'_> {
+    pub(crate) fn paint(self, message: &[u8]) -> bool {
+        let Some(g) = self.geometry else { return false; };
+        let height = g.height.min(BOOT_STATUS_HEIGHT);
+        // Prefer a larger glyph if all 256 bytes fit in the reserved boot
+        // band; small displays retain the same minimum 6x9 cell geometry.
+        let scale = if (g.width / (2*W)).min(PANIC_COLUMNS) * (height / (2*H))
+            >= PANIC_TEXT_BYTES { 2 } else { 1 };
+        let columns = (g.width / (W*scale)).min(PANIC_COLUMNS);
+        let rows = (height / (H*scale)).min((PANIC_TEXT_BYTES + columns - 1) / columns);
+        let cells = columns * rows;
+        // Bounds come from Geometry; the panel touches at most
+        // (256+79) cells, each at most 12x18 pixels. It never clears the
+        // whole framebuffer or writes stride padding. Use neutral colors
+        // valid in both supported RGB/BGR formats.
+        let draw_cell = |index: usize, byte: u8| {
+            let bits = glyph(byte);
+            let left = (index % columns)*W*scale;
+            let top = (index / columns)*H*scale;
+            for dy in 0..H*scale {
+                for dx in 0..W*scale {
+                    let row = dy/scale;
+                    let col = dx/scale;
+                    let color = if row < 7 && col < 5 && bits[row] & (16 >> col) != 0 {
+                        FG
+                    } else { PANIC_BG };
+                    g.pixel(left+dx, top+dy, color);
+                }
+            }
+        };
+        let mut index = 0;
+        let mut column = 0;
+        for &byte in message.iter().take(PANIC_TEXT_BYTES) {
+            if index == cells { break; }
+            match byte {
+                b'\r' => (), // Preserve CRLF without erasing earlier text.
+                b'\n' => {
+                    while column < columns && index < cells {
+                        draw_cell(index, b' ');
+                        index += 1;
+                        column += 1;
+                    }
+                    column = 0;
+                }
+                _ => {
+                    if column == columns { column = 0; }
+                    // Do not interpret backspace, escapes, or other control
+                    // sequences in a panic message. Unknown bytes use '?'.
+                    draw_cell(index, if byte == b'\t' { b' ' } else { byte });
+                    index += 1;
+                    column += 1;
+                }
+            }
+        }
+        while index < cells {
+            draw_cell(index, b' ');
+            index += 1;
+        }
+        true
     }
 }
 
@@ -220,8 +362,10 @@ impl Renderer {
     /// Once, before publishing the terminal. Preserve boot header and stride.
     pub fn initialize(&mut self) {
         assert!(!self.initialized);
-        for y in 0..self.geometry.height{for x in 0..self.geometry.width{self.geometry.pixel(x,y,BG);}}
         self.initialized=true;
+        for y in 0..self.geometry.height{for x in 0..self.geometry.width{
+            if !self.geometry.normal_pixel(x,y,BG) {return;}
+        }}
     }
     fn color(bits:&[u8;7],dx:usize,dy:usize,cursor:bool)->u32 {
         if cursor && dy==7 && dx<5{BG^FG}
@@ -232,6 +376,7 @@ impl Renderer {
     /// Finish the whole immutable snapshot before accepting another, so
     /// sustained writers cannot restart or starve a batch. Returns writes.
     pub fn render(&mut self)->usize {
+        if PANIC_DISPLAY.started() {return 0;}
         assert!(self.initialized);
         let mut writes=0;
         for i in 0..self.geometry.cells() {
@@ -242,7 +387,10 @@ impl Renderer {
             let x=(i%self.geometry.cols)*W;let y=(i/self.geometry.cols)*H;
             for dy in 0..H{for dx in 0..W{
                 let a=Self::color(&before,dx,dy,oc);let b=Self::color(&after,dx,dy,nc);
-                if a!=b{self.geometry.pixel(x+dx,y+dy,b);writes+=1;}
+                if a!=b{
+                    if !self.geometry.normal_pixel(x+dx,y+dy,b) {return writes;}
+                    writes+=1;
+                }
             }}
             unsafe{self.presented.add(i).write(new);}
         }
