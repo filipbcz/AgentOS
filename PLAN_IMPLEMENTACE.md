@@ -1516,6 +1516,10 @@ První kandidát 0x22 APIC0 own1 total0x23 před/po, interval 4068 ms, timeout 2
 
 - Z `user/shell.c` přesunut nezměněný algoritmus `writeAll` do `user/write_all.h`; `user/service_client.c` jej používá pro text i čísla. FD1, chunk 256 B, pokračování pouze po kladném potvrzeném počtu, stop při 0/chybě/neplatném počtu; formát výpisu a IPC beze změny. Lokální preflight proti přesným blobům HEAD `80f438bb5f2aeb04fd367b2623ac70a5caa4b4e8` a třem upraveným zdrojům: nezměněný `scripts/test-shell.py` 20/20 PASS, GCC 14.2.0, obě C jednotky přeloženy s produkčními C flags; jde o host důkaz helperu, nikoli živého IPC. Stávající Host a čtyři QEMU brány na nové revizi dosud nedoloženy. Nejde o službu test ani fyzickou přejímku.
 
+#### 3.2 — TTY: úplný výstup správce služeb (CI OPEN)
+
+- `user/service_manager.c` používá existující `writeAll` v `put`, bez změny IPC, stavů a formátu. Cílený GCC 14.2.0 preflight na základu `1f0e0fefd33756121dd1e5df3ef811afe48ec0ae`: původní BEGIN s fragmentem 7 B končí 80; opravená relace s fragmenty 1/2/7 B má shodný úplný výstup a exit 0. Nula, -5 a neplatný počet zachovávají chyby 80/81 v BEGIN/START včetně převzetí potomka v START. Lokálně skutečný manager a prvních 330 řádků host harnessu s novou regresí; ABI ověřeno bez komentářů/whitespace, úplná Host a QEMU CI dosud OPEN. Bez implementace služby test a bez fyzické přejímky.
+
 ### 4. Ovladače a bloková zařízení na obou platformách
 
 **Závazná změna architektury přejímky.** Níže uvedené izolované build profily a jejich dosavadní výsledky jsou historické přírůstky. Nejsou povoleným vzorem pro další implementaci. Vedle dokončení chybějících standardních schopností je nutné odstranit všechny `*_acceptance` podmínky, testovací exercise/fixture, handshake a čistě přejímací markery z produkčního kódu. Ovladače musí být normálně dostupné za běhu přes společná dokumentovaná rozhraní. Samostatné testy zvenčí musí zachovat důkaz skutečných přenosů, správnosti, chybových stavů a uvolnění zdrojů; nesmějí řídit boot či implementaci ovladače. Nejprve splnit závislosti milníku 3.2.

@@ -1,5 +1,6 @@
 #include "abi.h"
 #include "service_protocol.h"
+#include "write_all.h"
 
 /* The original BSP PID 1 continues here after its one-time boot handoff.
  * It owns the three-entry service registry for its entire terminal session:
@@ -42,7 +43,7 @@ static unsigned text_length(const char *text) {
 }
 
 static int put(const char *value, unsigned count) {
-    return os_call(SYS_WRITE,1,(long)value,count)==(long)count;
+    return writeAll(value,count);
 }
 static int manager_phase(const char *action) {
     char line[]="AGENTOS MANAGER BEGIN ROOT=0000000000000000 COUNT=00000003\r\n";

@@ -23,6 +23,8 @@ static unsigned count, channel_count, sleeps, total_exits, total_kills;
 static long ticks, next_pid, times[3];
 static unsigned openfds[32], fdchannel[32], chars;
 static char log_text[LOG_SIZE];
+static unsigned gWriteChunk, gWriteCalls, gWriteFailCall;
+static long gWriteFailure;
 static int failure_mode, clock_failure_at, spoof_ready, never_ready;
 static int spoof_control, spoof_control_sent, shell_disconnect;
 static long core_crash_at;
@@ -53,6 +55,7 @@ static void reset(void) {
     memset(kill_order,0,sizeof(kill_order));
     memset(controls,0,sizeof(controls));
     count=channel_count=sleeps=total_exits=total_kills=chars=0;
+    gWriteChunk=gWriteCalls=gWriteFailCall=0;gWriteFailure=0;
     ticks=0;next_pid=101;
     failure_mode=clock_failure_at=spoof_ready=never_ready=0;
     spoof_control=spoof_control_sent=shell_disconnect=0;
@@ -96,7 +99,10 @@ static long mock_call(long op,long a,long b,long c) {
         case SYS_GETPID: return 100;
         case SYS_MONOTONIC_MS: return ticks;
         case SYS_WRITE:
-            assert(a==1 && b && c>0 && c<=256 && chars+(unsigned)c<LOG_SIZE);
+            assert(a==1 && b && c>0 && c<=256);
+            if (++gWriteCalls==gWriteFailCall) return gWriteFailure;
+            if (gWriteChunk && (unsigned)c>gWriteChunk) c=gWriteChunk;
+            assert(chars+(unsigned)c<LOG_SIZE);
             memcpy(log_text+chars,(const char *)b,(unsigned)c);chars+=(unsigned)c;
             return c;
         case SYS_IPC_PAIR: {
@@ -328,6 +334,40 @@ static long mock_call(long op,long a,long b,long c) {
     fprintf(stderr,"Unexpected manager syscall %ld(%ld,%ld,%ld)\n",op,a,b,c);
     abort();
 }
+
+static void fragmentedManagerOutput(void) {
+    const char pBegin[]="AGENTOS MANAGER BEGIN ROOT=0000000000000064 COUNT=00000003\r\n";
+    const char pStart[]="AGENTOS MANAGER START ROOT=0000000000000064 SERVICE=core  PID=0000000000000065 ATTEMPT=00000001\r\n";
+    char pExpected[LOG_SIZE];
+    reset();
+    assert(runServiceManager()==0);
+    unsigned pLength=chars, pWrites=gWriteCalls;
+    memcpy(pExpected,log_text,pLength+1);
+    assert(pLength>=sizeof(pBegin)+sizeof(pStart)-2);
+    assert(!memcmp(pExpected,pBegin,sizeof(pBegin)-1));
+    assert(!memcmp(pExpected+sizeof(pBegin)-1,pStart,sizeof(pStart)-1));
+    const unsigned pChunks[]={1,2,7};
+    for (unsigned pIndex=0;pIndex<sizeof(pChunks)/sizeof(pChunks[0]);pIndex++) {
+        reset();gWriteChunk=pChunks[pIndex];
+        assert(runServiceManager()==0);
+        assert(chars==pLength && !memcmp(log_text,pExpected,pLength));
+        assert(gWriteCalls>pWrites && count==5 && total_exits==5 && total_kills==1);
+    }
+    const long pFailures[]={0,-5,257};
+    for (unsigned pIndex=0;pIndex<sizeof(pFailures)/sizeof(pFailures[0]);pIndex++) {
+        reset();gWriteChunk=7;gWriteFailCall=2;gWriteFailure=pFailures[pIndex];
+        assert(runServiceManager()==80 && count==0 && chars==7 && gWriteCalls==2);
+        assert(!memcmp(log_text,pBegin,7));
+        reset();gWriteChunk=7;gWriteFailCall=(sizeof(pBegin)-1+6)/7+2;
+        gWriteFailure=pFailures[pIndex];
+        assert(runServiceManager()==81 && count==1 && total_exits==1 && total_kills==1);
+        assert(!memcmp(log_text,pExpected,sizeof(pBegin)-1+7));
+        assert(!strcmp(log_text+sizeof(pBegin)-1+7,
+            "AGENTOS MANAGER SHUTD ROOT=0000000000000064 COUNT=00000003\r\n"
+            "AGENTOS MANAGER ENDED ROOT=0000000000000064 COUNT=00000003\r\n"));
+    }
+}
+
 static void normal_session(void) {
     reset();
     assert(runServiceManager()==0);
@@ -799,6 +839,8 @@ int main(void){
     shellExitBetweenStatusProbeAndEofShutsDown();
     restartAndRecoveryUseTimeAfterRemoteStop();
     readinessFailureKeepsTheCollectedNaturalStatus();
+    fragmentedManagerOutput();
+    puts("Persistent manager fragmented output and bounded write failures passed");
     normal_session();
     failure_injection();
     dependency_failure_and_restart_window();
