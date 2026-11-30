@@ -581,7 +581,7 @@ try {
                 artifacts=$artifactHashes
             }
             $receiptFile=Join-Path $dir 'acceptance.json'
-            if ($Case -eq 'signed') { $receipt.physical_oom_contract='host-shared-allocator-v1' }
+            if ($Case -eq 'signed') { $receipt.physical_oom_contract='host-shared-allocator-v2' }
             if ($PciChipset) { $receipt.pci_chipset=$PciChipset }
             if ($DeviceIrq) { $receipt.device_irqs=$true }
             if ($AhciDma) { $receipt.ahci_dma=$true }

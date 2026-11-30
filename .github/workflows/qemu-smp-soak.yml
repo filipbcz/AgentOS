@@ -72,6 +72,7 @@ jobs:
             build/agentos.efi
             build/agentos.unsigned.efi
             build/kernel.elf
+            build/debug/
             build/initramfs.cpio
             build/db.cer
             build/db.esl

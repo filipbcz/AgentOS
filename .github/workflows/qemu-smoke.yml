@@ -140,6 +140,7 @@ jobs:
             build/agentos.efi
             build/agentos.unsigned.efi
             build/kernel.elf
+            build/debug/
             build/initramfs.cpio
             build/db.esl
             build/check/qemu-cpu${{ matrix.cpus }}*/physical-oom.json
@@ -407,6 +408,7 @@ jobs:
             build/agentos.efi
             build/agentos.unsigned.efi
             build/kernel.elf
+            build/debug/
             build/initramfs.cpio
             build/db.cer
             build/db.esl

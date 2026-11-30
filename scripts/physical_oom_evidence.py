@@ -12,7 +12,10 @@ import tempfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
-CONTRACT = "host-shared-allocator-v1"
+CONTRACT = "host-shared-allocator-v2"
+LIVE_WORKERS = [2, 4, 8, 16]
+LIVE_TEST = "frames::allocatorTests::concurrentLiveFrameOwnershipAndRecovery"
+LIVE_SEPARATOR = b"\n=== concurrent live frame ownership ===\n"
 SOURCES = ("kernel/frames.rs", "kernel/dma.rs", "scripts/tests/frame-snapshot-host.rs",
            "scripts/tests/frame-allocator-cases.rs", "scripts/physical_oom_evidence.py")
 WORKERS = [1, 2, 4, 8]
@@ -59,6 +62,44 @@ def verify_log(data):
         summaries[0]), "Invalid physical allocator test summary")
 
 
+def verify_live_log(data):
+    # A single Rust test writes directly to stdout. Its first observation
+    # can share the libtest prefix line or follow it on a separate line.
+    lines = [line for line in data.decode("ascii").splitlines() if line.strip()]
+    prefix = "test " + LIVE_TEST + " ..."
+    require(lines and lines[0] == "running 1 test", "Missing unique live ownership test")
+    require(len(lines) >= 2 and lines[1].startswith(prefix), "Wrong live ownership test")
+    first = lines[1][len(prefix):].lstrip()
+    body = ([first] if first else []) + lines[2:]
+    rows = body[:len(LIVE_WORKERS)]
+    require(len(rows) == len(LIVE_WORKERS) and len(body) == len(LIVE_WORKERS)+2 and
+            body[-2] == "ok", "Missing successful live ownership result")
+    pattern = re.compile(
+        r"FRAME LIVE HOST workers=(\d+) phases=(\d+) distinct_min=(\d+) distinct_max=(\d+) "
+        r"released_min=(\d+) released_total=(\d+) retained_free=(\d+)->(\d+) "
+        r"rejection=true restored=true snapshot_released=true")
+    require(sum("FRAME LIVE HOST" in line for line in body) == len(LIVE_WORKERS),
+            "Unexpected or duplicated live ownership observation")
+    for workers, row in zip(LIVE_WORKERS, rows):
+        match = pattern.fullmatch(row)
+        require(match is not None, "Malformed live ownership observation")
+        n, phases, low, high, released, total, before, after = map(int, match.groups())
+        require(n == workers and phases == 16 and low == high == 8*workers and
+                released == 4096 and total == 4096*workers and before > 0 and before == after+1,
+                "Incomplete simultaneous frame ownership or restoration proof")
+    summaries = [line for line in lines if line.startswith("test result:")]
+    require(len(summaries) == 1 and re.fullmatch(
+        r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in \d+\.\d+s",
+        summaries[0]), "Invalid live ownership test summary")
+
+
+def verify_combined_log(data):
+    require(data.count(LIVE_SEPARATOR) == 1, "Missing distinct live allocator proof")
+    exhaustion, live = data.split(LIVE_SEPARATOR)
+    verify_log(exhaustion)
+    verify_live_log(live)
+
+
 def verify(root, directory, commit):
     root, directory = Path(root), Path(directory)
     tree = source_tree(root, commit)
@@ -66,7 +107,7 @@ def verify(root, directory, commit):
     require(isinstance(record, dict) and record.get("schema") == 1 and
             record.get("contract") == CONTRACT and record.get("result") == "pass" and
             record.get("source_commit") == commit and record.get("source_tree") == tree and
-            record.get("host_workers") == WORKERS and
+            record.get("host_workers") == WORKERS and record.get("live_host_workers") == LIVE_WORKERS and
             record.get("host_system") == "Linux" and record.get("host_arch") == "x86_64" and
             type(record.get("exit_status")) is int and record["exit_status"] == 0 and
             isinstance(record.get("rustc_version"), str) and record["rustc_version"].startswith("rustc "),
@@ -74,8 +115,9 @@ def verify(root, directory, commit):
     require(record.get("source_sha256") == source_hashes(root), "Allocator regression source differs")
     raw = (directory/LOG).read_bytes()
     require(record.get("test_log_sha256") == hashlib.sha256(raw).hexdigest(), "Allocator test log changed")
-    verify_log(raw)
+    verify_combined_log(raw)
     return {"contract": CONTRACT, "source_commit": commit, "source_tree": tree, "host_workers": WORKERS,
+            "live_host_workers": LIVE_WORKERS,
             "receipt_sha256": sha(directory/RECEIPT), "log_sha256": sha(directory/LOG)}
 
 
@@ -106,9 +148,12 @@ def run(root, directory, commit):
                        cwd=root, check=True, timeout=60)
         result = subprocess.run([str(binary), "physicalExhaustionRecovery", "--test-threads=1"],
                                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
-    (directory/LOG).write_bytes(result.stdout)
-    require(result.returncode == 0, "Physical allocator tests failed")
-    verify_log(result.stdout)
+        live = subprocess.run([str(binary), LIVE_TEST, "--exact", "--test-threads=1"],
+                              cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    raw = result.stdout + LIVE_SEPARATOR + live.stdout
+    (directory/LOG).write_bytes(raw)
+    require(result.returncode == 0 and live.returncode == 0, "Physical allocator tests failed")
+    verify_combined_log(raw)
     require(source_hashes(root) == before and source_tree(root, commit) == tree and
             subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() == commit and
             not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"],
@@ -117,6 +162,7 @@ def run(root, directory, commit):
     record = {"schema": 1, "contract": CONTRACT, "result": "pass", "source_commit": commit,
               "source_tree": tree,
               "host_system": platform.system(), "host_arch": platform.machine(), "host_workers": WORKERS,
+              "live_host_workers": LIVE_WORKERS,
               "exit_status": result.returncode, "rustc_version": version, "source_sha256": before,
               "test_log_sha256": sha(directory/LOG)}
     (directory/RECEIPT).write_text(json.dumps(record, indent=2, sort_keys=True)+"\n", encoding="utf-8")

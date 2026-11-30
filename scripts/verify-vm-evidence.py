@@ -31,7 +31,7 @@ BLOCK_ARTIFACTS = frozenset({"block.raw", "block-after.raw", "block.vdi", "block
 
 NVME_ARTIFACTS = frozenset({"block-write-pci.txt", "block-read-poweroff.txt", "block-read-after.raw"})
 
-PHYSICAL_OOM_CONTRACT = "host-shared-allocator-v1"
+PHYSICAL_OOM_CONTRACT = "host-shared-allocator-v2"
 PHYSICAL_OOM_ARTIFACTS = frozenset({"physical-oom.log", "physical-oom.json"})
 
 ARTIFACTS = frozenset({

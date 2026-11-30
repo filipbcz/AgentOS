@@ -38,7 +38,7 @@ out="$root/build"
 mkdir -p "$out"
 # Never leave a success receipt from a previous build if the new build fails.
 rm -f "$out/build-provenance.json"
-rm -rf -- "$out/supervisor-staging"
+rm -rf -- "$out/supervisor-staging" "$out/debug"
 work=$(mktemp -d)
 # Work directory was exclusively created by mktemp. New ELF programs and C
 # objects must never make a successful, signed build fail in the EXIT trap.
@@ -49,10 +49,15 @@ rust_version=$(/usr/bin/rustc --version)
 [[ "$rust_version" == "rustc 1.75.0 "* ]] || { printf 'Pinned Rust compiler mismatch: %s\n' "$rust_version" >&2; exit 1; }
 /usr/bin/rustc --edition 2021 --crate-type staticlib -C lto=fat -C opt-level=2 -C panic=abort \
     -C relocation-model=pic -C no-redzone=yes -C overflow-checks=no \
+    -C debuginfo=2 --remap-path-prefix="$work"=/agentos-build \
     "${rust_flags[@]}" --remap-path-prefix="$root"=/agentos "$root/kernel/main.rs" -o libkernel.a
 gcc-13 -c -o ap-start.o "$root/kernel/ap-start.S"
 ld -pie -Bsymbolic --no-dynamic-linker --no-undefined -z text -z max-page-size=4096 \
-    --build-id=none --gc-sections -T "$root/kernel/kernel.ld" -o kernel.elf libkernel.a ap-start.o
+    --build-id=none --gc-sections -T "$root/kernel/kernel.ld" -o kernel.full.elf libkernel.a ap-start.o
+# One canonical link; remove only nonallocated DWARF before signing.
+mkdir "$out/debug"
+python3 "$root/scripts/kernel-debug.py" split kernel.full.elf kernel.debug.elf kernel.elf
+cp kernel.full.elf kernel.debug.elf "$out/debug/"
 python3 "$root/scripts/verify-kernel-layout.py" kernel.elf
 # Validate the same ELF contract used by the EFI loader before signing.
 gcc-13 -std=c11 -O2 -Wall -Wextra -Werror "$root/scripts/tests/kernel-elf-host.c" -o kernel-elf-tests
@@ -100,6 +105,8 @@ sbsign --key "$keys/db.key" --cert "$keys/db.crt" --output "$out/agentos.efi" "$
 sbverify --cert "$keys/db.crt" "$out/agentos.efi"
 openssl x509 -in "$keys/db.crt" -outform der -out "$out/db.cer"
 cert-to-efi-sig-list -g d7663630-f07a-4739-bc6f-b9f6d6444865 "$keys/db.crt" "$out/db.esl"
+# Bind debug metadata to the exact kernel and initrd in the signed PE.
+python3 "$root/scripts/kernel-debug.py" signed "$out" > "$out/debug/kernel-link.json"
 # A reproducible *receipt*, not a cryptographic attestation. Its hashes
 # bind the signed EFI to the current Git tree, toolchain lock and signing db.
 # Do not copy private signing keys or include wall-clock timestamps here.
@@ -124,6 +131,10 @@ receipt = {
     "profile": sys.argv[4],
     "schema": 1,
     "source_commit": run("git", "rev-parse", "--verify", "HEAD"),
+    "source_tree": run("git", "rev-parse", "--verify", "HEAD^{tree}"),
+    "kernel_link": "canonical-dwarf-split-v1",
+    "kernel_link_sha256": digest(out / "debug/kernel-link.json"),
+    "binutils_version": run("ld", "--version").splitlines()[0],
     "source_clean": not bool(run("git", "status", "--porcelain", "--untracked-files=normal")),
     "toolchain_lock_sha256": digest(root / "scripts/toolchain.lock"),
     "rustc_version": run("/usr/bin/rustc", "--version"),
