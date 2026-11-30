@@ -275,7 +275,7 @@ def drive_managed_test(process,capture,serial,variant):
     def natural(offset):
         wait_session(process,capture,serial,
             lambda data:managed.SUITE_EXIT.search(data[offset:]),
-            "actual managed pipe, COW, demand and service exit",80)
+            "actual managed pipe, COW, demand, IPC and service exit",100)
         for _ in range(managed.MAX_STATUS_QUERIES):
             reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
             if reply==managed.COMPLETE:
@@ -720,7 +720,7 @@ def boot(args):
     apics = [int(x, 16) for x in marker.findall(text)]
     if len(apics) != args.cpus or len(set(apics)) != args.cpus:
         raise RuntimeError(f"Missing per-CPU APIC timer evidence: {apics}")
-    boot_roots=processes.verify(text, apics, ipc_staged=True, allow_ipc_workload=supervisor_image=="test",
+    boot_roots=processes.verify(text, apics, ipc_staged=True, allow_ipc_workload=supervisor_image=="test" or managed_test=="test",
                                 pid1_start_v2=True, require_shutdown=args.session)
     if supervisor_image!="test" and not smp_soak and managed_test!="test":
         supervisor.verify_absent(text)
@@ -840,6 +840,8 @@ def boot(args):
         supervisor.verify_absent(outside)
         cow.verify_absent(outside)
         demand.verify_absent(outside)
+        if "AGENTOS IPC TEST " in outside:
+            raise RuntimeError("IPC workload outside verified managed interval")
         receipt["managed_test_image"]=managed_test
         receipt["managed_test_identity_sha256"]=evidence.sha256(root/"build/supervisor-staging/managed-test-identity.json")
         receipt["esp_after_efi_sha256"]=evidence.sha256(after)

@@ -1,6 +1,7 @@
 #ifndef AGENTOS_IPC_TEST_H
 #define AGENTOS_IPC_TEST_H
 #include "../../user/abi.h"
+#include "../../user/write_all.h"
 
 enum { fdCount=32, childEndpoint=31 };
 struct request { unsigned long challenge; struct ipc_peer claimed; };
@@ -22,6 +23,9 @@ static inline int firstFree(unsigned long mask) {
     for (int fd=0;fd<fdCount;fd++) if (!(mask&(1UL<<fd))) return fd;
     return -1;
 }
+/* Foreground owns all stdio; managed service intentionally closes stdin.
+ * In both cases preserve every actually occupied standard descriptor. */
+static inline int ipcStdioMask(long aMask) { return aMask==7 || aMask==6; }
 static inline int peerMatches(struct ipc_peer peer,unsigned long pid) {
     return peer.pid==pid && pid>0 && peer.uid==1000 && peer.gid==1000;
 }
@@ -41,6 +45,6 @@ static inline int ipcRecord(const char *kind,const char *const names[],
         format_hex(line+n,values[i],16); n+=16;
     }
     line[n++]='\r';line[n++]='\n';
-    return os_call(SYS_WRITE,1,(long)line,n)==(long)n;
+    return writeAll(line,n);
 }
 #endif

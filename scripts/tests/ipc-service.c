@@ -3,11 +3,17 @@
 
 int serve(void) {
     long inherited=fdMask();
-    if (inherited!=(7L|(1L<<3)|(1L<<childEndpoint))) return 31;
-    for (int fd=3;fd<fdCount;fd++)
-        if (fd!=childEndpoint && (inherited&(1L<<fd)) && os_call(SYS_CLOSE,fd,0,0)) return 31;
+    /* The exact two inherited sets distinguish the original stdio mask:
+     * foreground carries fd3; closed-stdin managed service carries fd0.
+     * Reject extra handles, then close the actual opposite endpoint. */
+    long initial;
+    if (inherited==(7L|(1L<<3)|(1L<<childEndpoint))) initial=7;
+    else if (inherited==(6L|1L|(1L<<childEndpoint))) initial=6;
+    else return 31;
+    int opposite=firstFree((unsigned long)initial);
+    if (os_call(SYS_CLOSE,opposite,0,0)) return 31;
     long remaining=fdMask();
-    if (remaining!=(7L|(1L<<childEndpoint))) return 31;
+    if (remaining!=(initial|(1L<<childEndpoint))) return 31;
     struct { struct ipc_peer sender; struct request data; } incoming;
     long shortBuffer=os_call(SYS_IPC_RECV,childEndpoint,(long)&incoming,1);
     long null=os_call(SYS_IPC_RECV,childEndpoint,0,sizeof(incoming.data));
@@ -37,6 +43,6 @@ int serve(void) {
         !ipcRecord("SERVICE_FDS",fdNames,fdValues,5) ||
         !ipcRecord("SERVICE",peerNames,peerValues,7)) return 34;
     if (os_call(SYS_IPC_SEND,childEndpoint,(long)&reply,sizeof(reply))!=sizeof(reply) ||
-        os_call(SYS_CLOSE,childEndpoint,0,0) || fdMask()!=7) return 35;
+        os_call(SYS_CLOSE,childEndpoint,0,0) || fdMask()!=initial) return 35;
     return 0;
 }

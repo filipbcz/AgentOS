@@ -233,7 +233,7 @@ class ImageTests(unittest.TestCase):
         extras=[(images.TEST_SERVICE,service),(images.FLAKY_MANIFEST,images.TEST_CONFIG),
                 self.entries[-1],(images.PIPE_RUNNER,self.pipe_runner),(images.PIPE_RECEIVER,self.pipe_receiver),
                 (images.COW_RUNNER,self.cow_runner),(images.DEMAND_RUNNER,self.demand_runner)]
-        def check(entries,contract=images.MANAGED_TEST):
+        def check(entries,contract=images.MANAGED_MEMORY):
             payload=archive(entries)
             return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
                 images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
@@ -247,6 +247,32 @@ class ImageTests(unittest.TestCase):
                 check([*ordinary,*extras[:idx],(extras[idx][0],b"wrong"),*extras[idx+1:]])
         with self.assertRaises(images.VerificationError):
             check([*ordinary,*extras],images.MANAGED_PIPE)
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*extras,(images.RUNNER,self.runner)])
+
+    def test_managed_ipc_suite_archive_contract(self):
+        ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
+        control=archive(ordinary)
+        service=b"native managed IPC suite fixture"
+        extras=[(images.TEST_SERVICE,service),(images.FLAKY_MANIFEST,images.TEST_CONFIG),
+                self.entries[-1],(images.PIPE_RUNNER,self.pipe_runner),(images.PIPE_RECEIVER,self.pipe_receiver),
+                (images.COW_RUNNER,self.cow_runner),(images.DEMAND_RUNNER,self.demand_runner),
+                (images.IPC_RUNNER,self.ipc_runner),(images.IPC_SERVICE,self.ipc_service)]
+        def check(entries,contract=images.MANAGED_TEST):
+            payload=archive(entries)
+            return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
+                images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
+                service,self.pipe_runner,self.pipe_receiver,images.TEST_CONFIG,contract=contract,
+                cow_runner=self.cow_runner,demand_runner=self.demand_runner,
+                ipc_runner=self.ipc_runner,ipc_service=self.ipc_service)
+        self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
+        for idx in (7,8):
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*extras[:idx],*extras[idx+1:]])
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*extras[:idx],(extras[idx][0],b"wrong"),*extras[idx+1:]])
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*extras],images.MANAGED_MEMORY)
         with self.assertRaises(images.VerificationError):
             check([*ordinary,*extras,(images.RUNNER,self.runner)])
 
@@ -408,7 +434,7 @@ def supervisor_phase(parent, first, cr3=0x600000):
     return records
 
 
-def ipc_phase(pid,child,cpu,cpus,total,ms):
+def ipc_phase(pid,child,cpu,cpus,total,ms,initial=7):
     """Synthetic data for rejecting malformed proof, never a VM receipt."""
     records=[]
     def event(kind,**fields):
@@ -418,21 +444,26 @@ def ipc_phase(pid,child,cpu,cpus,total,ms):
     event("TIMER_ERRORS",PID=pid,NULL=-14,WRAP=-14,RO=-14,SIZE=-22,FLAGS=-22)
     event("TIMER_AFTER",PID=pid,VERSION=2,MS=ms+2,TIMERS=11,IDLE=2)
     event("CHANNEL_ERRORS",PID=pid,FULL=-11,SHORT=-90,NULL=-14,RO=-14,WRAP=-14)
-    for seq,fd,length in ((1,5,1024),(2,3,1),(3,5,7),(4,6,1024)):
+    assert initial in (6,7)
+    held,first,second,duplicate=(4,3,5,6) if initial==7 else (3,0,4,5)
+    inherited=0x8000000f if initial==7 else 0x80000007
+    remaining=0x80000007 if initial==7 else 0x80000006
+    for seq,fd,length in ((1,second,1024),(2,first,1),(3,second,7),(4,duplicate,1024)):
         digest=2166136261
         for i in range(length):
             digest=((digest^((i*73+i//251)&255))*16777619)&0xffffffff
         event("MESSAGE",PID=pid,SEQ=seq,PEER=pid,UID=1000,GID=1000,FD=fd,BYTES=length,FNV=digest)
     event("CHANNEL_END",PID=pid,EMPTY=-11,EOF=0,TRYPIPE=-32,PIPE=-32)
-    event("FDS",PID=pid,INITIAL=7,OCCUPIED=23,HELD=4,FIRST=3,SECOND=5,DUP=6,RESTORED=7)
+    event("FDS",PID=pid,INITIAL=initial,OCCUPIED=23 if initial==7 else 14,
+          HELD=held,FIRST=first,SECOND=second,DUP=duplicate,RESTORED=initial)
     event("SERVICE_CPU",PID=child,PARENT=pid,APIC=cpu,CPUS=cpus,MOVES=0,TOTAL=total,MS=ms+3)
-    event("SERVICE_FDS",PID=child,INHERITED=0x8000000f,REMAINING=0x80000007,SHORT=-90,NULL=-14)
+    event("SERVICE_FDS",PID=child,INHERITED=inherited,REMAINING=remaining,SHORT=-90,NULL=-14)
     challenge=(pid*0x9e3779b97f4a7c15+child)&((1<<64)-1)
     response=(((challenge<<9)|(challenge>>55))&((1<<64)-1))^0x6d97341b
     event("SERVICE",PID=child,PEER=pid,UID=1000,GID=1000,CHALLENGE=challenge,ANSWER=response,DENIED=-1)
     records.append(f"AGENTOS USER EXIT PID={child:016x} CR3=0000000000600000 STATUS=0000000000000000")
     event("REPLY",PID=pid,PEER=child,UID=1000,GID=1000,OBSERVED=pid,CHALLENGE=challenge,ANSWER=response)
-    event("REAP",PID=pid,CHILD=child,STATUS=0,AGAIN=-10,EOF=0,PIPE=-32,INHERITED=0x8000000f,RESTORED=7)
+    event("REAP",PID=pid,CHILD=child,STATUS=0,AGAIN=-10,EOF=0,PIPE=-32,INHERITED=inherited,RESTORED=initial)
     return records
 
 
@@ -455,7 +486,8 @@ def fault_phase(pid,child,cpu,cpus,total,ms):
 
 
 def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=False,
-                          peer_moving=False,peer_missed=False,peer_unpaired=False,pipe=False,probe="runnable",memory=None,ipc=False,fault=False):
+                          peer_moving=False,peer_missed=False,peer_unpaired=False,pipe=False,probe="runnable",
+                          memory=None,ipc=False,fault=False,ipc_initial=7):
     """Synthetic evidence, not a guest execution or signature proof."""
     cpus=len(apics)
     count=1 if cpus==1 else 2*cpus
@@ -525,7 +557,7 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
                     records.append(f"AGENTOS PIPE TEST SENT PID={pid:016x} CHILD={child:016x} BYTES=0000000000002001 DIRECT=000000000000000c DUP=000000000000000b WRITES=0000000000000018 SHORT=0000000000000001")
                     next_pid+=1
                 elif ipc:
-                    records.extend(ipc_phase(pid,next_pid,cpu,cpus,total,ms))
+                    records.extend(ipc_phase(pid,next_pid,cpu,cpus,total,ms,ipc_initial))
                     next_pid+=1
                 elif fault:
                     records.extend(fault_phase(pid,next_pid,cpu,cpus,total,ms))
@@ -713,9 +745,10 @@ class RuntimeTests(unittest.TestCase):
             # the service itself exits only after the last result.
             exit_line=summary[summary.index(b"AGENTOS USER EXIT "):]
             raw+=summary[:summary.index(b"AGENTOS USER EXIT ")]
-            for kind,index in (("cow",1),("demand",2)):
+            for kind,index in (("cow",1),("demand",2),("ipc",3)):
                 current=runner+20*index
-                records=supervisor_transcript(shell=service,runner=current,apics=apics,memory=kind)
+                records=supervisor_transcript(shell=service,runner=current,apics=apics,
+                     memory=kind if kind!="ipc" else None,ipc=kind=="ipc",ipc_initial=6)
                 # The historical memory fixtures use CR3=0x400000 for
                 # their reaped descendants. In this managed session that
                 # is the still-live PID1 root, so use a disjoint synthetic
@@ -907,7 +940,15 @@ class RuntimeTests(unittest.TestCase):
                              [(200,"stop"),(300,"restart")])
             self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],402)
             for inv in proof["invocations"]:
-                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand"})
+                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc"})
+                for interval in inv["workloads"]["ipc"]["intervals"]:
+                    self.assertEqual(interval["fd_initial"],6)
+                    self.assertEqual(interval["fd_restored"],6)
+                    self.assertEqual(interval["fd_pair"],[0,4])
+                    self.assertEqual(interval["fd_duplicate"],5)
+                    self.assertEqual(interval["inherited"],0x80000007)
+                    self.assertEqual(interval["child_remaining"],0x80000006)
+                    self.assertEqual([msg["fd"] for msg in interval["messages"]],[4,0,4,5])
                 self.assertTrue(all(w["covered_apics"]==list(apics) for w in inv["workloads"].values()))
                 for kind in ("cow","demand"):
                     self.assertTrue(all(i["child_cr3s"] and
@@ -946,6 +987,11 @@ class RuntimeTests(unittest.TestCase):
                     (log.replace(b"UNTIL=00000000000009fc",b"UNTIL=0000000000000101",1),sent),
                     (log.replace(b"AGENTOS TEST SERVICE COW ",b"AGENTOS TEST SERVICE PIPE ",1),sent),
                     (log.replace(b"AGENTOS TEST SERVICE DEMAND ",b"AGENTOS TEST SERVICE COW ",1),sent),
+                    (log.replace(b"AGENTOS TEST SERVICE IPC ",b"AGENTOS TEST SERVICE DEMAND ",1),sent),
+                    (log.replace(b"INITIAL=0000000000000006",b"INITIAL=0000000000000007",1),sent),
+                    (log.replace(b"HELD=0000000000000003",b"HELD=0000000000000001",1),sent),
+                    (log.replace(b"REMAINING=0000000080000006",b"REMAINING=0000000080000007",1),sent),
+                    (log.replace(b"RESTORED=0000000000000006",b"RESTORED=0000000000000007",1),sent),
                     (log.replace(stop,stop+b"AGENTOS USER EXIT PID=00000000000000c9 CR3=0000000000c00000 STATUS=0000000000000000\r\n",1),sent)):
                 with self.assertRaises(session.VerificationError):
                     verify(bad,actual)

@@ -19,7 +19,8 @@ def first_free(mask):
     return next((i for i in range(32) if not mask&(1<<i)),-1)
 
 
-def verify_interval(line,pid,before,seen,supervisor,require):
+def verify_interval(line,pid,before,seen,supervisor,require,*,initial_mask=7):
+    require(initial_mask in (6,7),"Unknown IPC stdio contract")
     def fields(kind,names):
         pattern="AGENTOS IPC TEST "+kind+"".join(" "+n+"=("+supervisor.HEX16+")" for n in names)
         match=re.fullmatch(pattern,line())
@@ -51,7 +52,8 @@ def verify_interval(line,pid,before,seen,supervisor,require):
             "IPC drain, EOF or EPIPE differs")
     owner,initial,occupied,held,first,second,duplicate,restored=fields(
         "FDS",("PID","INITIAL","OCCUPIED","HELD","FIRST","SECOND","DUP","RESTORED"))
-    require(owner==pid and initial==restored==7 and held==first_free(initial)+1 and
+    require(owner==pid and initial==restored==initial_mask and
+            held==first_free(initial|(1<<first_free(initial))) and
             occupied==initial|(1<<held) and
             first==first_free(occupied) and second==first_free(occupied|(1<<first)) and
             duplicate==first_free(occupied|(1<<first)|(1<<second)) and

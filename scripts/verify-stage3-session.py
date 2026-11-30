@@ -528,7 +528,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         require(re.search(rb"AGENTOS IPC (?!TEST )",aLog) is None,
                 "Historical boot IPC evidence is forbidden in current signed images")
     require(aLog.count(b"AGENTOS TEST RUNNER ")==
-            (5+int(aFaultStaged))*int(aSupervisorImage=="test")+9*int(aManagedTest=="test"),
+            (5+int(aFaultStaged))*int(aSupervisorImage=="test")+12*int(aManagedTest=="test"),
             "Unexpected runner invocation outside its authenticated interval")
     if aSupervisorImage!="test" and aManagedTest!="test":
         require(not any(marker in aLog for marker in pWorkloadMarkers

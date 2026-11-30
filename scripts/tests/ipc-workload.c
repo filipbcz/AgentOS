@@ -1,5 +1,5 @@
 /* Relocated native IPC/timer regression. Uses only the normal ABI and
- * preserves the foreground process's inherited standard descriptors.
+ * preserves occupied inherited standard descriptors (including closed stdin).
  */
 #include "ipc-test.h"
 
@@ -47,9 +47,10 @@ static int check_channel(unsigned long self) {
     long initial=fdMask();
     // Create a real hole in the otherwise stdio-only table, without replacing
     // a live handle. A failed pair must leave the exact occupied set unchanged.
-    if (initial!=7) return 0;
-    int held=firstFree((unsigned long)initial)+1;
-    if (held>=fdCount || os_call(SYS_DUP2,1,held,0)!=held) return 0;
+    if (!ipcStdioMask(initial)) return 0;
+    int hole=firstFree((unsigned long)initial);
+    int held=firstFree((unsigned long)initial|(1UL<<hole));
+    if (held<0 || os_call(SYS_DUP2,1,held,0)!=held) return 0;
     long occupied=fdMask();
     if (occupied!=(initial|(1L<<held))) return 0;
     int first=firstFree((unsigned long)occupied);
@@ -115,7 +116,7 @@ int run_ipc(long deadline) {
     if (pid<=0 || !checkTimerStats((unsigned long)pid) || !check_channel((unsigned long)pid)) return 28;
     int fds[2];
     long before=fdMask();
-    if (before!=7 || (before&(1L<<childEndpoint)) ||
+    if (!ipcStdioMask(before) || (before&(1L<<childEndpoint)) ||
         os_call(SYS_IPC_PAIR,(long)fds,0,0)) return 21;
     if (fds[0]!=firstFree((unsigned long)before) ||
         fds[1]!=firstFree((unsigned long)before|(1UL<<fds[0])) ||
@@ -123,7 +124,7 @@ int run_ipc(long deadline) {
         os_call(SYS_CLOSE,fds[1],0,0)) return 22;
     // Legacy SPAWN intentionally inherits the endpoint. The counterpart
     // independently checks the inherited set and closes every private handle
-    // except its endpoint. Neither side repurposes fd 0, 1, or 2.
+    // except its endpoint. A vacant fd0 is usable; no occupied stdio is replaced.
     long inherited=fdMask();
     if (inherited!=(before|(1L<<fds[0])|(1L<<childEndpoint))) return 22;
     long service=os_call(SYS_SPAWN,(long)"ipc-service",11,0);

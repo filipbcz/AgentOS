@@ -87,10 +87,10 @@ static long mockCall(long aOp,long a,long b,long c) {
                gReceives==1 && !gSpawns && !gScopeForks);
         gScopeForks++;gScopeAlive=gScopeForkResult>0;return gScopeForkResult;
     case SYS_SPAWN_FLAGS:
-        assert(gControlClosed && gInputClosed && gReceives==1 && gSpawns<3 &&
+        assert(gControlClosed && gInputClosed && gReceives==1 && gSpawns<4 &&
                gScopeForks==1 && gScopeReaped && !gScopeAlive && !gAlive);
         {
-            const char *pPaths[]={"/pipe-runner","/cow-runner","/demand-runner"};
+            const char *pPaths[]={"/pipe-runner","/cow-runner","/demand-runner","/ipc-runner"};
             assert((gSpawns==0 || gReaped) && b==(long)strlen(pPaths[gSpawns]) &&
                    !memcmp((const char *)a,pPaths[gSpawns],(size_t)b) && c==SPAWN_STDIO_ONLY);
         }
@@ -152,11 +152,12 @@ int main(int argc,char **argv) {
            !strcmp(pConfig.fName,"test") && !strcmp(pConfig.fExec,"/test-service") &&
            pConfig.fMode==serviceOneshot && pConfig.fReleaseAfterReady && pConfig.fRestartLimit==1);
     reset();gShort=7;
-    assert(runTestService()==0 && gSpawns==3 && gWaits==3 && !gKills && !gAlive && gReaped && gWrites>1);
+    assert(runTestService()==0 && gSpawns==4 && gWaits==4 && !gKills && !gAlive && gReaped && gWrites>1);
     assert(!strcmp(gOutput,
         "AGENTOS TEST SERVICE PIPE PID=0000000000000002 CHILD=0000000000000005 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
         "AGENTOS TEST SERVICE COW PID=0000000000000002 CHILD=0000000000000006 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
-        "AGENTOS TEST SERVICE DEMAND PID=0000000000000002 CHILD=0000000000000007 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"));
+        "AGENTOS TEST SERVICE DEMAND PID=0000000000000002 CHILD=0000000000000007 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
+        "AGENTOS TEST SERVICE IPC PID=0000000000000002 CHILD=0000000000000008 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"));
     reset();gFailStage=2;gWaitResult=42;
     assert(runTestService()!=0 && gSpawns==2 && gWaits==2 && !gAlive && gReaped &&
            strstr(gOutput,"AGENTOS TEST SERVICE PIPE ") && strstr(gOutput,"RESULT=PASS\r\n") &&
@@ -165,6 +166,10 @@ int main(int argc,char **argv) {
     reset();gFailStage=3;gWaitResult=270;
     assert(runTestService()!=0 && gSpawns==3 && gWaits==3 &&
            strstr(gOutput,"AGENTOS TEST SERVICE DEMAND ") && strstr(gOutput,"PHASE=07 STATUS=000000000000010e") &&
+           strstr(gOutput,"RESULT=FAIL\r\n") && !strstr(gOutput,"AGENTOS TEST SERVICE IPC "));
+    reset();gFailStage=4;gWaitResult=28;
+    assert(runTestService()!=0 && gSpawns==4 && gWaits==4 &&
+           strstr(gOutput,"AGENTOS TEST SERVICE IPC ") && strstr(gOutput,"PHASE=07 STATUS=000000000000001c") &&
            strstr(gOutput,"RESULT=FAIL\r\n"));
     reset();gScopeForkResult=-12;expectFail("PHASE=09 STATUS=fffffffffffffff4");
     assert(!gSpawns && !gScopeAlive);
