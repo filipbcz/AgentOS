@@ -136,16 +136,29 @@ class SessionTests(unittest.TestCase):
         start=b"service start flaky\r\n"
         stop=b"service stop flaky\r\n"
         restart=b"service restart flaky\r\n"
-        early=(start+stop+
+        starting=registry("starting",1).encode()+b"agentos> "
+        failed=(b"service status flaky\r\n"
+                b"flaky: failed (attempts=3, last-result=42)\r\nagentos> ")
+        # Keep the real command/reply boundaries. Without visible STARTING
+        # and status replies, stripping kernel records collapses the end of
+        # START and the beginning of STOP to the same clean byte offset.
+        early=(start+starting+stop+
                b"AGENTOS USER KILL PID=000000000000000a PARENT=0000000000000001 STATUS=0000000000000089\r\n"+
                stopped)
-        first=start+b"".join(worker_exit(pid).encode() for pid in (11,12,13))+stop+stopped
-        again=restart+b"".join(worker_exit(pid).encode() for pid in (14,15,16))+stop+stopped
+        first=start+starting+b"".join(worker_exit(pid).encode() for pid in (11,12,13))+failed+stop+stopped
+        again=restart+starting+b"".join(worker_exit(pid).encode() for pid in (14,15,16))+failed+stop+stopped
         data=early+b"idle\r\n"+first+again
         exits,proof=v.verify_optional_service_events(data,1,9,0x300000,set(),True)
         self.assertEqual([r["pid"] for r in proof["started"]],[11,12,13])
         self.assertEqual([r["pid"] for r in proof["restarted"]],[14,15,16])
         self.assertEqual(len(exits),3)
+        # A kernel record exactly after the completed START echo or amid
+        # its response must still be attributed to that invocation.
+        for offset in (0,7):
+            at_echo_end=first.replace(start+starting+worker_exit(11).encode(),
+                start+starting[:offset]+worker_exit(11).encode()+starting[offset:],1)
+            altered=data.replace(first,at_echo_end,1)
+            self.assertEqual(v.verify_optional_service_events(altered,1,9,0x300000,set(),True)[1],proof)
         # Real kernel diagnostics may interrupt the terminal's echo.
         record=worker_exit(10).encode()
         interleaved=data.replace(
@@ -165,6 +178,13 @@ class SessionTests(unittest.TestCase):
             v.verify_optional_service_events(data,1,9,0x300000,set(),False)
         with self.assertRaises(v.VerificationError):
             v.verify_optional_service_events(data,1,9,0x200000,set(),True)
+        # A trace with no visible replies cannot establish distinct command
+        # intervals. The original failing fixture must remain rejected.
+        incomplete=(early.replace(starting,b"",1)+b"idle\r\n"+
+                    first.replace(starting,b"",1).replace(failed,b"",1)+
+                    again.replace(starting,b"",1).replace(failed,b"",1))
+        with self.assertRaisesRegex(v.VerificationError,"START and RESTART must each produce three actual natural worker exits"):
+            v.verify_optional_service_events(incomplete,1,9,0x300000,set(),True)
 
     def test_complete_ordinary_session_rejects_absent_optional_activity(self):
         original=transcript()
