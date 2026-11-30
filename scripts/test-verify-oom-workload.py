@@ -23,10 +23,10 @@ def elf_fixture():
     data[1024:1024+len(names)]=names
     return bytes(data)
 
-def transcript(root=97,shell=9,apic=7,cpus=1):
+def transcript(root=97,shell=9,apic=7,cpus=1,*,managed=False):
     s,c=root+1,root+2
     cr3,sc,rc=0x7a2000,0x7a1000,0x7a0000
-    rows=[oom.COMMAND.encode("ascii")]
+    rows=[] if managed else [oom.COMMAND.encode("ascii")]
     def record(prefix,**values):
         rows.append(prefix+b"".join(b" "+k.encode("ascii")+b"="+f"{v&oom.MASK:016x}".encode("ascii")
                                     for k,v in values.items()))
@@ -54,7 +54,7 @@ def transcript(root=97,shell=9,apic=7,cpus=1):
          DEMAND_BEFORE=5,DEMAND_AFTER=21)
     test("RECOVERY_2",PID=root,SUM=136,**sent(root),MS=1501)
     record(b"AGENTOS USER EXIT",PID=root,CR3=rc,STATUS=0)
-    return b"\r\n".join(rows)+b"\r\nexit status 0\r\nagentos> "
+    return b"\r\n".join(rows)+b"\r\n"+(b"" if managed else b"exit status 0\r\nagentos> ")
 
 class OomTests(unittest.TestCase):
     def verify(self,data,variant="test",prior=(),cpus=1):
@@ -80,6 +80,29 @@ class OomTests(unittest.TestCase):
             self.assertEqual(pids,{97,98,99})
             self.assertEqual(result["fault_page_index"],11*oom.STEP+123)
             self.assertEqual(result["recovery"]["resident_after"],21)
+
+    def test_managed_actual_oom_preserves_all_live_roots(self):
+        for cpus in (1,2):
+            data=transcript(cpus=cpus,managed=True)
+            def verify(raw,layout=LAYOUT,live=(0x300000,0x400000)):
+                return oom.verify_prefix(raw,9,0x800000,{1,2,9},"test",set(range(7,7+cpus)),
+                                         layout,managed=True,additional_live_cr3=live)
+            consumed,result,pids=verify(data)
+            self.assertEqual(consumed,len(data))
+            self.assertEqual(pids,{97,98,99})
+            self.assertEqual(result["status"],270)
+            self.assertEqual(result["recovery"]["sum"],136)
+            for live in ((0x7a2000,0x400000),(0x300000,0x7a1000),(0x7a0000,0x400000)):
+                with self.assertRaises(oom.VerificationError):
+                    verify(data,live=live)
+            with self.assertRaises(oom.VerificationError):
+                verify(data,layout={**LAYOUT,"base":BASE+4096,"end":BASE+4096+oom.SIZE})
+            for bad in (transcript(cpus=cpus),
+                        data.replace(oom.OOM,b"AGENTOS PAGE OTHER",1),
+                        data.replace(b"ERROR=0000000000000006",b"ERROR=0000000000000004",1),
+                        data.replace(b"SUM=0000000000000088",b"SUM=0000000000000087",1)):
+                with self.assertRaises(oom.VerificationError):
+                    verify(bad)
 
     def test_missing_duplicate_records(self):
         data=transcript()

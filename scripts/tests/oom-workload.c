@@ -1,5 +1,6 @@
 /* Test-only bounded memory pressure in an isolated 256 MiB guest. */
 #include "../../user/abi.h"
+#include "../../user/write_all.h"
 #define PAGE 4096UL
 #define PRESSURE_PAGES 81920UL
 #define STEP 4096UL
@@ -23,7 +24,7 @@ static int report(const char *kind,const char *names,const unsigned long *values
         if (*names) ++names;
     }
     line[n++]='\r'; line[n++]='\n';
-    return n<=sizeof(line) && os_call(SYS_WRITE,1,(long)line,n)==(long)n;
+    return n<=sizeof(line) && writeAll(line,n);
 }
 #define REPORT(kind,names,...) report(kind,names,(const unsigned long[]){__VA_ARGS__})
 
@@ -56,8 +57,10 @@ static int receivePacket(int fd,unsigned long peer,long until,struct packet *p) 
 
 #if defined(OOM_PRESSURE) || defined(OOM_SURVIVOR)
 static int childHandles(void) {
-    for (int fd=3;fd<32;++fd) {
-        if (fd==endpoint) continue;
+    // No input is needed. In a stdio-only managed invocation the first
+    // private IPC pair can reuse closed fd0; do not retain its controller end.
+    for (int fd=0;fd<32;++fd) {
+        if (fd==1 || fd==2 || fd==endpoint) continue;
         long r=os_call(SYS_CLOSE,fd,0,0);
         if (r!=0 && r!=-9) return 0;
     }

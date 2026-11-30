@@ -34,7 +34,7 @@ SUMMARY_EXIT=re.compile(
     rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
     rb") STATUS=0000000000000000\r\n")
 CLIENT_SUMMARY=re.compile(
-    rb"(?m)^AGENTOS TEST SERVICE (PIPE|COW|DEMAND|IPC|FAULT|SUP|MIG|ADOPT) PID=("+HEX+rb") CHILD=("+HEX+
+    rb"(?m)^AGENTOS TEST SERVICE (PIPE|COW|DEMAND|IPC|FAULT|SUP|MIG|OOM|ADOPT) PID=("+HEX+rb") CHILD=("+HEX+
     rb") PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000"
     rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n")
 SUITE_EXIT=re.compile(
@@ -43,7 +43,7 @@ SUITE_EXIT=re.compile(
     rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
     rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
     rb") STATUS=0000000000000000\r\n")
-# Explicit v6 native suite, preserving the old migration-only receipt.
+# Explicit v6/v7 native suites, preserving the old migration-only receipt.
 # PID1 can publish a collection log after the runner has observed ESRCH.
 REAP_LINE=rb"AGENTOS MANAGER REAP ROOT="+HEX+rb" PID="+HEX+rb" STATUS="+HEX+rb"\r\n"
 ADOPT_SUITE_EXIT=re.compile(
@@ -202,7 +202,7 @@ def verify_absent(data):
 
 def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
                    command="start", initially_completed=False, manager_cr3=None,
-                   scope=False, already_started=False,suite=False):
+                   scope=False, already_started=False,suite=False,oom_layout=None):
     """Consume a successful invocation through the actual manager result.
 
     The raw prefix starts with the explicit STATUS/START (or RESTART after
@@ -231,8 +231,11 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     # Derive the live service identity from the independently logged actual
     # exit, then verify that the raw runner evidence belongs to that parent.
     # The summary and exit must immediately follow the consumed workload.
-    require(suite in (False,True,"adoption-v6"),"Unknown native suite contract")
-    adoption=suite=="adoption-v6"
+    require(suite in (False,True,"adoption-v6","oom-v7"),"Unknown native suite contract")
+    pressure=suite=="oom-v7"
+    require((oom_layout is not None)==pressure and (not pressure or (scope and manager_cr3 is not None)),
+            "Managed OOM requires the actual linked layout and live service/PID1 context")
+    adoption=suite in ("adoption-v6","oom-v7")
     summaries=list((ADOPT_SUITE_EXIT if adoption else SUITE_EXIT if suite else SUMMARY_EXIT).finditer(data,offset))
     # Only the first invocation can belong to this prefix. Its exact
     # placement and identity are checked below; a later invocation remains
@@ -263,7 +266,10 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
         ipc=load("verify-ipc-workload.py")
         fault=load("verify-fault-workload.py")
         migration=load("verify-migration.py")
-        for kind in ("pipe","cow","demand","ipc","fault","sup","mig"):
+        kinds=("pipe","cow","demand","ipc","fault","sup","mig")
+        if pressure:
+            kinds+=("oom",)
+        for kind in kinds:
             item=CLIENT_SUMMARY.search(data,offset)
             require(item is not None and item.start()<=summary.start() and
                     item[1].decode("ascii").lower()==kind and int(item[2],16)==service,
@@ -277,6 +283,16 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
                         managed=True,additional_live_cr3=live_roots)
                 except migration.VerificationError as error:
                     raise VerificationError(f"Invalid managed migration evidence: {error}") from error
+            elif kind=="oom":
+                oom=load("verify-oom-workload.py")
+                try:
+                    consumed,proof,new=oom.verify_prefix(
+                        data[offset:item.start()],service,service_cr3,seen|pids,"test",
+                        set(apics),oom_layout,managed=True,additional_live_cr3=live_roots)
+                except oom.VerificationError as error:
+                    raise VerificationError(f"Invalid managed OOM evidence: {error}") from error
+                proof.update({"contract":"bounded-demand-oom-v1",
+                              "runner_pid":proof["root_pid"],"service_pid":proof["parent_pid"]})
             else:
                 consumed,proof,new=locality.verify(
                     data[offset:item.start()],service,service_cr3,seen|pids,set(apics),
@@ -345,7 +361,7 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     raise VerificationError("Managed service completion was not observed within query budget")
 
 
-def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3,*,suite=False):
+def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3,*,suite=False,oom_layout=None):
     """Current signed service contract: two natural runs, STOP while live,
     START from the collected 137 result, RESTART while live, then a third
     full natural run with distinct PIDs. Consume exactly the raw prefix."""
@@ -356,7 +372,8 @@ def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3,*,suite=False)
     proof={"present":True,"invocations":[],"cancellations":[]}
     for command in ("start","restart"):
         n,item,pids=verify_natural(data[offset:],shell,shell_cr3,seen|members,apics,
-            command=command,initially_completed=command=="restart",manager_cr3=manager_cr3,scope=True,suite=suite)
+            command=command,initially_completed=command=="restart",manager_cr3=manager_cr3,scope=True,suite=suite,
+            oom_layout=oom_layout)
         offset+=n
         members.update(pids)
         proof["invocations"].append(item)
@@ -369,7 +386,7 @@ def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3,*,suite=False)
         sent+=cancel_input(action)
     n,item,pids=verify_natural(data[offset:],shell,shell_cr3,seen|members,apics,
         command="restart",initially_completed=True,manager_cr3=manager_cr3,
-        scope=True,already_started=True,suite=suite)
+        scope=True,already_started=True,suite=suite,oom_layout=oom_layout)
     offset+=n
     members.update(pids)
     proof["invocations"].append(item)

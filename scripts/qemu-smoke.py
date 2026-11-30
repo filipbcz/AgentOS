@@ -275,7 +275,7 @@ def drive_managed_test(process,capture,serial,variant):
     def natural(offset):
         wait_session(process,capture,serial,
             lambda data:managed.adoption_finished(data[offset:]),
-            "actual managed native clients, PID1 adoption collections and service exit",195)
+            "actual managed native clients, physical pressure recovery, PID1 adoption collections and service exit",225)
         for _ in range(managed.MAX_STATUS_QUERIES):
             reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
             if reply==managed.COMPLETE:
@@ -460,6 +460,7 @@ def boot(args):
     supervisor_image = getattr(args, "supervisor_image", None)
     guest_oom=getattr(args,"guest_oom",False)
     oom_layout=None
+    managed_oom_layout=None
     if guest_oom and (supervisor_image not in ("control","test") or args.memory_mib!=256 or args.no_hpet or args.accel!="tcg"):
         raise ValueError("Guest OOM requires the explicit 256 MiB HPET TCG signed pair")
     if supervisor_image is not None:
@@ -478,6 +479,7 @@ def boot(args):
         if managed_identity["source_commit"]!=commit or managed_identity["control"]["signed_sha256"]!=image_sha:
             raise RuntimeError("Managed test identity is not bound to the actual ordinary build")
         if managed_test=="test":
+            managed_oom_layout=managed_identity["oom_layout"]
             image_path="build/supervisor-staging/managed-test.efi"
             image_sha=managed_identity["managed_test"]["signed_sha256"]
     if smp_soak:
@@ -709,7 +711,7 @@ def boot(args):
                     process.kill()
                     process.wait(timeout=10)
     text = serial.read_text(encoding="ascii", errors="replace")
-    if not guest_oom and ("AGENTOS PAGE OOM" in text or "AGENTOS TEST OOM " in text):
+    if not guest_oom and managed_oom_layout is None and ("AGENTOS PAGE OOM" in text or "AGENTOS TEST OOM " in text):
         raise RuntimeError("Unexpected runtime OOM outside explicit pressure scenario")
     boot_log.verify(text.encode("ascii", errors="replace"), "info", "both",
                     physical_oom_dir=destination, source_commit=commit)
@@ -745,7 +747,8 @@ def boot(args):
                                         aBasicSmp=basic_smp,aSmpSoak=smp_soak,aAdoptionContract=session.ADOPTION_COVERAGE,
                                         aServiceCli=(session.managed_cli(managed_test) if managed_test is not None
                                                      else session.current_service_cli(supervisor_image)),
-                                        aManagedTest=managed_test,aManagedAdoption=managed_test=="test")
+                                        aManagedTest=managed_test,aManagedAdoption=managed_test=="test",
+                                        aManagedOomLayout=managed_oom_layout)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":
@@ -845,8 +848,9 @@ def boot(args):
         cow.verify_absent(outside)
         demand.verify_absent(outside)
         migration.verify_boot(outside)
-        if "AGENTOS IPC TEST " in outside or "AGENTOS ADOPTION TEST " in outside:
-            raise RuntimeError("IPC or adoption workload outside verified managed interval")
+        if any(marker in outside for marker in ("AGENTOS IPC TEST ","AGENTOS ADOPTION TEST ",
+                                                 "AGENTOS TEST OOM ","AGENTOS PAGE OOM")):
+            raise RuntimeError("IPC, OOM or adoption workload outside verified managed interval")
         receipt["managed_test_image"]=managed_test
         receipt["managed_test_identity_sha256"]=evidence.sha256(root/"build/supervisor-staging/managed-test-identity.json")
         receipt["esp_after_efi_sha256"]=evidence.sha256(after)

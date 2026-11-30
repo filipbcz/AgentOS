@@ -475,9 +475,11 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None,aManagedAdoption=False):
+           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None):
     require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
-    require(not aManagedAdoption or aManagedTest=="test","Managed adoption requires explicit v6 test session")
+    require(not aManagedAdoption or aManagedTest=="test","Managed adoption requires explicit test session")
+    require(aManagedOomLayout is None or (aManagedTest=="test" and aManagedAdoption),
+            "Managed OOM requires the explicit adoption suite and linked pressure layout")
     if aManagedTest is not None:
         require(aInput is not None and aKeyboard and aCpus in (1,2) and
                 aMigrationStaged and aFaultStaged and not aRuntimeProcess and
@@ -501,7 +503,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 "Basic SMP requires final structured shutdown completion")
     require(aOomLayout is None or (aFaultStaged and aSupervisorImage in ("control","test")),
             "OOM requires the explicit paired staged contract")
-    if aOomLayout is None:
+    if aOomLayout is None and aManagedOomLayout is None:
         require(OOM_MARKER not in aLog and PAGE_OOM not in aLog,"Unexpected runtime OOM evidence")
     require(not aFaultStaged or (aMigrationStaged and not aHistoricalBootMemory),
             "Mixed historical and staged syscall/fault contracts")
@@ -510,7 +512,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     require(re.search(rb"AGENTOS PIPE (?!TEST )",aLog) is None,
             "Historical boot pipe transfer is not permitted in either signed image")
     pWorkloadMarkers=(b"AGENTOS SUPERVISOR",b"AGENTOS SERVICE ",b"AGENTOS TEST ",b"AGENTOS PIPE TEST ",ADOPTION_MARKER,IPC_MARKER)
-    if aOomLayout is not None:
+    if aOomLayout is not None or aManagedOomLayout is not None:
         pWorkloadMarkers+=(PAGE_OOM,)
     if aMigrationStaged:
         require(not aHistoricalBootMemory,"Mixed historical and foreground migration contracts")
@@ -598,7 +600,9 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             else:
                 pConsumed,pManagedProof,pNewPids,pManagedInput=managed.verify_lifecycle(
                     pInteractive,pShell,pShellCr3,pPrior|pPrefixPids,
-                    bootCpuRoster(aLog,aCpus),pManagedRootCr3,suite="adoption-v6" if aManagedAdoption else True)
+                    bootCpuRoster(aLog,aCpus),pManagedRootCr3,
+                    suite="oom-v7" if aManagedOomLayout is not None else "adoption-v6" if aManagedAdoption else True,
+                    oom_layout=aManagedOomLayout)
                 pPrefixPids.update(pNewPids)
                 pManagedLog=pInteractive[:pConsumed]
                 pInteractive=pInteractive[pConsumed:]
@@ -861,7 +865,9 @@ def main():
     pParser.add_argument("--plan-pid",type=int)
     pParser.add_argument("--runtime-process-regression",action="store_true")
     pParser.add_argument("--supervisor-image",choices=("control","test"))
-    pParser.add_argument("--managed-adoption",action="store_true",help="Explicit v6 managed adoption transcript")
+    pParser.add_argument("--managed-adoption",action="store_true",help="Explicit managed adoption transcript")
+    pParser.add_argument("--managed-oom-pressure-elf",type=Path,
+                         help="Explicit v7 replay with layout from the separately linked pressure ELF")
     pParser.add_argument("--managed-test",choices=("control","test"),
                          help="Replay the separate signed managed pipe service session")
     pParser.add_argument("--migration-staged",action="store_true",help="Use the explicit foreground migration contract")
@@ -881,12 +887,23 @@ def main():
     if pArgs.log is None:
         pParser.error("--log or --plan-pid is required")
     try:
+        pManagedLayout=None
+        if pArgs.managed_oom_pressure_elf is not None:
+            spec=importlib.util.spec_from_file_location("oom_layout_evidence",
+                       Path(__file__).with_name("verify-oom-workload.py"))
+            oom=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(oom)
+            try:
+                pManagedLayout=oom.verify_layout(pArgs.managed_oom_pressure_elf.read_bytes())
+            except oom.VerificationError as error:
+                raise VerificationError(f"Invalid managed pressure ELF: {error}") from error
         pResult = verify(pArgs.log.read_bytes(),pArgs.input.read_bytes() if pArgs.input else None,
                          pArgs.keyboard,pArgs.cpus,aRuntimeProcess=pArgs.runtime_process_regression,
                          aSupervisorImage=pArgs.supervisor_image,aMigrationStaged=pArgs.migration_staged,
                          aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract,
                          aServiceCli=pArgs.service_cli,aManagedTest=pArgs.managed_test,
-                         aManagedAdoption=pArgs.managed_adoption)
+                         aManagedAdoption=pArgs.managed_adoption or pManagedLayout is not None,
+                         aManagedOomLayout=pManagedLayout)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1

@@ -324,13 +324,27 @@ class ImageTests(unittest.TestCase):
                 ipc_runner=self.ipc_runner,ipc_service=self.ipc_service,
                 fault_runner=self.fault_runner,fault_probe=self.fault_probe,supervisor_runner=self.runner,
                 migration_runner=self.migration_runner,
-                adoption_runner=self.adoption_runner if contract==images.MANAGED_TEST else None)
+                adoption_runner=self.adoption_runner if contract in (images.MANAGED_ADOPTION,images.MANAGED_TEST) else None,
+                oom_runner=self.oom_runner if contract==images.MANAGED_TEST else None,
+                oom_pressure=self.oom_pressure if contract==images.MANAGED_TEST else None,
+                oom_survivor=self.oom_survivor if contract==images.MANAGED_TEST else None)
         self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
-        self.assertEqual(set(check([*ordinary,*extras,(images.ADOPTION_RUNNER,self.adoption_runner)],
-                                   images.MANAGED_TEST)),{n for n,_ in ordinary})
+        adopted=[*extras,(images.ADOPTION_RUNNER,self.adoption_runner)]
+        self.assertEqual(set(check([*ordinary,*adopted],images.MANAGED_ADOPTION)),{n for n,_ in ordinary})
+        pressure=[(images.OOM_RUNNER,self.oom_runner),(images.OOM_PRESSURE,self.oom_pressure),
+                  (images.OOM_SURVIVOR,self.oom_survivor)]
+        self.assertEqual(set(check([*ordinary,*adopted,*pressure],images.MANAGED_TEST)),{n for n,_ in ordinary})
+        for i in range(len(pressure)):
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*adopted,*pressure[:i],*pressure[i+1:]],images.MANAGED_TEST)
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*adopted,*pressure[:i],(pressure[i][0],b"wrong"),*pressure[i+1:]],
+                      images.MANAGED_TEST)
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*adopted,*pressure],images.MANAGED_ADOPTION)
         for changed in (extras,[*extras,(images.ADOPTION_RUNNER,b"wrong")]):
             with self.assertRaises(images.VerificationError):
-                check([*ordinary,*changed],images.MANAGED_TEST)
+                check([*ordinary,*changed],images.MANAGED_ADOPTION)
         for changed in (extras[:-1], [*extras[:-1],(images.MIGRATION_RUNNER,b"wrong")],
                         [*extras,(images.ADOPTION_RUNNER,self.adoption_runner)]):
             with self.assertRaises(images.VerificationError):
@@ -849,7 +863,15 @@ class RuntimeTests(unittest.TestCase):
                   " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
                   " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
                   " RESULT=PASS\r\n").encode()
-            if suite=="adoption-v6":
+            if suite=="oom-v7":
+                current=runner+140
+                oom_fixture=load("test-verify-oom-workload.py")
+                raw+=oom_fixture.transcript(root=current,shell=service,apic=apics[0],cpus=len(apics),managed=True)
+                raw+=(f"AGENTOS TEST SERVICE OOM PID={service:016x} CHILD={current:016x}"
+                      " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
+                      " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
+                      " RESULT=PASS\r\n").encode()
+            if suite in ("adoption-v6","oom-v7"):
                 current=runner+150
                 raw+=adoption_transcript(shell=service,runner=current,apics=apics,
                                          coverage=True,autonomous=True)
@@ -1020,10 +1042,37 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaises(managed.VerificationError):
                     verify(bad)
 
+    def test_managed_oom_requires_real_pressure_and_recovery(self):
+        fixture=load("test-verify-oom-workload.py")
+        for apics in ((7,),(7,13)):
+            raw=self.managed_fixture(service=19,runner=22,apics=apics,scope=True,suite="oom-v7")
+            def verify(data,layout=fixture.LAYOUT):
+                return managed.verify_natural(data,9,0x300000,{1,2,9},apics,
+                    manager_cr3=0x400000,scope=True,suite="oom-v7",oom_layout=layout)
+            end,proof,pids=verify(raw)
+            self.assertEqual(end,len(raw))
+            pressure=proof["workloads"]["oom"]
+            self.assertEqual(pressure["status"],270)
+            self.assertEqual(pressure["survivor_status"],0)
+            self.assertEqual(pressure["recovery"]["sum"],136)
+            self.assertIn(pressure["runner_pid"],pids)
+            self.assertIn(pressure["pressure_pid"],pids)
+            self.assertIn(pressure["survivor_pid"],pids)
+            with self.assertRaises(managed.VerificationError):
+                verify(raw,None)
+            for bad in (raw.replace(b"AGENTOS PAGE OOM ",b"AGENTOS PAGE LOST ",1),
+                        raw.replace(b"AGENTOS TEST SERVICE OOM ",b"AGENTOS TEST SERVICE MIG ",1),
+                        raw.replace(b"AGENTOS TEST OOM RECOVERY_2 ",b"AGENTOS TEST OOM RECOVERY_FAKE ",1),
+                        raw.replace(b"CR3=00000000007a2000",b"CR3=0000000000400000",1)):
+                with self.assertRaises(managed.VerificationError):
+                    verify(bad)
+
     def test_managed_full_session_requires_raw_input_and_frame_cleanup(self):
         fixture=load("test-verify-stage3-session.py")
-        for apics,adoption in ((a,v) for a in ((7,),(7,13)) for v in (False,True)):
-            suite="adoption-v6" if adoption else True
+        for apics,suite in ((a,v) for a in ((7,),(7,13)) for v in (True,"adoption-v6","oom-v7")):
+            adoption=suite in ("adoption-v6","oom-v7")
+            pressure=suite=="oom-v7"
+            layout=load("test-verify-oom-workload.py").LAYOUT if pressure else None
             first=self.managed_fixture(service=19,runner=22,apics=apics,polls=1,scope=True,suite=suite)
             second=self.managed_fixture(service=200,runner=203,apics=apics,
                        initially_completed=True,command="restart",polls=0,scope=True,suite=suite)
@@ -1064,7 +1113,7 @@ class RuntimeTests(unittest.TestCase):
             def verify(raw,actual):
                 return session.verify(raw,actual,True,len(apics),aMigrationStaged=True,
                          aFaultStaged=True,aServiceCli=session.SERVICE_CLI_MANAGED,aManagedTest="test",
-                         aManagedAdoption=adoption)
+                         aManagedAdoption=adoption,aManagedOomLayout=layout)
             proof=verify(log,sent)["managed_test"]
             self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,200,600])
             self.assertEqual([(i["service_pid"],i["action"]) for i in proof["cancellations"]],
@@ -1072,7 +1121,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],602)
             for inv in proof["invocations"]:
                 self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc","fault","sup","mig"}|
-                                 ({"adopt"} if adoption else set()))
+                                 ({"adopt"} if adoption else set())|({"oom"} if pressure else set()))
                 mig=inv["workloads"]["mig"]
                 self.assertEqual(mig["stdio_mask"],6)
                 self.assertEqual(mig["workers"],4)
@@ -1098,7 +1147,7 @@ class RuntimeTests(unittest.TestCase):
                     self.assertEqual(interval["inherited"],0x80000007)
                     self.assertEqual(interval["child_remaining"],0x80000006)
                     self.assertEqual([msg["fd"] for msg in interval["messages"]],[4,0,4,5])
-                self.assertTrue(all(w["covered_apics"]==list(apics) for w in inv["workloads"].values()))
+                self.assertTrue(all(w["covered_apics"]==list(apics) for kind,w in inv["workloads"].items() if kind!="oom"))
                 for kind in ("cow","demand"):
                     self.assertTrue(all(i["child_cr3s"] and
                                         all(cr3==0x600000 for cr3 in i["child_cr3s"])

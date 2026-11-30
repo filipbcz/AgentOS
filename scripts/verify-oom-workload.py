@@ -47,9 +47,16 @@ def verify_layout(data):
             "missing exact allocated writable NOBITS reservation")
     return {"base":base,"end":base+SIZE,"pages":PAGES,"file_bytes":len(data)}
 
-def verify_prefix(data,shell,shell_cr3,prior,variant,apics,layout):
-    """Consume exactly one authenticated foreground interval; no inferred OOM."""
-    echo=COMMAND.encode("ascii")+b"\r\n"
+def verify_prefix(data,shell,shell_cr3,prior,variant,apics,layout, *,
+                  managed=False,additional_live_cr3=()):
+    """Consume the same actual OOM/recovery interval in either owner context.
+
+    Only the foreground has a command echo and shell wait reply. In the
+    managed context the caller must independently check the native runner
+    collection, service identity, actual signed layout and complete interval.
+    """
+    require(not managed or variant=="test","Managed OOM requires an explicit test context")
+    echo=b"" if managed else COMMAND.encode("ascii")+b"\r\n"
     require(data.startswith(echo),"missing OOM command echo")
     if variant=="control":
         require(data[len(echo):].startswith(MISSING),"OOM client present in ordinary image")
@@ -140,9 +147,10 @@ def verify_prefix(data,shell,shell_cr3,prior,variant,apics,layout):
     sentinel(root,value,inverse)
     pid,root_cr3,status=fields(b"AGENTOS USER EXIT","PID CR3 STATUS")
     require((pid,status)==(root,0),"OOM runner failed")
-    roots={root_cr3,pressure_cr3,survivor_cr3,shell_cr3}
-    require(len(roots)==4 and all(x>0 and x%PAGE==0 for x in roots),"non-private address spaces")
-    prompt=b"exit status 0\r\nagentos> "
+    roots={root_cr3,pressure_cr3,survivor_cr3,shell_cr3,*additional_live_cr3}
+    require(len(roots)==4+len(additional_live_cr3) and all(x>0 and x%PAGE==0 for x in roots),
+            "non-private address spaces")
+    prompt=b"" if managed else b"exit status 0\r\nagentos> "
     require(data[pos:].startswith(prompt),"shell did not return after OOM recovery")
     return pos+len(prompt),{
         "root_pid":root,"parent_pid":shell,"root_cr3":root_cr3,
