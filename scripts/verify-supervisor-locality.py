@@ -4,17 +4,22 @@ import re
 
 def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=None,
            memory=None, memory_kind=None, ipc=None, fault=None, *,
-           managed_pipe=False, additional_live_cr3=()):
+           managed_pipe=False, managed_memory=False, additional_live_cr3=()):
     """Consume the bounded candidate protocol and every real child event.
 
     The default foreground contract includes the actual shell wait reply.
-    A managed pipe invocation instead ends at the real runner exit; its
+    A managed pipe or memory invocation instead ends at the real runner exit; its
     caller must independently establish service collection and completion.
     """
+    managed=managed_pipe or managed_memory
+    require(not (managed_pipe and managed_memory),"Mixed managed workload contracts")
     require(not managed_pipe or (pipe is not None and memory is None and
             memory_kind is None and ipc is None and fault is None),
             "Managed locality requires the explicit pipe contract")
-    require(managed_pipe or not additional_live_cr3,
+    require(not managed_memory or (pipe is None and memory is not None and
+            memory_kind in ("cow","demand") and ipc is None and fault is None),
+            "Managed memory locality requires an explicit memory contract")
+    require(managed or not additional_live_cr3,
             "Unexpected additional live address spaces for foreground contract")
     live_roots={shell_cr3,*additional_live_cr3}
     require(len(apics) in (1,2), "Missing independently observed CPU roster")
@@ -289,12 +294,12 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
             "Incomplete controller cleanup or regressed counters")
     root=actual_exit(runner,0)
     require(root not in all_roots,"Candidate reused the live controller address space")
-    if not managed_pipe:
+    if not managed:
         reply=b"exit status 0\r\nagentos> "
         require(data.startswith(reply,offset),"Shell did not collect real runner exit")
         offset+=len(reply)
     return offset,{"absent":False,"runner_pid":runner,
-        ("service_pid" if managed_pipe else "shell_pid"):shell,"runner_cr3":root,
+        ("service_pid" if managed else "shell_pid"):shell,"runner_cr3":root,
         "runner_status":0,"cpus":len(apics),"covered_apics":sorted(covered),"rounds":rounds,
         "intervals":intervals,"rejected":rejected,"elapsed_ms":end["ms"]-start["ms"],
         "ready_wait_probe":"runnable","wait_transitions":waits},seen-set(prior_pids)

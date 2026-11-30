@@ -188,7 +188,8 @@ class ImageTests(unittest.TestCase):
             sections=images.pe_sections(pe(self.kernel if kernel is None else kernel,
                                             payload if embedded is None else embedded))[2]
             return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
-                sections,self.kernel,control,payload,service,self.pipe_runner,self.pipe_receiver,config)
+                sections,self.kernel,control,payload,service,self.pipe_runner,self.pipe_receiver,config,
+                contract=images.MANAGED_PIPE)
         entries=[*ordinary,*extras]
         result=check(entries)
         self.assertEqual(result,{name:{"size":len(value),"sha256":images.digest(value)}
@@ -224,6 +225,30 @@ class ImageTests(unittest.TestCase):
         with self.assertRaises(images.VerificationError):
             images.verify_distribution(archive([(n,b"AGENTOS TEST SERVICE PIPE " if n=="init" else value)
                                                 for n,value in ordinary]),contract=images.CURRENT_ARCHIVE)
+
+    def test_managed_memory_suite_archive_contract(self):
+        ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
+        control=archive(ordinary)
+        service=b"native managed suite fixture"
+        extras=[(images.TEST_SERVICE,service),(images.FLAKY_MANIFEST,images.TEST_CONFIG),
+                self.entries[-1],(images.PIPE_RUNNER,self.pipe_runner),(images.PIPE_RECEIVER,self.pipe_receiver),
+                (images.COW_RUNNER,self.cow_runner),(images.DEMAND_RUNNER,self.demand_runner)]
+        def check(entries,contract=images.MANAGED_TEST):
+            payload=archive(entries)
+            return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
+                images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
+                service,self.pipe_runner,self.pipe_receiver,images.TEST_CONFIG,contract=contract,
+                cow_runner=self.cow_runner,demand_runner=self.demand_runner)
+        self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
+        for idx in (5,6):
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*extras[:idx],*extras[idx+1:]])
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*extras[:idx],(extras[idx][0],b"wrong"),*extras[idx+1:]])
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*extras],images.MANAGED_PIPE)
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*extras,(images.RUNNER,self.runner)])
 
     def test_explicit_archive_provenance_contract(self):
         current=images.STAGED_TRANSFER
@@ -660,7 +685,7 @@ def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
 class RuntimeTests(unittest.TestCase):
     def managed_fixture(self, service=19, runner=20, apics=(7,), *,
                         initially_completed=False, command="start", polls=1,
-                        scope=False, already_started=False):
+                        scope=False, already_started=False,suite=False):
         # Independent synthetic records only; not a QEMU run. Do not use
         # managed's expected-byte helpers to generate the fixture.
         initial=(b"test: completed (attempts=1, last-result=0)\r\n"
@@ -682,6 +707,23 @@ class RuntimeTests(unittest.TestCase):
                  " RESULT=PASS\r\n"+
                  f"AGENTOS USER EXIT PID={service:016x} CR3=0000000000800000"
                  " STATUS=0000000000000000\r\n").encode()
+        if suite:
+            # Independently generate the additional native runner transcripts.
+            # Preserve real ordering: one summary after each collected runner,
+            # the service itself exits only after the last result.
+            exit_line=summary[summary.index(b"AGENTOS USER EXIT "):]
+            raw+=summary[:summary.index(b"AGENTOS USER EXIT ")]
+            for kind,index in (("cow",1),("demand",2)):
+                current=runner+20*index
+                records=supervisor_transcript(shell=service,runner=current,apics=apics,memory=kind)
+                command_echo=("run /"+kind+"-runner\r\n").encode()
+                self.assertTrue(records.startswith(command_echo) and records.endswith(reply))
+                raw+=records[len(command_echo):-len(reply)]
+                raw+=(f"AGENTOS TEST SERVICE {kind.upper()} PID={service:016x} CHILD={current:016x}"
+                      " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
+                      " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
+                      " RESULT=PASS\r\n").encode()
+            summary=exit_line
         status=(b"service status test\r\n"
                 b"test: running (attempts=1, last-result=none)\r\nagentos> ")*polls
         scope_log=b""
@@ -813,13 +855,13 @@ class RuntimeTests(unittest.TestCase):
     def test_managed_full_session_requires_raw_input_and_frame_cleanup(self):
         fixture=load("test-verify-stage3-session.py")
         for apics in ((7,),(7,13)):
-            first=self.managed_fixture(service=19,runner=22,apics=apics,polls=1,scope=True)
+            first=self.managed_fixture(service=19,runner=22,apics=apics,polls=1,scope=True,suite=True)
             second=self.managed_fixture(service=100,runner=103,apics=apics,
-                       initially_completed=True,command="restart",polls=0,scope=True)
+                       initially_completed=True,command="restart",polls=0,scope=True,suite=True)
             stop=self.cancelled_fixture(200,apics,"stop",after_stop=False)
             restart=self.cancelled_fixture(300,apics,"restart",after_stop=True)
             third=self.managed_fixture(service=400,runner=403,apics=apics,polls=0,
-                       initially_completed=True,command="restart",scope=True,already_started=True)
+                       initially_completed=True,command="restart",scope=True,already_started=True,suite=True)
             prefix=first+second+stop+restart+third
             base=fixture.transcript(True).replace(fixture.HELP.encode(),fixture.NAMED_HELP.encode(),1)
             cut=base.index(b"services\r\ncore: running")
@@ -858,6 +900,9 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual([(i["service_pid"],i["action"]) for i in proof["cancellations"]],
                              [(200,"stop"),(300,"restart")])
             self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],402)
+            for inv in proof["invocations"]:
+                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand"})
+                self.assertTrue(all(w["covered_apics"]==list(apics) for w in inv["workloads"].values()))
             lo,hi=proof["interval_bytes"]
             self.assertEqual(log[lo:hi],prefix)
             for bad,actual in (
@@ -872,6 +917,8 @@ class RuntimeTests(unittest.TestCase):
                     (log.replace(b"AGENTOS TEST SCOPE LIVE SERVICE=000000000000012c",b"AGENTOS TEST SCOPE LIVE SERVICE=00000000000000c8",1),sent),
                     (log.replace(b"SECOND=fffffffffffffff6",b"SECOND=0000000000000000",1),sent),
                     (log.replace(b"UNTIL=00000000000009fc",b"UNTIL=0000000000000101",1),sent),
+                    (log.replace(b"AGENTOS TEST SERVICE COW ",b"AGENTOS TEST SERVICE PIPE ",1),sent),
+                    (log.replace(b"AGENTOS TEST SERVICE DEMAND ",b"AGENTOS TEST SERVICE COW ",1),sent),
                     (log.replace(stop,stop+b"AGENTOS USER EXIT PID=00000000000000c9 CR3=0000000000c00000 STATUS=0000000000000000\r\n",1),sent)):
                 with self.assertRaises(session.VerificationError):
                     verify(bad,actual)

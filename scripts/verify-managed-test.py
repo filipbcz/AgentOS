@@ -33,6 +33,16 @@ SUMMARY_EXIT=re.compile(
     rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
     rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
     rb") STATUS=0000000000000000\r\n")
+CLIENT_SUMMARY=re.compile(
+    rb"(?m)^AGENTOS TEST SERVICE (PIPE|COW|DEMAND) PID=("+HEX+rb") CHILD=("+HEX+
+    rb") PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000"
+    rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n")
+SUITE_EXIT=re.compile(
+    rb"(?m)^AGENTOS TEST SERVICE DEMAND PID=("+HEX+rb") CHILD=("+HEX+
+    rb") PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000"
+    rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
+    rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
+    rb") STATUS=0000000000000000\r\n")
 PROMPT=b"agentos> "
 STATUS=b"service status test\r\n"
 COMPLETE=b"test: completed (attempts=1, last-result=0)\r\n"+PROMPT
@@ -169,7 +179,7 @@ def verify_absent(data):
 
 def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
                    command="start", initially_completed=False, manager_cr3=None,
-                   scope=False, already_started=False):
+                   scope=False, already_started=False,suite=False):
     """Consume a successful invocation through the actual manager result.
 
     The raw prefix starts with the explicit STATUS/START (or RESTART after
@@ -198,7 +208,7 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     # Derive the live service identity from the independently logged actual
     # exit, then verify that the raw runner evidence belongs to that parent.
     # The summary and exit must immediately follow the consumed workload.
-    summaries=list(SUMMARY_EXIT.finditer(data,offset))
+    summaries=list((SUITE_EXIT if suite else SUMMARY_EXIT).finditer(data,offset))
     # Only the first invocation can belong to this prefix. Its exact
     # placement and identity are checked below; a later invocation remains
     # unconsumed for the outer session verifier.
@@ -218,13 +228,42 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     locality=load("verify-supervisor-locality.py")
     pipe=load("verify-pipe-transfer.py")
     supervisor=load("verify-supervisor.py")
-    consumed,workload,pids=locality.verify(
-        data[offset:summary.start()],service,service_cr3,seen,set(apics),
-        supervisor,require,pipe=pipe,managed_pipe=True,
-        additional_live_cr3=live_roots)
-    require(offset+consumed==summary.start() and workload["runner_pid"]==child and
-            workload["service_pid"]==service and child in pids,
-            "Missing actual runner collection or foreign managed summary")
+    workloads={}
+    pids=set()
+    if suite:
+        memory=load("verify-memory-workload.py")
+        for kind in ("pipe","cow","demand"):
+            item=CLIENT_SUMMARY.search(data,offset)
+            require(item is not None and item.start()<=summary.start() and
+                    item[1].decode("ascii").lower()==kind and int(item[2],16)==service,
+                    "Missing, reordered or foreign native client result: "+kind)
+            runner=int(item[3],16)
+            require(runner>max(seen|pids),"Reused managed client runner PID")
+            consumed,proof,new=locality.verify(
+                data[offset:item.start()],service,service_cr3,seen|pids,set(apics),
+                supervisor,require,pipe=pipe if kind=="pipe" else None,
+                memory=memory if kind!="pipe" else None,
+                memory_kind=kind if kind!="pipe" else None,
+                managed_pipe=kind=="pipe",managed_memory=kind!="pipe",
+                additional_live_cr3=live_roots)
+            require(offset+consumed==item.start() and proof["runner_pid"]==runner and
+                    proof["service_pid"]==service and runner in new,
+                    "Missing actual native client exit and collection: "+kind)
+            pids.update(new)
+            workloads[kind]=proof
+            offset=item.end()
+        last=CLIENT_SUMMARY.match(data,summary.start())
+        require(last is not None and child==workloads["demand"]["runner_pid"] and offset==last.end(),
+                "Final service exit does not belong to final demand result")
+        workload=workloads["pipe"]
+    else:
+        consumed,workload,pids=locality.verify(
+            data[offset:summary.start()],service,service_cr3,seen,set(apics),
+            supervisor,require,pipe=pipe,managed_pipe=True,
+            additional_live_cr3=live_roots)
+        require(offset+consumed==summary.start() and workload["runner_pid"]==child and
+                workload["service_pid"]==service and child in pids,
+                "Missing actual runner collection or foreign managed summary")
     offset=summary.end()
     # A published leader EXIT need not mean PID1 has collected its scope.
     # Only an actual authenticated registry result establishes COMPLETED.
@@ -234,9 +273,11 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
         if data.startswith(COMPLETE,offset):
             offset+=len(COMPLETE)
             proof={"present":True,"service_pid":service,
-                "service_cr3":service_cr3,"runner_pid":child,
+                "service_cr3":service_cr3,"runner_pid":workload["runner_pid"],
                 "service_status":0,"manager_state":"completed",
                 "status_queries":query,"workload":workload}
+            if suite:
+                proof["workloads"]=workloads
             members={service}
             if scope_proof is not None:
                 proof["scope"]=scope_proof
@@ -248,7 +289,7 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     raise VerificationError("Managed service completion was not observed within query budget")
 
 
-def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3):
+def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3,*,suite=False):
     """Current signed service contract: two natural runs, STOP while live,
     START from the collected 137 result, RESTART while live, then a third
     full natural run with distinct PIDs. Consume exactly the raw prefix."""
@@ -259,7 +300,7 @@ def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3):
     proof={"present":True,"invocations":[],"cancellations":[]}
     for command in ("start","restart"):
         n,item,pids=verify_natural(data[offset:],shell,shell_cr3,seen|members,apics,
-            command=command,initially_completed=command=="restart",manager_cr3=manager_cr3,scope=True)
+            command=command,initially_completed=command=="restart",manager_cr3=manager_cr3,scope=True,suite=suite)
         offset+=n
         members.update(pids)
         proof["invocations"].append(item)
@@ -272,7 +313,7 @@ def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3):
         sent+=cancel_input(action)
     n,item,pids=verify_natural(data[offset:],shell,shell_cr3,seen|members,apics,
         command="restart",initially_completed=True,manager_cr3=manager_cr3,
-        scope=True,already_started=True)
+        scope=True,already_started=True,suite=suite)
     offset+=n
     members.update(pids)
     proof["invocations"].append(item)

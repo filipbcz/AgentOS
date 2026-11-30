@@ -166,7 +166,8 @@ FLAKY_ELF = "svc_flaky"
 FLAKY_MANIFEST = "service.conf"
 FLAKY_CONFIG = (b"AGENTOS-SERVICE 1\nname=flaky\nexec=/svc_flaky\n"
                 b"mode=resident\nchannel=release\nrestart-limit=3\n")
-MANAGED_TEST = "managed-test-pipe-v1"
+MANAGED_PIPE = "managed-test-pipe-v1"
+MANAGED_TEST = "managed-test-memory-v2"
 TEST_SERVICE = "test-service"
 TEST_CONFIG = (b"AGENTOS-SERVICE 1\nname=test\nexec=/test-service\n"
                b"mode=oneshot\nchannel=release\nrestart-limit=1\n")
@@ -262,7 +263,8 @@ def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe
 
 
 def verify_managed_contents(control, managed, kernel, control_cpio, managed_cpio,
-                            test_service, pipe_runner, pipe_receiver, service_config):
+                            test_service, pipe_runner, pipe_receiver, service_config, *,
+                            contract=MANAGED_TEST,cow_runner=None,demand_runner=None):
     """Explicit third-image contract; never reinterpret the flaky staging
     archive or infer the service declaration from whatever files exist."""
     for sections, archive in ((control,control_cpio),(managed,managed_cpio)):
@@ -271,9 +273,14 @@ def verify_managed_contents(control, managed, kernel, control_cpio, managed_cpio
     ordinary=verify_distribution(control_cpio,contract=CURRENT_ARCHIVE)
     entries=cpio_entries(managed_cpio)
     additions={TEST_SERVICE:test_service,PIPE_RUNNER:pipe_runner,PIPE_RECEIVER:pipe_receiver}
+    require(contract in (MANAGED_PIPE,MANAGED_TEST),"Unknown managed archive contract")
+    if contract==MANAGED_TEST:
+        additions.update({COW_RUNNER:cow_runner,DEMAND_RUNNER:demand_runner})
+    else:
+        require(cow_runner is None and demand_runner is None,"Mixed managed archive contracts")
     require(service_config==TEST_CONFIG,"Invalid managed test declaration")
     require(set(entries)==set(ordinary)|set(additions)|{FLAKY_MANIFEST,TRANSFER_PATH},
-            "Managed test image must add only its service, pipe clients, manifest and fixture")
+            "Managed test image must add exactly its declared native clients, manifest and fixture")
     require(all(entries[name]==entry for name,entry in ordinary.items()),
             "Managed test image changed a common CPIO entry")
     require(entries[FLAKY_MANIFEST][0][1]&0o170777==0o100644 and
@@ -473,7 +480,8 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
         test_config=(stage/"managed-test.conf").read_bytes()
         load(root,"verify-user-abi.py").verify(test_service)
         require(verify_managed_contents(control,managed_sections,kernel,control_cpio,managed_cpio,
-                    test_service,pipe_runner,pipe_receiver,test_config)==common,
+                    test_service,pipe_runner,pipe_receiver,test_config,
+                    cow_runner=cow_runner,demand_runner=demand_runner)==common,
                 "Managed test and flaky staging disagree about their ordinary archive")
     reproduce(root,out,stage,write,contract=contract,include_managed_test=include_managed_test)
 
@@ -522,6 +530,7 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
                  "manifest":{"path":FLAKY_MANIFEST,"sha256":digest(test_config)},
                  "test_service_sha256":digest(test_service),
                  "pipe_runner_sha256":digest(pipe_runner),"pipe_receiver_sha256":digest(pipe_receiver),
+                 "cow_runner_sha256":digest(cow_runner),"demand_runner_sha256":digest(demand_runner),
                  "transfer_fixture":result["transfer_fixture"]}
         require(len({result["control"]["signed_sha256"],result["test"]["signed_sha256"],
                      managed["managed_test"]["signed_sha256"]})==3,

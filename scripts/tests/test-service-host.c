@@ -17,7 +17,9 @@ static int gParentBad,gReadyBad,gCloseBad,gClockBad,gCleanupClockBad,gUnexpected
 static int gOutputBad,gAlive,gReaped,gControlClosed,gInputClosed;
 static int gScopeAlive,gScopeReaped,gScopeForks,gScopeFailure;
 static long gScopeForkResult,gScopeWaitResult;
-static char gOutput[512];
+static char gOutput[1024];
+static long gCurrentChild,gStageUntil;
+static unsigned gStageWaits,gFailStage;
 
 static void reset(void) {
     gTicks=100;gSpawnResult=5;gWaitResult=0;gKillResult=0;gCleanupResult=137;gProbeResult=-10;
@@ -26,6 +28,7 @@ static void reset(void) {
     gOutputBad=gAlive=gReaped=gControlClosed=gInputClosed=0;
     gScopeAlive=gScopeReaped=gScopeForks=gScopeFailure=0;
     gScopeForkResult=3;gScopeWaitResult=0;
+    gCurrentChild=gStageUntil=0;gStageWaits=0;gFailStage=1;
     memset(gOutput,0,sizeof(gOutput));
 }
 
@@ -40,7 +43,7 @@ static long mockCall(long aOp,long a,long b,long c) {
     }
     case SYS_CHILD_AFTER:
         assert(!a && !b && !c);
-        return gScopeAlive?3:(gAlive?5:(gUnexpectedChild && gSpawns?6:-10));
+        return gScopeAlive?3:(gAlive?gCurrentChild:(gUnexpectedChild && gSpawns?6:-10));
     case SYS_CLOSE:
         assert(!b && !c);
         if(a==SVC_CHANNEL_FD) {
@@ -84,33 +87,41 @@ static long mockCall(long aOp,long a,long b,long c) {
                gReceives==1 && !gSpawns && !gScopeForks);
         gScopeForks++;gScopeAlive=gScopeForkResult>0;return gScopeForkResult;
     case SYS_SPAWN_FLAGS:
-        assert(gControlClosed && gInputClosed && gReceives==1 && !gSpawns &&
-               gScopeForks==1 && gScopeReaped && !gScopeAlive);
-        assert(b==12 && !memcmp((const char *)a,"/pipe-runner",12) && c==SPAWN_STDIO_ONLY);
-        gSpawns++;gAlive=gSpawnResult>0;return gSpawnResult;
+        assert(gControlClosed && gInputClosed && gReceives==1 && gSpawns<3 &&
+               gScopeForks==1 && gScopeReaped && !gScopeAlive && !gAlive);
+        {
+            const char *pPaths[]={"/pipe-runner","/cow-runner","/demand-runner"};
+            assert((gSpawns==0 || gReaped) && b==(long)strlen(pPaths[gSpawns]) &&
+                   !memcmp((const char *)a,pPaths[gSpawns],(size_t)b) && c==SPAWN_STDIO_ONLY);
+        }
+        gCurrentChild=5+(long)gSpawns;
+        gSpawns++;gStageWaits=0;gReaped=0;gStageUntil=gTicks+clientBudgetMs;
+        if (gSpawns==1 && gSpawnResult<=0) return gSpawnResult;
+        gAlive=1;return gCurrentChild;
     case SYS_WAIT_CHILD_UNTIL: {
         if (a==3) {
             assert(gScopeAlive && !gScopeReaped && !gSpawns && b==120+clientBudgetMs && !c);
             gScopeAlive=0;gScopeReaped=1;return gScopeWaitResult;
         }
-        assert(a==5 && !c && gAlive && !gReaped);
+        assert(a==gCurrentChild && !c && gAlive && !gReaped);
         long pStatus;
-        if(++gWaits==1) {
-            assert(!gKills && b==120+clientBudgetMs);
-            gTicks=b;pStatus=gWaitResult;
+        ++gWaits;
+        if(++gStageWaits==1) {
+            assert(!gKills && b==gStageUntil);
+            gTicks=b;pStatus=gSpawns==gFailStage?gWaitResult:0;
         } else {
-            assert(gWaits==2 && gKills==1 && b==gTicks+cleanupBudgetMs);
+            assert(gStageWaits==2 && gKills==1 && b==gTicks+cleanupBudgetMs);
             pStatus=gCleanupResult;
         }
         if(pStatus>=0){gAlive=0;gReaped=1;}
         return pStatus;
     }
     case SYS_KILL:
-        assert(a==5 && !b && !c && gAlive && gWaits==1);
+        assert(a==gCurrentChild && !b && !c && gAlive && gStageWaits==1);
         gKills++;return gKillResult;
     case SYS_TRY_WAIT:
         if (a==3) { assert(!b && !c && gScopeReaped && !gScopeAlive);return gScopeFailure?0:-10; }
-        assert(a==5 && !b && !c && gReaped && !gAlive);return gProbeResult;
+        assert(a==gCurrentChild && !b && !c && gReaped && !gAlive);return gProbeResult;
     case SYS_WRITE: {
         assert(a==1 && c>0 && c<=outputChunk);
         gWrites++;
@@ -141,8 +152,20 @@ int main(int argc,char **argv) {
            !strcmp(pConfig.fName,"test") && !strcmp(pConfig.fExec,"/test-service") &&
            pConfig.fMode==serviceOneshot && pConfig.fReleaseAfterReady && pConfig.fRestartLimit==1);
     reset();gShort=7;
-    assert(runTestService()==0 && gSpawns==1 && gWaits==1 && !gKills && !gAlive && gReaped && gWrites>1);
-    assert(!strcmp(gOutput,"AGENTOS TEST SERVICE PIPE PID=0000000000000002 CHILD=0000000000000005 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"));
+    assert(runTestService()==0 && gSpawns==3 && gWaits==3 && !gKills && !gAlive && gReaped && gWrites>1);
+    assert(!strcmp(gOutput,
+        "AGENTOS TEST SERVICE PIPE PID=0000000000000002 CHILD=0000000000000005 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
+        "AGENTOS TEST SERVICE COW PID=0000000000000002 CHILD=0000000000000006 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
+        "AGENTOS TEST SERVICE DEMAND PID=0000000000000002 CHILD=0000000000000007 PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"));
+    reset();gFailStage=2;gWaitResult=42;
+    assert(runTestService()!=0 && gSpawns==2 && gWaits==2 && !gAlive && gReaped &&
+           strstr(gOutput,"AGENTOS TEST SERVICE PIPE ") && strstr(gOutput,"RESULT=PASS\r\n") &&
+           strstr(gOutput,"AGENTOS TEST SERVICE COW ") && strstr(gOutput,"PHASE=07 STATUS=000000000000002a") &&
+           strstr(gOutput,"RESULT=FAIL\r\n") && !strstr(gOutput,"AGENTOS TEST SERVICE DEMAND "));
+    reset();gFailStage=3;gWaitResult=270;
+    assert(runTestService()!=0 && gSpawns==3 && gWaits==3 &&
+           strstr(gOutput,"AGENTOS TEST SERVICE DEMAND ") && strstr(gOutput,"PHASE=07 STATUS=000000000000010e") &&
+           strstr(gOutput,"RESULT=FAIL\r\n"));
     reset();gScopeForkResult=-12;expectFail("PHASE=09 STATUS=fffffffffffffff4");
     assert(!gSpawns && !gScopeAlive);
     reset();gScopeWaitResult=7;expectFail("PHASE=09 STATUS=0000000000000007 COLLECTED=1");

@@ -274,8 +274,8 @@ def drive_managed_test(process,capture,serial,variant):
 
     def natural(offset):
         wait_session(process,capture,serial,
-            lambda data:managed.SUMMARY_EXIT.search(data[offset:]),
-            "actual managed pipe runner and service exit",45)
+            lambda data:managed.SUITE_EXIT.search(data[offset:]),
+            "actual managed pipe, COW, demand and service exit",80)
         for _ in range(managed.MAX_STATUS_QUERIES):
             reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
             if reply==managed.COMPLETE:
@@ -728,7 +728,7 @@ def boot(args):
     orphans.verify_absent(text)
     # Staged memory evidence belongs exclusively to the strict foreground
     # verifier below. Every other profile must lack it entirely.
-    if supervisor_image!="test":
+    if supervisor_image!="test" and managed_test!="test":
         cow.verify_absent(text)
         demand.verify_absent(text)
     migration.verify_boot(text, allow_foreground=supervisor_image=="test")
@@ -836,7 +836,10 @@ def boot(args):
         log=serial.read_bytes()
         # Exclude only the already strictly verified interval for the
         # independent distribution absence check. The raw log is preserved.
-        supervisor.verify_absent((log[:lo]+log[hi:]).decode("ascii"))
+        outside=(log[:lo]+log[hi:]).decode("ascii")
+        supervisor.verify_absent(outside)
+        cow.verify_absent(outside)
+        demand.verify_absent(outside)
         receipt["managed_test_image"]=managed_test
         receipt["managed_test_identity_sha256"]=evidence.sha256(root/"build/supervisor-staging/managed-test-identity.json")
         receipt["esp_after_efi_sha256"]=evidence.sha256(after)

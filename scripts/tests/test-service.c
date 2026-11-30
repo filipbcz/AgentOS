@@ -56,14 +56,22 @@ static void testCheckChildren(struct testResult *aResult) {
     }
 }
 
-static int testSummary(const struct testResult *aResult) {
-    char pLine[]="AGENTOS TEST SERVICE PIPE PID=0000000000000000 CHILD=0000000000000000 PHASE=00 STATUS=0000000000000000 COLLECTED=0 REAP=0000000000000000 DIRECT_EMPTY=0 CLEANUP=0000000000000000 RESULT=FAIL\r\n";
+static int clientSummary(const struct testResult *aResult,const char *aKind) {
+    char pLine[]="AGENTOS TEST SERVICE DEMAND PID=0000000000000000 CHILD=0000000000000000 PHASE=00 STATUS=0000000000000000 COLLECTED=0 REAP=0000000000000000 DIRECT_EMPTY=0 CLEANUP=0000000000000000 RESULT=FAIL\r\n";
+    const unsigned pStart=sizeof("AGENTOS TEST SERVICE ")-1;
+    unsigned pKindLength=0;
+    while (pKindLength<6 && aKind[pKindLength]) ++pKindLength;
+    if (!pKindLength || aKind[pKindLength]) return 3;
+    for (unsigned j=0;j<pKindLength;j++) pLine[pStart+j]=aKind[j];
+    for (unsigned j=pStart+6;j<sizeof(pLine);j++)
+        pLine[j-(6-pKindLength)]=pLine[j];
+    const unsigned pLength=sizeof(pLine)-1-(6-pKindLength);
     const unsigned long pValues[]={ (unsigned long)aResult->fPid,(unsigned long)aResult->fChild,
         aResult->fPhase,(unsigned long)aResult->fStatus,aResult->fCollected,
         (unsigned long)aResult->fReap,aResult->fDirectEmpty,(unsigned long)aResult->fCleanup };
     const unsigned pWidths[]={16,16,2,16,1,16,1,16};
     unsigned pField=0;
-    for (unsigned pIndex=0;pIndex<sizeof(pLine)-1 && pField<8;pIndex++) {
+    for (unsigned pIndex=0;pIndex<pLength && pField<8;pIndex++) {
         if (pLine[pIndex]!='=') continue;
         unsigned pWidth=pWidths[pField];
         format_hex(pLine+pIndex+1,pValues[pField++],pWidth);
@@ -72,11 +80,43 @@ static int testSummary(const struct testResult *aResult) {
     int pPass=aResult->fPhase==testComplete && aResult->fStatus==0 &&
         aResult->fCollected && aResult->fReap==0 && aResult->fDirectEmpty && !aResult->fCleanup;
     if (pPass) {
-        char *pEnd=pLine+sizeof(pLine)-1-6;
+        char *pEnd=pLine+pLength-6;
         pEnd[0]='P';pEnd[1]='A';pEnd[2]='S';pEnd[3]='S';
     }
-    if (pField!=8 || !writeAll(pLine,sizeof(pLine)-1)) return 3;
+    if (pField!=8 || !writeAll(pLine,pLength)) return 3;
     return pPass?0:1;
+}
+
+static int testSummary(const struct testResult *aResult) {
+    return clientSummary(aResult,"PIPE");
+}
+
+static int runClient(long aPid,const char *aKind,const char *aPath,
+                     unsigned aLength,long aUntil) {
+    struct testResult pResult={.fPid=aPid,.fDirectEmpty=1,.fPhase=testClock};
+    if (aUntil<0) {
+        pResult.fStatus=aUntil;
+        return clientSummary(&pResult,aKind);
+    }
+    pResult.fPhase=testSpawn;
+    long pStatus=os_call(SYS_SPAWN_FLAGS,(long)aPath,aLength,SPAWN_STDIO_ONLY);
+    if (pStatus<=0) {
+        pResult.fStatus=pStatus?pStatus:-5;
+        testCheckChildren(&pResult);
+        return clientSummary(&pResult,aKind);
+    }
+    pResult.fChild=pStatus;
+    pResult.fDirectEmpty=0;
+    pResult.fPhase=testWait;
+    pStatus=os_call(SYS_WAIT_CHILD_UNTIL,pResult.fChild,aUntil,0);
+    pResult.fStatus=pStatus;
+    if (pStatus<0) testCancel(&pResult);
+    else {
+        testCollect(&pResult,pStatus);
+        pResult.fPhase=pStatus?testClient:testComplete;
+    }
+    testCheckChildren(&pResult);
+    return clientSummary(&pResult,aKind);
 }
 
 /* Test-only native workload. The grandchild sleeps until a real shared-clock
@@ -181,24 +221,14 @@ int runTestService(void) {
     testCheckChildren(&pResult);
     if (pStatus!=0 || !pResult.fCollected || !pResult.fDirectEmpty || pResult.fCleanup)
         return testSummary(&pResult);
-    pResult=(struct testResult){.fPid=pResult.fPid,.fDirectEmpty=1,.fPhase=testSpawn};
-    static const char pPath[]="/pipe-runner";
-    pStatus=os_call(SYS_SPAWN_FLAGS,(long)pPath,sizeof(pPath)-1,SPAWN_STDIO_ONLY);
-    if (pStatus<=0) {
-        pResult.fStatus=pStatus?pStatus:-5;
-        testCheckChildren(&pResult);
-        return testSummary(&pResult);
-    }
-    pResult.fChild=pStatus;
-    pResult.fDirectEmpty=0;
-    pResult.fPhase=testWait;
-    pStatus=os_call(SYS_WAIT_CHILD_UNTIL,pResult.fChild,pUntil,0);
-    pResult.fStatus=pStatus;
-    if (pStatus<0) testCancel(&pResult);
-    else {
-        testCollect(&pResult,pStatus);
-        pResult.fPhase=pStatus?testClient:testComplete;
-    }
-    testCheckChildren(&pResult);
-    return testSummary(&pResult);
+    /* Sequential native programs with independent bounded wait budgets.
+     * A successful component does not mean the complete service succeeded.
+     * No later component starts after failure or incomplete collection. */
+    int pRc=runClient(pResult.fPid,"PIPE","/pipe-runner",sizeof("/pipe-runner")-1,pUntil);
+    if (pRc) return pRc;
+    pRc=runClient(pResult.fPid,"COW","/cow-runner",sizeof("/cow-runner")-1,
+                  testDeadline(clientBudgetMs));
+    if (pRc) return pRc;
+    return runClient(pResult.fPid,"DEMAND","/demand-runner",sizeof("/demand-runner")-1,
+                     testDeadline(clientBudgetMs));
 }
