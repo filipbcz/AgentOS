@@ -429,6 +429,7 @@ static void fragmentedManagerOutput(void) {
         assert(runServiceManager()==81 && count==1 && total_exits==1 && total_kills==1);
         assert(!memcmp(log_text,pExpected,sizeof(pBegin)-1+7));
         assert(!strcmp(log_text+sizeof(pBegin)-1+7,
+            "AGENTOS MANAGER ERROR ROOT=0000000000000064 OP=registry RESULT=ffffffffffffffff\r\n"
             "AGENTOS MANAGER SHUTD ROOT=0000000000000064 COUNT=00000003\r\n"
             "AGENTOS MANAGER ENDED ROOT=0000000000000064 COUNT=00000003\r\n"));
     }
@@ -568,8 +569,14 @@ static void normal_session(void) {
 static void failure_injection(void) {
     reset();failure_mode=1;
     assert(runServiceManager()==81 && !count && !total_kills);
+    assert(strstr(log_text,"OP=registry RESULT=ffffffffffffffff\r\n"));
     reset();clock_failure_at=2;
     assert(runServiceManager()==81 && total_kills==2); // both newly live services must be stopped
+    assert(strstr(log_text,"OP=wait-events RESULT=fffffffffffffffb\r\n"));
+    reset();owner_pid=100;
+    long previous=ticks+1;
+    assert(!refreshClock(&previous) && previous==ticks+1);
+    assert(strstr(log_text,"OP=clock-refresh RESULT="));
     reset();spoof_ready=1;
     assert(runServiceManager()==81 && registry[SVC_CORE].attempts==3 &&
            total_kills==3 && !registry[SVC_SHELL].pid);

@@ -83,14 +83,24 @@ static void batch(U pid,U epoch,U *work) {
             gScratch[i]=expectedByte(pid,epoch,*work,i);
     }
 }
+/* Failure-only evidence in the separate workload. READ=0 denotes the
+ * initial sample (no previous value); READ=1 denotes a subsequent sample.
+ * NOW is the unmodified signed syscall result represented as 64-bit hex.
+ * The original timing limits and rejection conditions are unchanged. */
+static int clockFailure(U pid,U epoch,U target,U deadline,U read,U previous,long result) {
+    (void)REPORT("CLOCK-FAIL","PID EPOCH TARGET LIMIT READ PREV NOW",
+                 pid,epoch,target,deadline,read,previous,(U)result);
+    return 0;
+}
 static int workUntil(U pid,U epoch,U *work,U target,U deadline,U *stamp) {
     long t=now();
-    if (t<0 || (U)t>deadline) return 0;
+    if (t<0 || (U)t>deadline) return clockFailure(pid,epoch,target,deadline,0,0,t);
     U previous=(U)t;
     while ((U)t<target) {
         batch(pid,epoch,work);
         t=now();
-        if (t<0 || (U)t<previous || (U)t>deadline) return 0;
+        if (t<0 || (U)t<previous || (U)t>deadline)
+            return clockFailure(pid,epoch,target,deadline,1,previous,t);
         previous=(U)t;
     }
     *stamp=(U)t;
@@ -173,12 +183,19 @@ static void worker(unsigned slot) {
     terminate(0);
 }
 
+/* STAGE=1: initial monotonic read; 2: wait result; 3: receive or
+ * peer/message validation. Preserve the exact mask, deadline and raw result. */
+static int receiveFailure(U mask,U deadline,U stage,long result,U fd) {
+    (void)REPORT("RECV-FAIL","PID MASK LIMIT STAGE RESULT FD",
+                 gRoot,mask,deadline,stage,(U)result,fd);
+    return 0;
+}
 static int receiveAny(U mask,U deadline,struct Incoming *input,unsigned *slot) {
     for (;;) {
         long t=now();
-        if (t<0 || (U)t>=deadline) return 0;
+        if (t<0 || (U)t>=deadline) return receiveFailure(mask,deadline,1,t,0);
         long events=os_call(SYS_WAIT_EVENTS_UNTIL,mask,deadline,0);
-        if (events<=0 || ((U)events&~mask)) return 0;
+        if (events<=0 || ((U)events&~mask)) return receiveFailure(mask,deadline,2,events,0);
         for (unsigned i=0;i<gWorkers;++i) {
             int fd=gChannels[i][0];
             if (!((U)events&(1UL<<fd))) continue;
@@ -186,7 +203,8 @@ static int receiveAny(U mask,U deadline,struct Incoming *input,unsigned *slot) {
             if (n==-11) continue;
             if (n!=(long)sizeof(input->body) || !peer(&input->peer,(U)gChildren[i]) ||
                 input->body.pid!=input->peer.pid || input->body.slot!=i ||
-                input->body.parent!=gRoot || input->body.cpus!=gCpus) return 0;
+                input->body.parent!=gRoot || input->body.cpus!=gCpus)
+                return receiveFailure(mask,deadline,3,n,(U)fd);
             *slot=i;
             return 1;
         }

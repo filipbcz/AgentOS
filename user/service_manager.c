@@ -3,7 +3,7 @@
 #include "service_config.h"
 #include "write_all.h"
 
-/* The original BSP PID 1 continues here after its one-time boot handoff.
+/* The original BSP PID 1 starts here with its initialized terminal.
  * It owns the three-entry service registry for its entire terminal session:
  * dependency-aware readiness, authenticated IPC control, monitored exits,
  * capped exponential restart with timer-backed waits and ordered shutdown.
@@ -99,6 +99,27 @@ static int manager_event(const char *action, unsigned id) {
     for (unsigned pIndex=0;pIndex<sizeof(pSuffix)-1;pIndex++)
         pLine[pPos++]=pSuffix[pIndex];
     return put(pLine,pPos);
+}
+
+/* Best-effort operational diagnosis of the failed operation. RESULT is
+ * its original return value in two's-complement hexadecimal. Logging
+ * does not retry the operation or alter its error handling. */
+static void manager_error(const char *operation,long result) {
+    const char prefix[]="AGENTOS MANAGER ERROR ROOT=";
+    const char middle[]=" OP=";
+    const char suffix[]=" RESULT=";
+    char line[128];
+    unsigned pos=0;
+    unsigned length=text_length(operation);
+    if (sizeof(prefix)-1+16+sizeof(middle)-1+length+sizeof(suffix)-1+16+2>sizeof(line)) return;
+    for (unsigned i=0;i<sizeof(prefix)-1;i++) line[pos++]=prefix[i];
+    format_hex(line+pos,(unsigned long)owner_pid,16);pos+=16;
+    for (unsigned i=0;i<sizeof(middle)-1;i++) line[pos++]=middle[i];
+    for (unsigned i=0;i<length;i++) line[pos++]=operation[i];
+    for (unsigned i=0;i<sizeof(suffix)-1;i++) line[pos++]=suffix[i];
+    format_hex(line+pos,(unsigned long)result,16);pos+=16;
+    line[pos++]='\r';line[pos++]='\n';
+    (void)put(line,pos);
 }
 
 static long clock_ms(void) { return os_call(SYS_MONOTONIC_MS,0,0,0); }
@@ -201,7 +222,10 @@ static long waitForChildExit(long aPid) {
  * begin after collection, with the same checked clock range as the loop. */
 static int refreshClock(long *aNow) {
     long pNow=clock_ms();
-    if (pNow<*aNow || (unsigned long)pNow>MAX_MS-READY_TIMEOUT_MS-200) return 0;
+    if (pNow<*aNow || (unsigned long)pNow>MAX_MS-READY_TIMEOUT_MS-200) {
+        manager_error("clock-refresh",pNow);
+        return 0;
+    }
     *aNow=pNow;
     return 1;
 }
@@ -746,22 +770,26 @@ int runServiceManager(void) {
     for (;;) {
         long now=clock_ms();
         if (now<0 || (unsigned long)now>MAX_MS-READY_TIMEOUT_MS-200)
-            { fatal_error=1;break; }
-        if (advance_registry(now)!=0) { fatal_error=1;break; }
-        if (!reap_unmanaged()) { fatal_error=1;break; }
+            { manager_error("clock",now);fatal_error=1;break; }
+        long result=advance_registry(now);
+        if (result!=0) { manager_error("registry",result);fatal_error=1;break; }
+        if (!reap_unmanaged()) { manager_error("reap",0);fatal_error=1;break; }
         if (shutdown_requested) break;
         if (!refreshClock(&now)) { fatal_error=1;break; }
-        if (check_control(now)!=0) { fatal_error=1;break; }
+        result=check_control(now);
+        if (result!=0) { manager_error("control",result);fatal_error=1;break; }
         if (shutdown_requested) break;
         if (!refreshClock(&now)) { fatal_error=1;break; }
         long next=event_deadline(now);
         long mask=event_mask();
-        if (next<0 || mask<0 || os_call(SYS_WAIT_EVENTS_UNTIL,mask,next,0)<0)
-            { fatal_error=1;break; }
+        if (next<0) { manager_error("deadline",next);fatal_error=1;break; }
+        if (mask<0) { manager_error("event-mask",mask);fatal_error=1;break; }
+        result=os_call(SYS_WAIT_EVENTS_UNTIL,mask,next,0);
+        if (result<0) { manager_error("wait-events",result);fatal_error=1;break; }
     }
     shell_active=0;
     if (!manager_phase("SHUTD")) fatal_error=1;
-    if (!stop_all()) fatal_error=1;
+    if (!stop_all()) { manager_error("shutdown",0);fatal_error=1; }
     if (!manager_phase("ENDED")) fatal_error=1;
     return fatal_error ? 81 : 0;
 }
