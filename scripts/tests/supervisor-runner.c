@@ -15,12 +15,16 @@ int runDemandPaging(void);
 int run_supervisor(void);
 #endif
 enum { maxPool=8, maxRounds=4, budgetMs=15000, workMs=100,
-       runReserveMs=3000, skipStatus=75, movedStatus=76 };
+       runReserveMs=3000, skipStatus=75, movedStatus=76, epochUncertainStatus=84 };
 enum { workCommand=1, runCommand=2, stopCommand=3, peerCommand=4, peerStop=5, peerIterations=2000000 };
 struct Sample { unsigned long stats[8], ms; };
 struct Command { unsigned long kind, round, apic; };
+/* Only an SMP RUN has this extra, authenticated peer-start migration epoch. */
+struct EpochCommand { struct Command command; unsigned long epoch; };
+static const unsigned long noEpoch=~0UL;
 struct Report { unsigned long round, slot; struct Sample sample; };
 struct IncomingCommand { struct ipc_peer peer; struct Command body; };
+struct IncomingEpochCommand { struct ipc_peer peer; struct EpochCommand body; };
 struct IncomingReport { struct ipc_peer peer; struct Report body; };
 struct PeerReport { struct Report report; unsigned long work; };
 struct IncomingPeer { struct ipc_peer peer; struct PeerReport body; };
@@ -30,6 +34,7 @@ static unsigned long gRoot, gCpus;
 static unsigned gCount, gCovered;
 static unsigned long gApics[maxPool];
 _Static_assert(sizeof(struct Sample)==72,"scheduler sample layout");
+_Static_assert(sizeof(struct Command)==24 && sizeof(struct EpochCommand)==32,"test IPC command layouts");
 
 static long now(void) { return os_call(SYS_MONOTONIC_MS,0,0,0); }
 static int sample(struct Sample *s) {
@@ -137,9 +142,9 @@ static int probeAbort(const struct Sample *entry,unsigned reason,unsigned polls,
     (void)record("WAIT_ABORT",names,v,7);
     return 0;
 }
-static int postReadyCommand(int fd,unsigned round,struct Command *c) {
+static int postReadyCommand(int fd,unsigned round,struct Command *c,unsigned long *epoch) {
     struct Sample entry,wake,received;
-    struct IncomingCommand in;
+    struct IncomingEpochCommand in;
     long events=0,n=-11;
     unsigned polls=0;
     if (!sample(&entry) || entry.stats[7]!=gRoot || fd<0 || fd>=32) return 0;
@@ -152,23 +157,39 @@ static int postReadyCommand(int fd,unsigned round,struct Command *c) {
     }
     if (n==-11) return probeAbort(&entry,4,polls,n);
     if (!sample(&wake)) return probeAbort(&entry,2,polls,n);
-    if (n!=sizeof(in.body) || in.peer.pid!=gRoot || in.body.round!=round ||
-        (in.body.kind!=peerCommand && in.body.kind!=runCommand && in.body.kind!=stopCommand))
+    if (n<(long)sizeof(struct Command) || in.peer.pid!=gRoot || in.body.command.round!=round ||
+        (in.body.command.kind!=peerCommand && in.body.command.kind!=runCommand &&
+         in.body.command.kind!=stopCommand)) return probeAbort(&entry,5,polls,n);
+    int paired=gCpus==2 && in.body.command.kind==runCommand;
+    if (n!=(long)(paired?sizeof(struct EpochCommand):sizeof(struct Command)))
         return probeAbort(&entry,5,polls,n);
     if (!sample(&received)) return probeAbort(&entry,6,polls,n);
+    if (paired && in.body.epoch>received.stats[4]) return probeAbort(&entry,5,polls,n);
     const char *const names[]={" PID="," MODE="," KIND="," POLLS="," EVENTS="," BYTES="};
-    const unsigned long v[]={received.stats[6],2,in.body.kind,polls,(unsigned long)events,(unsigned long)n};
+    const unsigned long v[]={received.stats[6],2,in.body.command.kind,polls,(unsigned long)events,(unsigned long)n};
     if (!snapshot("WAIT_ENTER",&entry) || !snapshot("WAIT_RETURN",&wake) ||
         !snapshot("WAIT_RECEIVED",&received) || !record("WAIT_RESULT",names,v,6)) return 0;
-    *c=in.body;
+    *epoch=paired?in.body.epoch:noEpoch;
+    if (paired) {
+        const char *const pNames[]={" ROOT="," ROUND="," PID="," TOTAL="};
+        const unsigned long pValues[]={gRoot,round,received.stats[6],*epoch};
+        if (!record("WAIT_EPOCH",pNames,pValues,4)) return 0;
+    }
+    *c=in.body.command;
     return 1;
 }
-static int postReadySend(unsigned slot,unsigned round,unsigned kind,unsigned long apic) {
+static int postReadySend(unsigned slot,unsigned round,unsigned kind,unsigned long apic,unsigned long epoch) {
     struct Sample s;
-    if (!sample(&s) || s.stats[6]!=gRoot) return 0;
+    int paired=gCpus==2 && kind==runCommand;
+    if (!sample(&s) || s.stats[6]!=gRoot || (paired?(epoch>s.stats[4]):(epoch!=noEpoch))) return 0;
     const char *const names[]={" ROOT="," ROUND="," TARGET="," KIND="," APIC="," MS="," TOTAL="};
     const unsigned long v[]={gRoot,round,(unsigned long)gPids[slot],kind,s.stats[1],s.ms,s.stats[4]};
-    return record("WAIT_SEND",names,v,7) && command(slot,round,kind,apic);
+    if (!record("WAIT_SEND",names,v,7)) return 0;
+    if (paired) {
+        const struct EpochCommand pCommand={{kind,round,apic},epoch};
+        return send(gChannels[slot][0],&pCommand,sizeof(pCommand));
+    }
+    return command(slot,round,kind,apic);
 }
 
 
@@ -239,10 +260,11 @@ static int worker(unsigned slot,unsigned round) {
     for (unsigned i=0;i<gCount;++i)
         if (!closeFd(&gChannels[i][0]) || (i!=slot && !closeFd(&gChannels[i][1]))) return 70;
     int fd=gChannels[slot][1]; struct Command c;
+    unsigned long epoch=noEpoch;
     struct Report report={.round=round,.slot=slot};
     if (!receiveCommand(fd,round,&c) || c.kind!=workCommand || !placementWork() ||
         !sample(&report.sample) || report.sample.stats[7]!=gRoot ||
-        !send(fd,&report,sizeof(report)) || !postReadyCommand(fd,round,&c) ||
+        !send(fd,&report,sizeof(report)) || !postReadyCommand(fd,round,&c,&epoch) ||
         os_call(SYS_CHILD_AFTER,0,0,0)!=-10) return 71;
     if (c.kind==peerCommand) return peerWork(fd,slot,round,c.apic);
     if (!closeFd(&gChannels[slot][1])) return 71;
@@ -265,13 +287,20 @@ static int worker(unsigned slot,unsigned round) {
 #else
     int result=run_supervisor();
 #endif
-    if (result) return result;
+    // Reserve the extra status exclusively for a successful local workload.
+    if (result) return result==epochUncertainStatus?69:result;
     if (os_call(SYS_CHILD_AFTER,0,0,0)!=-10 || !sample(&after) || after.stats[7]!=gRoot ||
         after.stats[6]!=before.stats[6] || !snapshot("ENDED",&after)) return 68;
     /* Spawn is local to the owning queue. No published migration anywhere
      * in this complete bracket implies locality of every direct child too. */
-    return after.stats[1]==before.stats[1] && after.stats[3]==before.stats[3] &&
-        after.stats[4]==before.stats[4] ? 0 : movedStatus;
+    if (after.stats[1]!=before.stats[1] || after.stats[3]!=before.stats[3] ||
+        after.stats[4]!=before.stats[4]) return movedStatus;
+    /* A complete unchanged global epoch from authenticated PEER_BEGIN
+     * through our ENDED excludes any movement of the live peer on 2 CPUs.
+     * If the epoch changed before BEGIN, only a later full stationary
+     * peer bracket can prove the same property. Never credit a migrated
+     * candidate or a nonzero functional workload result. */
+    return gCpus==2 && epoch!=before.stats[4]?epochUncertainStatus:0;
 }
 static int covered(unsigned long apic) {
     for (unsigned i=0;i<gCovered;++i) if (gApics[i]==apic) return 1;
@@ -292,10 +321,10 @@ static long collect(unsigned slot) {
     gPids[slot]=0;
     return closeFd(&gChannels[slot][0]) && reaped(pid,status) ? status : -1;
 }
-static long selectAndCollect(unsigned slot,unsigned round,unsigned long apic,int run) {
+static long selectAndCollect(unsigned slot,unsigned round,unsigned long apic,int run,unsigned long epoch) {
     long ms=now();
     if (ms<0 || ms>gDeadline-(run?runReserveMs:0) ||
-        !selectCandidate(gPids[slot],apic,run) || !postReadySend(slot,round,run?runCommand:stopCommand,apic)) return -1;
+        !selectCandidate(gPids[slot],apic,run) || !postReadySend(slot,round,run?runCommand:stopCommand,apic,epoch)) return -1;
     return collect(slot);
 }
 static int readPeer(unsigned slot,unsigned round,struct PeerReport *report,const char *kind) {
@@ -338,7 +367,7 @@ static int runPair(unsigned peer,unsigned round,const struct Sample ready[]) {
      * Actual locality is based solely on the live start/end snapshots. */
     unsigned long token=ready[peer].stats[1];
     struct PeerReport before,after;
-    if (!activatePeer(gPids[peer],round) || !postReadySend(peer,round,peerCommand,token) ||
+    if (!activatePeer(gPids[peer],round) || !postReadySend(peer,round,peerCommand,token,noEpoch) ||
         !readPeer(peer,round,&before,"PEER_BEGIN") || before.work!=0 ||
         !advances(&ready[peer],&before.report.sample)) return 0;
     unsigned long peerApic=before.report.sample.stats[1];
@@ -349,15 +378,17 @@ static int runPair(unsigned peer,unsigned round,const struct Sample ready[]) {
         apic=ready[slot].stats[1];
         if (!pairRecord(gPids[slot],gPids[peer])) return 0;
         /* worker() rechecks its actual APIC immediately before BEGIN. */
-        status=selectAndCollect(slot,round,apic,1);
-        if (status!=0 && status!=skipStatus && status!=movedStatus) return 0;
+        status=selectAndCollect(slot,round,apic,1,before.report.sample.stats[4]);
+        if (status!=0 && status!=skipStatus && status!=movedStatus && status!=epochUncertainStatus) return 0;
     } else if (!unpaired(gPids[peer])) return 0;
     if (!command(peer,round,peerStop,token) || !readPeer(peer,round,&after,"PEER_END") ||
         !command(peer,round,stopCommand,token) || collect(peer)!=0) return 0;
     if (after.work==0 || after.work>peerIterations ||
         !advances(&before.report.sample,&after.report.sample)) return 0;
-    if (slot<gCount && status==0 && after.report.sample.stats[1]==peerApic &&
-        after.report.sample.stats[3]==before.report.sample.stats[3]) gApics[gCovered++]=apic;
+    int stationary=after.report.sample.stats[1]==peerApic &&
+                   after.report.sample.stats[3]==before.report.sample.stats[3];
+    if (slot<gCount && (status==0 || (status==epochUncertainStatus && stationary)))
+        gApics[gCovered++]=apic;
     return 1;
 }
 static int runWave(unsigned round) {
@@ -391,12 +422,12 @@ static int runWave(unsigned round) {
             if (!runPair(peer,round,ready)) return 0;
         }
         for (unsigned i=0;i<gCount;++i)
-            if (gPids[i]>0 && selectAndCollect(i,round,ready[i].stats[1],0)!=0) return 0;
+            if (gPids[i]>0 && selectAndCollect(i,round,ready[i].stats[1],0,noEpoch)!=0) return 0;
     } else {
         for (unsigned i=0;i<gCount;++i) {
             unsigned long apic=ready[i].stats[1];
             int run=!covered(apic) && gCovered<gCpus;
-            long status=selectAndCollect(i,round,apic,run);
+            long status=selectAndCollect(i,round,apic,run,noEpoch);
             if (status<0) return 0;
             if (run && status==0) gApics[gCovered++]=apic;
             else if ((!run && status!=0) || (run && status!=skipStatus && status!=movedStatus)) return 0;

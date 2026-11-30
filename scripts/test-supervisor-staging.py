@@ -563,7 +563,7 @@ def fault_phase(pid,child,cpu,cpus,total,ms):
 
 def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=False,
                           peer_moving=False,peer_missed=False,peer_unpaired=False,pipe=False,probe="runnable",
-                          memory=None,ipc=False,fault=False,ipc_initial=7):
+                          memory=None,ipc=False,fault=False,ipc_initial=7,epoch=False,epoch_gap=False):
     """Synthetic evidence, not a guest execution or signature proof."""
     cpus=len(apics)
     count=1 if cpus==1 else 2*cpus
@@ -601,7 +601,7 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
             exit_line(pid,status,0x500000+candidates.index(pid)*4096)
             note("REAP",ROOT=runner,PID=pid,STATUS=status)
             remaining.remove(pid)
-        def wait_trace(pid,kind,cpu,moves=0):
+        def wait_trace(pid,kind,cpu,moves=0,peer_epoch=None):
             if probe is None:
                 return
             prior_total=total-moves
@@ -611,13 +611,18 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
             snap("WAIT_RETURN",pid,runner,cpu,ms,moves)
             snap("WAIT_RECEIVED",pid,runner,cpu,ms,moves)
             note("WAIT_RESULT",PID=pid,MODE=1 if probe=="blocked" else 2,KIND=kind,
-                 POLLS=0 if probe=="blocked" else 3,EVENTS=4 if probe=="blocked" else 0,BYTES=24)
-        def attempt(pid,run,first):
+                 POLLS=0 if probe=="blocked" else 3,EVENTS=4 if probe=="blocked" else 0,
+                 BYTES=32 if peer_epoch is not None else 24)
+            if peer_epoch is not None:
+                note("WAIT_EPOCH",ROOT=runner,ROUND=rnd,PID=pid,TOTAL=peer_epoch)
+        def attempt(pid,run,first,peer_epoch=None):
             nonlocal ms,total,next_pid
             cpu=placement[pid]
             note("SELECT",ROOT=runner,PID=pid,APIC=cpu,RUN=int(run))
-            wait_trace(pid,2 if run else 3,cpu)
-            status=0
+            if peer_epoch is not None and first and epoch_gap:
+                total+=1
+            wait_trace(pid,2 if run else 3,cpu,peer_epoch=peer_epoch)
+            status=84 if peer_epoch is not None and peer_epoch!=total else 0
             if run and first and skipping:
                 total+=1
                 snap("SKIP",pid,runner,next(a for a in apics if a!=cpu),ms,1)
@@ -695,7 +700,7 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
                     note("UNPAIRED",ROOT=runner,PEER=peer)
                 else:
                     note("PAIR",ROOT=runner,PID=pid,PEER=peer)
-                    status=attempt(pid,True,first)
+                    status=attempt(pid,True,first,total if epoch else None)
                 if first and peer_moving:
                     total+=1
                     moves+=1
@@ -703,7 +708,8 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
                 snap("PEER_END",peer,runner,peer_cpu,ms,moves,200)
                 collect(peer,0)
                 ms+=10
-                if pid is not None and status==0 and not (first and peer_moving):
+                if pid is not None and (status in (0,84) and not (first and peer_moving) or
+                                        epoch and status==0):
                     covered.add(placement[pid])
             for pid in remaining.copy():
                 attempt(pid,False,False)
@@ -810,7 +816,7 @@ def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False,autonomou
 class RuntimeTests(unittest.TestCase):
     def managed_fixture(self, service=19, runner=20, apics=(7,), *,
                         initially_completed=False, command="start", polls=1,
-                        scope=False, already_started=False,suite=False):
+                        scope=False, already_started=False,suite=False,epoch=False):
         # Independent synthetic records only; not a QEMU run. Do not use
         # managed's expected-byte helpers to generate the fixture.
         initial=(b"test: completed (attempts=1, last-result=0)\r\n"
@@ -821,7 +827,8 @@ class RuntimeTests(unittest.TestCase):
                b"core: running (attempts=1)\r\n"
                b"test: starting (attempts=1)\r\n"
                b"shell: running (attempts=1)\r\nagentos> ")
-        foreground=supervisor_transcript(shell=service,runner=runner,apics=apics,pipe=True)
+        foreground=supervisor_transcript(shell=service,runner=runner,apics=apics,pipe=True,
+                                        epoch=epoch,peer_moving=epoch)
         echo=b"run /pipe-runner\r\n"
         reply=b"exit status 0\r\nagentos> "
         self.assertTrue(foreground.startswith(echo) and foreground.endswith(reply))
@@ -842,7 +849,7 @@ class RuntimeTests(unittest.TestCase):
                 current=runner+20*index
                 records=supervisor_transcript(shell=service,runner=current,apics=apics,
                      memory=kind if kind in ("cow","demand") else None,ipc=kind=="ipc",
-                     ipc_initial=6,fault=kind=="fault")
+                     ipc_initial=6,fault=kind=="fault",epoch=epoch,peer_moving=epoch)
                 # The historical memory fixtures use CR3=0x400000 for
                 # their reaped descendants. In this managed session that
                 # is the still-live PID1 root, so use a disjoint synthetic
@@ -1792,6 +1799,90 @@ class RuntimeTests(unittest.TestCase):
                 self.verify(bad,apics=(7,19))
         with self.assertRaises(session.VerificationError):
             self.verify(data,apics=(7,23))
+
+    def test_managed_oom_suite_accepts_only_authenticated_epoch_or_stationary_peer(self):
+        layout=load("test-verify-oom-workload.py").LAYOUT
+        raw=self.managed_fixture(service=19,runner=22,apics=(7,13),scope=True,suite="oom-v7",epoch=True)
+        def check(data):
+            return managed.verify_natural(data,9,0x300000,{1,2,9},(7,13),
+                         manager_cr3=0x400000,scope=True,suite="oom-v7",oom_layout=layout)
+        consumed,proof,pids=check(raw)
+        self.assertEqual(consumed,len(raw))
+        self.assertEqual(proof["workloads"]["oom"]["status"],270)
+        self.assertEqual(proof["workloads"]["adopt"]["covered_apics"],[7,13])
+        for kind in ("pipe","cow","demand","ipc","fault","sup"):
+            w=proof["workloads"][kind]
+            self.assertEqual(w["covered_apics"],[7,13])
+            self.assertEqual(w["rejected"],[])
+            self.assertTrue(w["intervals"][0]["peer"]["epoch_proven_through_ended"])
+            self.assertFalse(w["intervals"][0]["peer"]["stationary_through_stop"])
+        self.assertIn(proof["service_pid"],pids)
+        with self.assertRaises(managed.VerificationError):
+            check(raw.replace(b"AGENTOS TEST WAIT_EPOCH ",b"AGENTOS TEST LOST_EPOCH ",1))
+
+    def test_authenticated_epoch_excludes_only_movement_after_work(self):
+        for options in ({},{"pipe":True},{"memory":"cow"},{"memory":"demand"},{"ipc":True},{"fault":True}):
+            def check(raw):
+                return session.supervisor_prefix(raw,9,0x300000,{1,2,9},"test",{7,19},**options)
+            raw=supervisor_transcript(apics=(7,19),peer_moving=True,epoch=True,**options)
+            end,proof,pids=check(raw)
+            self.assertEqual(end,len(raw))
+            self.assertEqual(proof["covered_apics"],[7,19])
+            self.assertEqual(proof["rejected"],[])
+            self.assertEqual(proof["rounds"],1)
+            first=proof["intervals"][0]
+            self.assertTrue(first["peer"]["epoch_proven_through_ended"])
+            self.assertFalse(first["peer"]["stationary_through_stop"])
+            self.assertEqual(first["peer_epoch"],first["before"]["total"])
+            self.assertGreater(first["peer"]["after"]["total"],first["after"]["total"])
+            self.assertIn(first["peer"]["pid"],pids)
+            # A changed epoch before BEGIN plus a moved peer cannot prove
+            # concurrent locality. Collect the failed witness and cover the
+            # missing CPU with a different genuine interval.
+            ambiguous=supervisor_transcript(apics=(7,19),peer_moving=True,epoch=True,epoch_gap=True,**options)
+            _,proof,_=check(ambiguous)
+            self.assertEqual(proof["covered_apics"],[7,19])
+            self.assertEqual(len(proof["rejected"]),1)
+            self.assertEqual(proof["rejected"][0]["reason"],"peer-migration")
+            self.assertFalse(proof["rejected"][0]["peer"]["epoch_proven_through_ended"])
+            # A gap alone still permits the older stronger stationary
+            # peer evidence, and a move during the candidate never passes.
+            stationary=supervisor_transcript(apics=(7,19),epoch=True,epoch_gap=True,**options)
+            _,proof,_=check(stationary)
+            self.assertEqual(proof["rejected"],[])
+            self.assertFalse(proof["intervals"][0]["peer"]["epoch_proven_through_ended"])
+            self.assertTrue(proof["intervals"][0]["peer"]["stationary_through_stop"])
+            uncertain_exit=next(l for l in ambiguous.splitlines(keepends=True)
+                                if l.startswith(b"AGENTOS USER EXIT ") and
+                                b"STATUS=0000000000000054" in l)
+            with self.assertRaises(session.VerificationError):
+                check(ambiguous.replace(uncertain_exit,uncertain_exit.replace(
+                      b"STATUS=0000000000000054",b"STATUS=0000000000000000"),1))
+            if not options:
+                _,proof,_=check(supervisor_transcript(apics=(7,19),moving=True,epoch=True))
+                self.assertEqual(proof["rejected"][0]["reason"],"migration")
+            marker=next(l for l in raw.splitlines(keepends=True) if l.startswith(b"AGENTOS TEST WAIT_EPOCH "))
+            result=next(l for l in raw.splitlines(keepends=True) if l.startswith(b"AGENTOS TEST WAIT_RESULT ") and
+                        b"BYTES=0000000000000020" in l)
+            changed=[
+                raw.replace(marker,b"",1),
+                raw.replace(marker,marker+marker,1),
+                raw.replace(marker,re.sub(rb"TOTAL=[0-9a-f]{16}",b"TOTAL=0000000000000000",marker),1),
+                raw.replace(marker,marker.replace(b"ROUND=0000000000000001",b"ROUND=0000000000000002"),1),
+                raw.replace(marker,re.sub(rb"PID=[0-9a-f]{16}",b"PID=0000000000000001",marker),1),
+                raw.replace(result,result.replace(b"BYTES=0000000000000020",b"BYTES=0000000000000018"),1),
+                raw.replace(marker,b"",1).replace(result,result.replace(b"BYTES=0000000000000020",
+                                                                        b"BYTES=0000000000000018"),1),
+            ]
+            for bad in changed:
+                self.assertNotEqual(bad,raw)
+                with self.assertRaises(session.VerificationError):
+                    check(bad)
+        # The historical 24-byte command still requires the full
+        # stationary peer interval; it cannot use the new epoch proof.
+        _,proof,_=session.supervisor_prefix(supervisor_transcript(apics=(7,19),peer_moving=True),
+                                             9,0x300000,{1,2,9},"test",{7,19})
+        self.assertEqual(len(proof["rejected"]),1)
 
     def test_peer_identity_work_time_stop_and_replay(self):
         import re

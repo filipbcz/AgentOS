@@ -125,7 +125,7 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
             remaining.remove(pid)
             return root
 
-        def wait_transition(pid,kind):
+        def wait_transition(pid,kind,peer_epoch=None):
             nonlocal floor_ms,floor_total
             root,number,target,op,cpu,send_ms,send_total=fields(
                 "WAIT_SEND",("ROOT","ROUND","TARGET","KIND","APIC","MS","TOTAL"))
@@ -141,21 +141,30 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
                     "Missing or regressed wait transition")
             actual,mode,op,polls,events,size=fields(
                 "WAIT_RESULT",("PID","MODE","KIND","POLLS","EVENTS","BYTES"))
-            require((actual,op,size)==(pid,kind,24) and
+            require((actual,op)==(pid,kind) and
+                    (size==24 or (size==32 and len(apics)==2 and kind==2 and peer_epoch is not None)) and
                     mode==2 and 0<polls<=2000000 and events==0,
                     "Invalid wait method, authentication or iteration evidence")
-            waits.append({"round":rnd,"pid":pid,"kind":kind,"send_ms":send_ms,"send_total":send_total,
-                          "entry":entry,"return":wake,"received":received,"polls":polls})
+            transition={"round":rnd,"pid":pid,"kind":kind,"send_ms":send_ms,"send_total":send_total,
+                        "entry":entry,"return":wake,"received":received,"polls":polls}
+            epoch=None
+            if size==32:
+                root,number,target,epoch=fields("WAIT_EPOCH",("ROOT","ROUND","PID","TOTAL"))
+                require((root,number,target,epoch)==(runner,rnd,pid,peer_epoch) and
+                        epoch<=send_total<=received["total"],
+                        "Missing, foreign or stale authenticated peer migration epoch")
+                transition["peer_epoch"]=epoch
+            waits.append(transition)
             floor_ms,floor_total=received["ms"],received["total"]
-            return received
+            return received,epoch
 
-        def attempt(pid,run):
+        def attempt(pid,run,peer_epoch=None):
             nonlocal floor_ms,floor_total
             placement=placements[pid]
             cpu=placement["apic"]
             require(fields("SELECT",("ROOT","PID","APIC","RUN"))==(runner,pid,cpu,int(run)),
                     "Duplicate CPU selection or incorrect candidate command")
-            live=wait_transition(pid,2 if run else 3)
+            live,epoch=wait_transition(pid,2 if run else 3,peer_epoch)
             status=0
             roots=[]
             outcome=None
@@ -207,7 +216,7 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
                     require(progresses(before,after) and after["ms"]<=deadline and
                             after["ms"]-before["ms"]>=outcome["duration_ms"],"Incomplete or regressed supervisor bracket")
                     local=all(before[k]==after[k] for k in ("apic","moves","total"))
-                    status=0 if local else 76
+                    status=(84 if epoch is not None and before["total"]!=epoch else 0) if local else 76
                     if pipe is not None:
                         pipe.verify_bracket(outcome,before,after,apics,local,require)
                     elif ipc is not None:
@@ -219,6 +228,8 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
                     outcome.update({"pid":pid,"apic":cpu,"before":before,"after":after})
                     if not local:
                         outcome["reason"]="migration"
+                    if epoch is not None:
+                        outcome["peer_epoch"]=epoch
                     floor_ms,floor_total=after["ms"],after["total"]
             root=collect(pid,status,roots)
             if fault is not None and outcome is not None:
@@ -244,7 +255,7 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
                     break
                 require(fields("PEER_ACTIVATE",("ROOT","ROUND","PEER"))==(runner,rnd,peer),
                         "Wrong or replayed peer activation")
-                live=wait_transition(peer,4)
+                live,_=wait_transition(peer,4)
                 before=snap("PEER_BEGIN")
                 require(progresses(placements[peer],before) and progresses(live,before) and
                         before["work"]==0 and
@@ -263,7 +274,7 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
                     cpu=placements[pid]["apic"]
                     require(fields("PAIR",("ROOT","PID","PEER"))==(runner,pid,peer),
                             "Wrong or replayed partner after live peer snapshot")
-                    status,outcome,root=attempt(pid,True)
+                    status,outcome,root=attempt(pid,True,before["total"])
                 after=snap("PEER_END")
                 require(progresses(before,after) and 0<after["work"]<=2000000 and
                         floor_ms<=after["ms"]<=deadline and after["total"]>=floor_total,
@@ -282,10 +293,22 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
                             before["total"]<=outcome["before"]["total"]<=outcome["after"]["total"]<=after["total"],
                             "Peer does not bracket the full supervisor interval")
                 stationary=after["apic"]==peer_cpu and after["moves"]==before["moves"]
-                if status==0 and stationary:
+                # The original 24-byte RUN remains strict: it requires a
+                # stationary peer through the post-collection stop. For an
+                # authenticated 32-byte RUN, the unchanged published epoch
+                # across PEER_BEGIN, BEGIN and ENDED independently excludes
+                # any migration while the opposite-CPU peer is runnable.
+                # A later move is not a failure of the completed interval.
+                epoch_proven=(status==0 and "peer_epoch" in outcome and
+                              outcome["peer_epoch"]==before["total"]==
+                              outcome["before"]["total"]==outcome["after"]["total"])
+                if "peer_epoch" in outcome:
+                    peer_proof["stationary_through_stop"]=stationary
+                    peer_proof["epoch_proven_through_ended"]=epoch_proven
+                if status in (0,84) and (stationary or epoch_proven):
                     accept(cpu,outcome)
                 else:
-                    if status==0:
+                    if status in (0,84):
                         outcome["reason"]="peer-migration"
                     rejected.append(outcome)
             for pid in remaining.copy():
