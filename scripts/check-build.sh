@@ -268,7 +268,7 @@ printf 'Compiling and linking the kernel with %s and %s\n' "$pRustc" "$pCc"
 "$pOut/kernel-elf-tests" "$pOut/kernel-xhci.elf"
 "$pPython" "$pRoot/scripts/verify-trap-return.py" "$pOut/kernel-xhci.elf"
 
-for pApp in init shell manager svc_alive; do
+for pApp in init shell svc_alive; do
     printf 'Compiling and linking user program %s\n' "$pApp"
     pEntry="$pApp"
     if [[ "$pApp" == svc_alive ]]; then pEntry=svc_worker; fi
@@ -277,7 +277,6 @@ for pApp in init shell manager svc_alive; do
     case "$pApp" in
         init) pSources=(service_manager);;
         shell) pSources=(shell service_client);;
-        manager) pSources=(service_manager);;
         svc_alive) pSources=(svc_worker);;
         *) pSources=();;
     esac

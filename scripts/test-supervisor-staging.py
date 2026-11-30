@@ -188,23 +188,52 @@ class ImageTests(unittest.TestCase):
         entries=[*ordinary,*additions]
         kwargs={"contract":images.STAGED_FIXTURES,"flaky_worker":extras[0][1],
                 "service_config":images.FLAKY_CONFIG,"runtime_fixtures":fixtures}
-        self.assertEqual(set(images.verify_distribution(control,contract=images.CURRENT_ARCHIVE)),
+        self.assertEqual(set(images.verify_distribution(control,contract=images.STAGED_FIXTURES)),
                          {n for n,_ in ordinary})
         self.assertEqual(set(self.check(control,archive(entries),**kwargs)),{n for n,_ in ordinary})
-        images.verify_archive_contract({"initramfs_contract":images.STAGED_FIXTURES},images.CURRENT_ARCHIVE)
+        images.verify_archive_contract({"initramfs_contract":images.STAGED_FIXTURES},images.STAGED_FIXTURES)
         for name,payload in fixtures.items():
             with self.assertRaises(images.VerificationError):
-                images.verify_distribution(archive([*ordinary,(name,payload)]),contract=images.CURRENT_ARCHIVE)
+                images.verify_distribution(archive([*ordinary,(name,payload)]),contract=images.STAGED_FIXTURES)
             with self.assertRaises(images.VerificationError):
                 self.check(control,archive([entry for entry in entries if entry[0]!=name]),**kwargs)
             with self.assertRaises(images.VerificationError):
                 self.check(control,archive([(n,b"wrong" if n==name else v) for n,v in entries]),**kwargs)
         with self.assertRaises(images.VerificationError):
-            images.verify_archive_contract({"initramfs_contract":images.OPTIONAL_SERVICE},images.CURRENT_ARCHIVE)
+            images.verify_archive_contract({"initramfs_contract":images.OPTIONAL_SERVICE},images.STAGED_FIXTURES)
         with self.assertRaises(images.VerificationError):
-            images.verify_distribution(archive(old),contract=images.CURRENT_ARCHIVE)
+            images.verify_distribution(archive(old),contract=images.STAGED_FIXTURES)
         with self.assertRaises(images.VerificationError):
             images.verify_distribution(control,contract=images.OPTIONAL_SERVICE)
+
+    def test_single_manager_archive_excludes_duplicate_entry_in_all_variants(self):
+        old=[entry for entry in self.entries[:-1] if entry[0] not in
+             ("orphan_parent",images.FLAKY_ELF,*images.RUNTIME_FIXTURES)]
+        ordinary=[entry for entry in old if entry[0]!="manager"]
+        fixtures={n:v for n,v in self.entries if n in images.RUNTIME_FIXTURES}
+        additions=[self.entries[-1],*self.additions,
+                   (images.FLAKY_ELF,b"separately linked failure fixture"),
+                   (images.FLAKY_MANIFEST,images.FLAKY_CONFIG),*fixtures.items()]
+        contract=images.CURRENT_ARCHIVE
+        self.assertEqual(contract,images.SINGLE_MANAGER)
+        control=archive(ordinary)
+        kwargs={"contract":contract,"flaky_worker":b"separately linked failure fixture",
+                "service_config":images.FLAKY_CONFIG,"runtime_fixtures":fixtures}
+        self.assertEqual(set(images.verify_distribution(control,contract=contract)),
+                         {"stage","init","shell","svc_alive","data"})
+        self.assertEqual(set(self.check(control,archive([*ordinary,*additions]),**kwargs)),
+                         {n for n,_ in ordinary})
+        images.verify_archive_contract({"initramfs_contract":contract},contract)
+        with self.assertRaises(images.VerificationError):
+            images.verify_archive_contract({"initramfs_contract":images.STAGED_FIXTURES},contract)
+        with self.assertRaises(images.VerificationError):
+            images.verify_distribution(archive(old),contract=contract)
+        with self.assertRaises(images.VerificationError):
+            images.verify_distribution(control,contract=images.STAGED_FIXTURES)
+        with self.assertRaises(images.VerificationError):
+            self.check(control,archive([*old,*additions]),**kwargs)
+        with self.assertRaises(images.VerificationError):
+            self.check(control,archive([entry for entry in [*ordinary,*additions] if entry[0]!="init"]),**kwargs)
 
     def test_managed_pipe_service_is_a_distinct_minimal_archive(self):
         ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
@@ -353,10 +382,10 @@ class ImageTests(unittest.TestCase):
                 ipc_runner=self.ipc_runner,ipc_service=self.ipc_service,
                 fault_runner=self.fault_runner,fault_probe=self.fault_probe,supervisor_runner=self.runner,
                 migration_runner=self.migration_runner,
-                adoption_runner=self.adoption_runner if contract in (images.MANAGED_ADOPTION,images.MANAGED_OOM,images.MANAGED_TEST) else None,
-                oom_runner=self.oom_runner if contract in (images.MANAGED_OOM,images.MANAGED_TEST) else None,
-                oom_pressure=self.oom_pressure if contract in (images.MANAGED_OOM,images.MANAGED_TEST) else None,
-                oom_survivor=self.oom_survivor if contract in (images.MANAGED_OOM,images.MANAGED_TEST) else None,
+                adoption_runner=self.adoption_runner if contract in (images.MANAGED_ADOPTION,images.MANAGED_OOM,*images.MANAGED_RUNTIME_FIXTURE_CONTRACTS) else None,
+                oom_runner=self.oom_runner if contract in (images.MANAGED_OOM,*images.MANAGED_RUNTIME_FIXTURE_CONTRACTS) else None,
+                oom_pressure=self.oom_pressure if contract in (images.MANAGED_OOM,*images.MANAGED_RUNTIME_FIXTURE_CONTRACTS) else None,
+                oom_survivor=self.oom_survivor if contract in (images.MANAGED_OOM,*images.MANAGED_RUNTIME_FIXTURE_CONTRACTS) else None,
                 runtime_fixtures=runtime_fixtures)
         self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
         adopted=[*extras,(images.ADOPTION_RUNNER,self.adoption_runner)]
@@ -374,7 +403,7 @@ class ImageTests(unittest.TestCase):
         fixtures={n:v for n,v in ordinary if n in images.SUPERVISOR_FIXTURES}
         current=[*clean,*adopted,*pressure,*fixtures.items()]
         def check_current(entries):
-            return check(entries,images.MANAGED_TEST,base=archive(clean),runtime_fixtures=fixtures)
+            return check(entries,images.MANAGED_STAGED_FIXTURES,base=archive(clean),runtime_fixtures=fixtures)
         self.assertEqual(set(check_current(current)),{n for n,_ in clean})
         for name in fixtures:
             with self.assertRaises(images.VerificationError):
@@ -387,6 +416,19 @@ class ImageTests(unittest.TestCase):
             check([*ordinary,*adopted,*pressure],images.MANAGED_TEST)
         with self.assertRaises(images.VerificationError):
             check(current,images.MANAGED_OOM,base=archive(clean))
+        single=[entry for entry in clean if entry[0]!="manager"]
+        single_current=[*single,*adopted,*pressure,*fixtures.items()]
+        def check_single(entries,contract=images.MANAGED_TEST,base=archive(single)):
+            return check(entries,contract,base=base,runtime_fixtures=fixtures)
+        self.assertEqual(set(check_single(single_current)),{n for n,_ in single})
+        for entries,base,contract in (
+                (current,archive(clean),images.MANAGED_TEST),
+                (current,archive(single),images.MANAGED_TEST),
+                (single_current,archive(single),images.MANAGED_STAGED_FIXTURES),
+                (single_current,archive(clean),images.MANAGED_TEST),
+                (single_current+[("fault",b"foreground only")],archive(single),images.MANAGED_TEST)):
+            with self.assertRaises(images.VerificationError):
+                check_single(entries,contract,base)
         with self.assertRaises(images.VerificationError):
             check([*ordinary,*adopted,*pressure],images.MANAGED_ADOPTION)
         for changed in (extras,[*extras,(images.ADOPTION_RUNNER,b"wrong")]):
