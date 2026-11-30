@@ -21,6 +21,7 @@ def load(name):
 images = load("verify-supervisor-image.py")
 session = load("verify-stage3-session.py")
 supervisor = load("verify-supervisor.py")
+managed = load("verify-managed-test.py")
 
 
 def archive(entries):
@@ -657,6 +658,129 @@ def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
 
 
 class RuntimeTests(unittest.TestCase):
+    def managed_fixture(self, service=19, runner=20, apics=(7,), *,
+                        initially_completed=False, command="start", polls=1):
+        # Independent synthetic records only; not a QEMU run. Do not use
+        # managed's expected-byte helpers to generate the fixture.
+        initial=(b"test: completed (attempts=1, last-result=0)\r\n"
+                 if initially_completed else
+                 b"test: stopped (attempts=0, last-result=none)\r\n")
+        start=(b"service status test\r\n"+initial+b"agentos> "+
+               ("service "+command+" test\r\n").encode()+
+               b"core: running (attempts=1)\r\n"
+               b"test: starting (attempts=1)\r\n"
+               b"shell: running (attempts=1)\r\nagentos> ")
+        foreground=supervisor_transcript(shell=service,runner=runner,apics=apics,pipe=True)
+        echo=b"run /pipe-runner\r\n"
+        reply=b"exit status 0\r\nagentos> "
+        self.assertTrue(foreground.startswith(echo) and foreground.endswith(reply))
+        raw=foreground[len(echo):-len(reply)]
+        summary=(f"AGENTOS TEST SERVICE PIPE PID={service:016x} CHILD={runner:016x}"
+                 " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
+                 " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
+                 " RESULT=PASS\r\n"+
+                 f"AGENTOS USER EXIT PID={service:016x} CR3=0000000000800000"
+                 " STATUS=0000000000000000\r\n").encode()
+        status=(b"service status test\r\n"
+                b"test: running (attempts=1, last-result=none)\r\nagentos> ")*polls
+        return (start+raw+summary+status+
+                b"service status test\r\n"
+                b"test: completed (attempts=1, last-result=0)\r\nagentos> ")
+
+    def test_managed_natural_pipe_preserves_per_cpu_and_actual_completion(self):
+        for apics in ((7,),(7,13)):
+            prior={1,2,9}
+            first=self.managed_fixture(apics=apics)
+            end,proof,pids=managed.verify_natural(first,9,0x300000,prior,apics)
+            self.assertEqual(end,len(first))
+            self.assertEqual(proof["service_pid"],19)
+            self.assertEqual(proof["runner_pid"],20)
+            self.assertEqual(proof["status_queries"],2)
+            self.assertEqual(proof["manager_state"],"completed")
+            self.assertEqual(proof["workload"]["covered_apics"],list(apics))
+            self.assertTrue(all(v["bytes"]==8193 and v["fnv32"]==0x1490a95f
+                                for v in proof["workload"]["intervals"]))
+            service=max(pids)+1
+            second=self.managed_fixture(service,service+1,apics,
+                        initially_completed=True,command="restart",polls=0)
+            # Prefix consumption must leave the next real invocation intact.
+            self.assertEqual(managed.verify_natural(first+second,9,0x300000,prior,apics)[0],len(first))
+            end2,proof2,pids2=managed.verify_natural(second,9,0x300000,
+                    prior|pids,apics,command="restart",initially_completed=True)
+            self.assertEqual(end2,len(second))
+            self.assertEqual(proof2["status_queries"],1)
+            self.assertEqual(proof2["service_pid"],service)
+            self.assertTrue(pids.isdisjoint(pids2))
+            with self.assertRaises(managed.VerificationError):
+                managed.verify_natural(first,9,0x300000,prior|pids,apics)
+
+    def test_managed_natural_rejects_missing_or_false_evidence(self):
+        data=self.managed_fixture(apics=(7,13))
+        def verify(raw):
+            return managed.verify_natural(raw,9,0x300000,{1,2,9},(7,13))
+        for old,new in (
+            (b"test: stopped",b"test: running"),
+            (b"service start test",b"service start flaky"),
+            (b"test: starting",b"test: running"),
+            (b"PARENT=0000000000000013",b"PARENT=0000000000000009"),
+            (b"FNV32=1490a95f",b"FNV32=1490a95e"),
+            (b"CHILD=0000000000000014 PHASE=00",b"CHILD=0000000000000015 PHASE=00"),
+            (b"PHASE=00",b"PHASE=01"),
+            (b"COLLECTED=1",b"COLLECTED=0"),
+            (b"REAP=0000000000000000",b"REAP=000000000000002a"),
+            (b"DIRECT_EMPTY=1",b"DIRECT_EMPTY=0"),
+            (b"CLEANUP=0000000000000000",b"CLEANUP=0000000000000001"),
+            (b"RESULT=PASS",b"RESULT=FAIL"),
+            (b"AGENTOS USER EXIT PID=0000000000000013",b"AGENTOS USER EXIT PID=0000000000000012"),
+            (b"CR3=0000000000800000",b"CR3=0000000000700000"),
+            (b"CR3=0000000000800000",b"CR3=0000000000600000"),
+            (b"CR3=0000000000600000",b"CR3=0000000000300000"),
+            (b"CR3=0000000000800000 STATUS=0000000000000000",
+             b"CR3=0000000000800000 STATUS=0000000000000089"),
+            (b"AGENTOS TEST SERVICE PIPE",b"exit status 0\r\nagentos> AGENTOS TEST SERVICE PIPE"),
+            (b"test: completed (attempts=1, last-result=0)",
+             b"test: completed (attempts=1, last-result=1)"),
+            (b"test: completed (attempts=1, last-result=0)",
+             b"test: completed (attempts=2, last-result=0)"),
+            (b"test: completed (attempts=1, last-result=0)",
+             b"test: running (attempts=1, last-result=none)"),
+        ):
+            with self.subTest(old=old,new=new):
+                self.assertIn(old,data)
+                with self.assertRaises(managed.VerificationError):
+                    verify(data.replace(old,new,1))
+        for prefix in (b"AGENTOS TEST COMPLETE ",b"AGENTOS TEST SERVICE PIPE ",
+                       b"AGENTOS USER EXIT PID=0000000000000013 ",
+                       b"test: completed "):
+            rows=data.splitlines(keepends=True)
+            bad=b"".join(row for row in rows if not row.startswith(prefix))
+            self.assertNotEqual(bad,data)
+            with self.assertRaises(managed.VerificationError):
+                verify(bad)
+        too_many=self.managed_fixture(apics=(7,13),polls=64)
+        with self.assertRaises(managed.VerificationError):
+            verify(too_many)
+        foreground=supervisor_transcript(shell=19,runner=20,apics=(7,13),pipe=True)
+        with self.assertRaises(managed.VerificationError):
+            verify(foreground)
+
+    def test_managed_ordinary_control_requires_real_unavailable_responses(self):
+        listing=(b"core: running (attempts=1)\r\n"
+                 b"optional: unavailable (attempts=0)\r\n"
+                 b"shell: running (attempts=1)\r\nagentos> ")
+        data=b"services\r\n"+listing
+        for command in ("status","start","stop","restart","status"):
+            data+=("service "+command+" test\r\n").encode()+b"service: unavailable\r\nagentos> "
+        data+=b"services\r\n"+listing
+        self.assertEqual(managed.verify_absent(data),(len(data),{"present":False}))
+        for bad in (data.replace(b"service: unavailable",b"service: already running",1),
+                    data.replace(b"optional: unavailable",b"test: stopped",1),
+                    data.replace(b"service stop test\r\n",b"",1),
+                    data.replace(b"service start test\r\n",
+                        b"service start test\r\nAGENTOS USER EXIT PID=0000000000000013\r\n",1)):
+            with self.assertRaises(managed.VerificationError):
+                managed.verify_absent(bad)
+
     def test_distinct_post_adoption_cpu_coverage(self):
         for n in (1,2,4,8):
             apics=tuple(range(7,7+2*n,2))

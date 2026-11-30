@@ -3,8 +3,20 @@ import re
 
 
 def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=None,
-           memory=None, memory_kind=None, ipc=None, fault=None):
-    """Consume the bounded candidate protocol and every real child event."""
+           memory=None, memory_kind=None, ipc=None, fault=None, *,
+           managed_pipe=False, additional_live_cr3=()):
+    """Consume the bounded candidate protocol and every real child event.
+
+    The default foreground contract includes the actual shell wait reply.
+    A managed pipe invocation instead ends at the real runner exit; its
+    caller must independently establish service collection and completion.
+    """
+    require(not managed_pipe or (pipe is not None and memory is None and
+            memory_kind is None and ipc is None and fault is None),
+            "Managed locality requires the explicit pipe contract")
+    require(managed_pipe or not additional_live_cr3,
+            "Unexpected additional live address spaces for foreground contract")
+    live_roots={shell_cr3,*additional_live_cr3}
     require(len(apics) in (1,2), "Missing independently observed CPU roster")
     waits=[]
     offset=0
@@ -49,7 +61,7 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
         m=supervisor.EXIT.fullmatch(line())
         require(m is not None,"Missing actual candidate/runner exit")
         actual,root,code=(int(v,16) for v in m.groups())
-        require(actual==pid and code==status and root>0 and root%4096==0 and root!=shell_cr3,
+        require(actual==pid and code==status and root>0 and root%4096==0 and root not in live_roots,
                 "Wrong actual candidate/runner exit or address space")
         return root
 
@@ -89,7 +101,7 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
         def collect(pid,status,roots):
             root=actual_exit(pid,status)
             require(root not in wave_roots and root not in earlier_child_roots and
-                    all(r!=root and r!=shell_cr3 for r in roots),"Aliased live candidate/child address space")
+                    all(r!=root and r not in live_roots for r in roots),"Aliased live candidate/child address space")
             wave_roots.append(root)
             earlier_child_roots.extend(roots)
             all_roots.extend([root,*roots])
@@ -277,9 +289,12 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
             "Incomplete controller cleanup or regressed counters")
     root=actual_exit(runner,0)
     require(root not in all_roots,"Candidate reused the live controller address space")
-    reply=b"exit status 0\r\nagentos> "
-    require(data.startswith(reply,offset),"Shell did not collect real runner exit")
-    return offset+len(reply),{"absent":False,"runner_pid":runner,"shell_pid":shell,"runner_cr3":root,
+    if not managed_pipe:
+        reply=b"exit status 0\r\nagentos> "
+        require(data.startswith(reply,offset),"Shell did not collect real runner exit")
+        offset+=len(reply)
+    return offset,{"absent":False,"runner_pid":runner,
+        ("service_pid" if managed_pipe else "shell_pid"):shell,"runner_cr3":root,
         "runner_status":0,"cpus":len(apics),"covered_apics":sorted(covered),"rounds":rounds,
         "intervals":intervals,"rejected":rejected,"elapsed_ms":end["ms"]-start["ms"],
         "ready_wait_probe":"runnable","wait_transitions":waits},seen-set(prior_pids)
