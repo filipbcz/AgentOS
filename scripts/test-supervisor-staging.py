@@ -176,6 +176,54 @@ class ImageTests(unittest.TestCase):
         with self.assertRaises(images.VerificationError):
             images.verify_archive_contract({"initramfs_contract":images.PID1_ONLY},images.OPTIONAL_SERVICE)
 
+    def test_managed_pipe_service_is_a_distinct_minimal_archive(self):
+        ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
+        control=archive(ordinary)
+        client=b"native managed test fixture"
+        extras=[(images.TEST_SERVICE,client),(images.FLAKY_MANIFEST,images.TEST_CONFIG),
+                self.entries[-1],(images.PIPE_RUNNER,self.pipe_runner),(images.PIPE_RECEIVER,self.pipe_receiver)]
+        def check(entries, *, service=client, config=images.TEST_CONFIG, embedded=None, kernel=None):
+            payload=archive(entries)
+            sections=images.pe_sections(pe(self.kernel if kernel is None else kernel,
+                                            payload if embedded is None else embedded))[2]
+            return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
+                sections,self.kernel,control,payload,service,self.pipe_runner,self.pipe_receiver,config)
+        entries=[*ordinary,*extras]
+        result=check(entries)
+        self.assertEqual(result,{name:{"size":len(value),"sha256":images.digest(value)}
+                                 for name,value in ordinary})
+        for i in range(len(extras)):
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*extras[:i],*extras[i+1:]])
+        for changed in (
+            [*ordinary,*extras,(images.FLAKY_ELF,b"flaky")],
+            [*ordinary,*extras,(images.RUNNER,self.runner)],
+            [*ordinary,extras[0],(images.FLAKY_MANIFEST,images.FLAKY_CONFIG),*extras[2:]],
+            [*ordinary,(images.TEST_SERVICE,b"changed"),*extras[1:]],
+            [*ordinary,*extras[:2],(images.TRANSFER_PATH,b"wrong"),*extras[3:]],
+            [*ordinary,*extras[:3],(images.PIPE_RUNNER,b"changed"),extras[4]],
+            [*ordinary,*extras[:4],(images.PIPE_RECEIVER,b"changed")],
+            [(ordinary[0][0],b"changed"),*ordinary[1:],*extras],
+            [ordinary[1],ordinary[0],*ordinary[2:],*extras],
+            [*ordinary,*extras,("extra",b"x")],
+        ):
+            with self.assertRaises(images.VerificationError):
+                check(changed)
+        for kwargs in ({"service":b""},{"config":images.FLAKY_CONFIG},
+                       {"embedded":control},{"kernel":b"wrong kernel"}):
+            with self.assertRaises(images.VerificationError):
+                check(entries,**kwargs)
+        for addition in extras:
+            with self.assertRaises(images.VerificationError):
+                images.verify_distribution(archive([*ordinary,addition]),contract=images.CURRENT_ARCHIVE)
+        # The original flaky verifier must not silently accept this image.
+        with self.assertRaises(images.VerificationError):
+            self.check(control,archive(entries),contract=images.CURRENT_ARCHIVE,
+                       flaky_worker=b"flaky",service_config=images.FLAKY_CONFIG)
+        with self.assertRaises(images.VerificationError):
+            images.verify_distribution(archive([(n,b"AGENTOS TEST SERVICE PIPE " if n=="init" else value)
+                                                for n,value in ordinary]),contract=images.CURRENT_ARCHIVE)
+
     def test_explicit_archive_provenance_contract(self):
         current=images.STAGED_TRANSFER
         historic=images.SHARED_TRANSFER

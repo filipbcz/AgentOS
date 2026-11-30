@@ -253,5 +253,28 @@ if ((staging)); then
         -j .kernel -j .initrd --target=efi-app-x86_64 loader.so "$stage_out/test.unsigned.efi"
     sbsign --key "$keys/db.key" --cert "$keys/db.crt" --output "$stage_out/test.efi" "$stage_out/test.unsigned.efi"
     sbverify --cert "$keys/db.crt" "$stage_out/test.efi"
-    python3 "$root/scripts/verify-supervisor-image.py" --write-identity
+    # A separate minimal managed-service image. Do not change the flaky
+    # staging archive, ordinary distribution, kernel or loader object.
+    gcc-13 -c "$root/scripts/tests/test-service.S" -o test-service-entry.o
+    gcc-13 -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
+        -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
+        -c "$root/scripts/tests/test-service.c" -o test-service.o
+    ld --no-undefined --build-id=none -z noexecstack -s -T "$root/user/user.ld" \
+        -o test-service test-service-entry.o test-service.o
+    python3 "$root/scripts/verify-user-abi.py" test-service
+    cp "$root/scripts/tests/test-service.conf" service.conf
+    chmod 644 service.conf
+    cp test-service "$stage_out/"
+    cp service.conf "$stage_out/managed-test.conf"
+    touch -d @0 test-service service.conf
+    printf '%s\n' "${files[@]}" test-service service.conf data/transfer.bin pipe-runner pipe-receiver | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
+    cp initramfs.cpio "$stage_out/managed-test.cpio"
+    gcc-13 -c "$root/boot/payload.S" -o payload.o
+    ld -nostdlib --build-id=none -znocombreloc -T layout.ld -shared -Bsymbolic \
+       /usr/lib/crt0-efi-x86_64.o loader.o payload.o -L/usr/lib -lefi -lgnuefi -o loader.so
+    objcopy --strip-all -j .text -j .sdata -j .data -j .dynamic -j .dynsym -j .rela -j .reloc \
+        -j .kernel -j .initrd --target=efi-app-x86_64 loader.so "$stage_out/managed-test.unsigned.efi"
+    sbsign --key "$keys/db.key" --cert "$keys/db.crt" --output "$stage_out/managed-test.efi" "$stage_out/managed-test.unsigned.efi"
+    sbverify --cert "$keys/db.crt" "$stage_out/managed-test.efi"
+    python3 "$root/scripts/verify-supervisor-image.py" --write-identity --include-managed-test
 fi

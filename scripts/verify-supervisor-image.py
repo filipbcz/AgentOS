@@ -166,6 +166,10 @@ FLAKY_ELF = "svc_flaky"
 FLAKY_MANIFEST = "service.conf"
 FLAKY_CONFIG = (b"AGENTOS-SERVICE 1\nname=flaky\nexec=/svc_flaky\n"
                 b"mode=resident\nchannel=release\nrestart-limit=3\n")
+MANAGED_TEST = "managed-test-pipe-v1"
+TEST_SERVICE = "test-service"
+TEST_CONFIG = (b"AGENTOS-SERVICE 1\nname=test\nexec=/test-service\n"
+               b"mode=oneshot\nchannel=release\nrestart-limit=1\n")
 STAGED_TRANSFER = "staged-transfer-v1"
 SHARED_TRANSFER = "shared-transfer-v1"
 TRANSFER_PATH = "data/transfer.bin"
@@ -205,12 +209,12 @@ def verify_distribution(archive, *, contract=STAGED_TRANSFER):
                RUNNER,PIPE_RUNNER,PIPE_RECEIVER,COW_RUNNER,DEMAND_RUNNER,ADOPTION_RUNNER,IPC_RUNNER,IPC_SERVICE,MIGRATION_RUNNER,"migration.c","migration-workload.c",
                FAULT_RUNNER,FAULT_PROBE,"fault-workload.c","fault-probe.S",
                OOM_RUNNER,OOM_PRESSURE,OOM_SURVIVOR,"oom-workload.c","oom-entry.S",
-               "smp-soak","smp-soak.c","smp-soak-entry.S"}
+               "smp-soak","smp-soak.c","smp-soak-entry.S",TEST_SERVICE,"test-service.c","test-service.S","test-service.conf"}
     require(required<=set(distribution) and
             not any(name.rsplit("/",1)[-1] in forbidden for name in distribution),
             "Distribution is missing boot files or contains a historical/staged test ELF")
     require(not any(marker in payload for _,payload in distribution.values()
-                    for marker in (b"AGENTOS PIPE ",b"AGENTOS COW ",b"AGENTOS DEMAND ",b"AGENTOS ADOPTION TEST ",b"AGENTOS IPC ",b"AGENTOS MIGRATION",b"AGENTOS TEST FAULT ",b"AGENTOS TEST OOM ",b"AGENTOS TEST SMP SOAK ")),
+                    for marker in (b"AGENTOS PIPE ",b"AGENTOS COW ",b"AGENTOS DEMAND ",b"AGENTOS ADOPTION TEST ",b"AGENTOS IPC ",b"AGENTOS MIGRATION",b"AGENTOS TEST FAULT ",b"AGENTOS TEST OOM ",b"AGENTOS TEST SMP SOAK ",b"AGENTOS TEST SERVICE ")),
             "Distribution contains historical or staged pipe/COW/demand/IPC/migration/syscall/fault workload code")
     if contract in PID1_CONTRACTS:
         require(not any(b"AGENTOS ORPHAN " in payload for _,payload in distribution.values()),
@@ -257,12 +261,40 @@ def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe
             for name,entry in sorted(distribution.items())}
 
 
+def verify_managed_contents(control, managed, kernel, control_cpio, managed_cpio,
+                            test_service, pipe_runner, pipe_receiver, service_config):
+    """Explicit third-image contract; never reinterpret the flaky staging
+    archive or infer the service declaration from whatever files exist."""
+    for sections, archive in ((control,control_cpio),(managed,managed_cpio)):
+        require(sections[".kernel"][1]==kernel and sections[".initrd"][1]==archive,
+                "Managed-service pair differs from the actual embedded build files")
+    ordinary=verify_distribution(control_cpio,contract=CURRENT_ARCHIVE)
+    entries=cpio_entries(managed_cpio)
+    additions={TEST_SERVICE:test_service,PIPE_RUNNER:pipe_runner,PIPE_RECEIVER:pipe_receiver}
+    require(service_config==TEST_CONFIG,"Invalid managed test declaration")
+    require(set(entries)==set(ordinary)|set(additions)|{FLAKY_MANIFEST,TRANSFER_PATH},
+            "Managed test image must add only its service, pipe clients, manifest and fixture")
+    require(all(entries[name]==entry for name,entry in ordinary.items()),
+            "Managed test image changed a common CPIO entry")
+    require(entries[FLAKY_MANIFEST][0][1]&0o170777==0o100644 and
+            entries[FLAKY_MANIFEST][1]==TEST_CONFIG,
+            "Embedded managed test declaration differs from its canonical bytes/mode")
+    verify_transfer(entries)
+    for name,payload in additions.items():
+        require(isinstance(payload,bytes) and bool(payload) and
+                entries[name][0][1]&0o170000==0o100000 and
+                entries[name][0][1]&0o111!=0 and entries[name][1]==payload,
+                "Managed test ELF differs from separately linked ELF: "+name)
+    return {name:{"size":len(entry[1]),"sha256":digest(entry[1])}
+            for name,entry in sorted(ordinary.items())}
+
+
 def command(work, *args):
     subprocess.run(args,cwd=work,check=True,
                    env={**os.environ,"LC_ALL":"C","SOURCE_DATE_EPOCH":"0"})
 
 
-def reproduce(root, out, stage, write_maps, *, contract=STAGED_TRANSFER):
+def reproduce(root, out, stage, write_maps, *, contract=STAGED_TRANSFER, include_managed_test=False):
     """Rebuild both complete unsigned EFI files from the one archived loader
     object and the actual CPIOs. This verifies all link-time changes, not just
     selected instruction bytes. Recompile the common object from the pinned
@@ -361,9 +393,20 @@ def reproduce(root, out, stage, write_maps, *, contract=STAGED_TRANSFER):
             command(work,"ld","--no-undefined","--build-id=none","-z","noexecstack","-s",
                     "-T",str(root/"user/user.ld"),"-o",app,"oom-entry.o",app+".o")
             require((work/app).read_bytes()==(stage/app).read_bytes(),"OOM ELF differs: "+app)
-        for variant,archive,expected in (
-                ("control",out/"initramfs.cpio",out/"agentos.unsigned.efi"),
-                ("test",stage/"test.cpio",stage/"test.unsigned.efi")):
+        variants=[
+            ("control",out/"initramfs.cpio",out/"agentos.unsigned.efi"),
+            ("test",stage/"test.cpio",stage/"test.unsigned.efi")]
+        if include_managed_test:
+            require(contract==CURRENT_ARCHIVE,"Managed test requires current ordinary archive")
+            command(work,"gcc-13","-c",str(root/"scripts/tests/test-service.S"),"-o","test-service-entry.o")
+            command(work,"gcc-13",*CFLAGS,"-c",str(root/"scripts/tests/test-service.c"),"-o","test-service.o")
+            command(work,"ld","--no-undefined","--build-id=none","-z","noexecstack","-s",
+                    "-T",str(root/"user/user.ld"),"-o",TEST_SERVICE,"test-service-entry.o","test-service.o")
+            require((work/TEST_SERVICE).read_bytes()==(stage/TEST_SERVICE).read_bytes() and
+                    (root/"scripts/tests/test-service.conf").read_bytes()==TEST_CONFIG,
+                    "Managed test ELF or declaration differs from its sources")
+            variants.append(("managed-test",stage/"managed-test.cpio",stage/"managed-test.unsigned.efi"))
+        for variant,archive,expected in variants:
             shutil.copyfile(archive,work/"initramfs.cpio")
             command(work,"gcc-13","-c",str(root/"boot/payload.S"),"-o","payload.o")
             command(work,"ld","-nostdlib","--build-id=none","-znocombreloc","-T","layout.ld",
@@ -377,16 +420,24 @@ def reproduce(root, out, stage, write_maps, *, contract=STAGED_TRANSFER):
                 shutil.copyfile(work/(variant+".map"),stage/(variant+".map"))
         # Verify both actual signed EFI files with the same enrolled public cert.
         command(work,"openssl","x509","-inform","DER","-in",str(out/"db.cer"),"-out","db.crt")
-        for image in (out/"agentos.efi",stage/"test.efi"):
+        signed_images=[out/"agentos.efi",stage/"test.efi"]
+        if include_managed_test:
+            signed_images.append(stage/"managed-test.efi")
+        for image in signed_images:
             command(work,"sbverify","--cert","db.crt",str(image))
 
 
-def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY):
+def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_managed_test=False):
     root=Path(root).resolve()
     out,stage=root/"build",root/"build/supervisor-staging"
     path=stage/"identity.json"
+    managed_path=stage/"managed-test-identity.json"
+    require(not include_managed_test or contract==CURRENT_ARCHIVE,
+            "Managed test is a separate current-image contract")
     if write:
         path.unlink(missing_ok=True)
+        if include_managed_test:
+            managed_path.unlink(missing_ok=True)
     evidence=load(root,"verify-vm-evidence.py")
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=root,text=True).strip()
     build=evidence.verify_build(root,commit)
@@ -413,7 +464,18 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY):
     for elf in (runner,pipe_runner,pipe_receiver,cow_runner,demand_runner,adoption_runner,ipc_runner,ipc_service,migration_runner,fault_runner,fault_probe,oom_runner,oom_pressure,oom_survivor):
         load(root,"verify-user-abi.py").verify(elf)
     oom_layout=load(root,"verify-oom-workload.py").verify_layout(oom_pressure)
-    reproduce(root,out,stage,write,contract=contract)
+    if include_managed_test:
+        managed_unsigned=(stage/"managed-test.unsigned.efi").read_bytes()
+        managed_signed=(stage/"managed-test.efi").read_bytes()
+        managed_sections=signed_payload(managed_unsigned,managed_signed)
+        managed_cpio=(stage/"managed-test.cpio").read_bytes()
+        test_service=(stage/TEST_SERVICE).read_bytes()
+        test_config=(stage/"managed-test.conf").read_bytes()
+        load(root,"verify-user-abi.py").verify(test_service)
+        require(verify_managed_contents(control,managed_sections,kernel,control_cpio,managed_cpio,
+                    test_service,pipe_runner,pipe_receiver,test_config)==common,
+                "Managed test and flaky staging disagree about their ordinary archive")
+    reproduce(root,out,stage,write,contract=contract,include_managed_test=include_managed_test)
 
     def describe(unsigned,signed,sections):
         return {"unsigned_sha256":digest(unsigned),"signed_sha256":digest(signed),
@@ -449,6 +511,27 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY):
         path.write_text(json.dumps(result,sort_keys=True,indent=2)+"\n",encoding="utf-8")
     else:
         require(json.loads(path.read_text())==result,"Staging identity receipt differs from verified files")
+    if include_managed_test:
+        managed={"schema":1,"contract":MANAGED_TEST,"source_commit":result["source_commit"],
+                 "source_tree":result["source_tree"],"supervisor_identity_sha256":sha(path),
+                 "build_provenance_sha256":result["build_provenance_sha256"],
+                 "kernel_sha256":result["kernel_sha256"],"common_entries":common,
+                 "control":result["control"],
+                 "managed_test":describe(managed_unsigned,managed_signed,managed_sections),
+                 "map_sha256":sha(stage/"managed-test.map"),
+                 "manifest":{"path":FLAKY_MANIFEST,"sha256":digest(test_config)},
+                 "test_service_sha256":digest(test_service),
+                 "pipe_runner_sha256":digest(pipe_runner),"pipe_receiver_sha256":digest(pipe_receiver),
+                 "transfer_fixture":result["transfer_fixture"]}
+        require(len({result["control"]["signed_sha256"],result["test"]["signed_sha256"],
+                     managed["managed_test"]["signed_sha256"]})==3,
+                "Expected three distinct signed images")
+        if write:
+            managed_path.write_text(json.dumps(managed,sort_keys=True,indent=2)+"\n",encoding="utf-8")
+        else:
+            require(json.loads(managed_path.read_text())==managed,
+                    "Managed test identity receipt differs from verified files")
+        return managed
     return result
 
 
@@ -547,6 +630,8 @@ def main():
     parser.add_argument("--root",type=Path,default=ROOT)
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--write-identity",action="store_true")
+    mode.add_argument("--verify-managed-test",action="store_true",help="Independently verify the third signed image and its receipt")
+    parser.add_argument("--include-managed-test",action="store_true",help="Write the additional managed test identity, preserving the original pair")
     mode.add_argument("--distribution-archive",type=Path)
     mode.add_argument("--cpus",type=int,choices=(1,2))
     parser.add_argument("--no-hpet",action="store_true")
@@ -557,15 +642,18 @@ def main():
     parser.add_argument("--service-cli",choices=("fixed-service-cli-v1","named-service-cli-v2","optional-service-cli-v3"),
                         help="Explicit session CLI contract (defaults from the selected archive version)")
     args=parser.parse_args()
+    if args.include_managed_test and not args.write_identity:
+        parser.error("--include-managed-test requires --write-identity")
     selected_cli=args.service_cli or ("optional-service-cli-v3" if args.archive_contract==OPTIONAL_SERVICE
         else "named-service-cli-v2" if args.archive_contract==PID1_ONLY else "fixed-service-cli-v1")
     if args.distribution_archive is not None:
         require(not args.no_hpet and not args.guest_oom,"Clock/OOM options require paired sessions")
         verify_distribution(args.distribution_archive.read_bytes(),contract=args.archive_contract)
         print("Verified distribution archive: "+args.archive_contract)
-    elif args.write_identity:
+    elif args.write_identity or args.verify_managed_test:
         require(not args.no_hpet and not args.guest_oom,"Clock/OOM options require paired sessions")
-        result=verify_identity(args.root,write=True,contract=args.archive_contract)
+        result=verify_identity(args.root,write=args.write_identity,contract=args.archive_contract,
+                               include_managed_test=args.include_managed_test or args.verify_managed_test)
         print("Verified signed image identity: "+json.dumps(result,sort_keys=True))
     else:
         print("Verified paired real supervisor sessions: "+json.dumps(verify_pair(args.root,args.cpus,args.no_hpet,args.guest_oom,contract=args.archive_contract,adoption_contract=args.adoption_contract,service_cli=selected_cli),sort_keys=True))
