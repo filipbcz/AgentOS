@@ -47,21 +47,35 @@ def registry(state):
             b"shell: running (attempts=1)\r\n"+PROMPT)
 
 
+def absent_steps():
+    listing=registry(b"optional: unavailable (attempts=0)\r\n")
+    return [(b"services\r",listing),
+            *((cmd+b"\r",ABSENT) for cmd in
+              (b"service status test",b"service start test",b"service stop test",
+               b"service restart test",b"service status test")),
+            (b"services\r",listing)]
+
+
+def absent_input():
+    return b"".join(cmd for cmd,_ in absent_steps())
+
+
+def natural_input(command, queries):
+    require(command in ("start","restart") and 1<=queries<=MAX_STATUS_QUERIES,
+            "Invalid managed invocation input plan")
+    return (b"service status test\r"+("service "+command+" test\r").encode("ascii")+
+            b"service status test\r"*queries)
+
+
 def verify_absent(data):
     """Consume the ordinary-image control commands, without hiding events."""
-    expected=(b"services\r\n"+registry(b"optional: unavailable (attempts=0)\r\n")+
-              STATUS+ABSENT+
-              b"service start test\r\n"+ABSENT+
-              b"service stop test\r\n"+ABSENT+
-              b"service restart test\r\n"+ABSENT+
-              STATUS+ABSENT+
-              b"services\r\n"+registry(b"optional: unavailable (attempts=0)\r\n"))
+    expected=b"".join(cmd+b"\n"+reply for cmd,reply in absent_steps())
     require(data.startswith(expected),"Ordinary image did not reject the absent managed test")
     return len(expected),{"present":False}
 
 
 def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
-                   command="start", initially_completed=False):
+                   command="start", initially_completed=False, manager_cr3=None):
     """Consume a successful invocation through the actual manager result.
 
     The raw prefix starts with the explicit STATUS/START (or RESTART after
@@ -76,6 +90,9 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
             "Invalid natural invocation command")
     require(shell>1 and shell_cr3>0 and shell_cr3%4096==0,
             "Invalid authenticated shell identity")
+    require(manager_cr3 is None or (manager_cr3>0 and manager_cr3%4096==0 and
+            manager_cr3!=shell_cr3),"Invalid live PID1 address space")
+    live_roots=(shell_cr3,) if manager_cr3 is None else (shell_cr3,manager_cr3)
     seen=set(prior_pids)|{1,shell}
     expected=(STATUS+(COMPLETE if initially_completed else STOPPED)+
               ("service "+command+" test\r\n").encode("ascii")+
@@ -93,7 +110,7 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     summary=summaries[0]
     service,child,exited,service_cr3=(int(v,16) for v in summary.groups())
     require(service>max(seen) and exited==service and child>service and
-            service_cr3>0 and service_cr3%4096==0 and service_cr3!=shell_cr3,
+            service_cr3>0 and service_cr3%4096==0 and service_cr3 not in live_roots,
             "Foreign/reused service PID or invalid service address space")
     seen.add(service)
     locality=load("verify-supervisor-locality.py")
@@ -102,7 +119,7 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     consumed,workload,pids=locality.verify(
         data[offset:summary.start()],service,service_cr3,seen,set(apics),
         supervisor,require,pipe=pipe,managed_pipe=True,
-        additional_live_cr3=(shell_cr3,))
+        additional_live_cr3=live_roots)
     require(offset+consumed==summary.start() and workload["runner_pid"]==child and
             workload["service_pid"]==service and child in pids,
             "Missing actual runner collection or foreign managed summary")

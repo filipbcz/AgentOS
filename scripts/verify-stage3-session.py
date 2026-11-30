@@ -179,7 +179,13 @@ SERVICE_CLI_NAMED="named-service-cli-v2"
 SERVICE_CLI_ABSENT="optional-absent-cli-v3"
 SERVICE_CLI_STAGED="optional-staged-cli-v3"
 OPTIONAL_CLI=(SERVICE_CLI_ABSENT,SERVICE_CLI_STAGED)
-SERVICE_CLI_CONTRACTS=(SERVICE_CLI_HISTORICAL,SERVICE_CLI_NAMED,*OPTIONAL_CLI)
+SERVICE_CLI_MANAGED="managed-test-cli-v1"
+SERVICE_CLI_CONTRACTS=(SERVICE_CLI_HISTORICAL,SERVICE_CLI_NAMED,*OPTIONAL_CLI,SERVICE_CLI_MANAGED)
+
+
+def managed_cli(variant):
+    require(variant in ("control","test"),"Unknown managed test image variant")
+    return SERVICE_CLI_MANAGED if variant=="test" else SERVICE_CLI_ABSENT
 
 
 def current_service_cli(variant):
@@ -267,6 +273,21 @@ def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
         current=optional_commands(aServiceCli==SERVICE_CLI_STAGED)
         pCommands=pCommands[:7]+[(command,reply) for command,reply,_ in current]
         optional_wait={7+i:wait for i,(_,_,wait) in enumerate(current)}
+    if aServiceCli==SERVICE_CLI_MANAGED:
+        completed=registry_text("completed",1).replace("flaky:","test:",1)
+        stopped=registry_text("stopped",0).replace("flaky:","test:",1)
+        pCommands=pCommands[:7]+[
+            ("services",completed),
+            ("service status shell","shell: running (attempts=1, last-result=none)\r\n"),
+            ("service status test","test: completed (attempts=1, last-result=0)\r\n"),
+            ("idle",None),
+            ("services",completed),
+            ("service stop test",stopped),
+            ("service status test","test: stopped (attempts=0, last-result=0)\r\n"),
+            ("services",stopped),
+            ("service status flaky","service: unavailable\r\n"),
+            ("service start unavailable-name","service: unavailable\r\n"),
+        ]
     if aKeyboard:
         pCommands.append(("echo ps2-ox\x08k","ps2-ok\r\n"))
     pCommands.append(("exit","AGENTOS SHELL EXIT\r\n"))
@@ -453,7 +474,18 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
-           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL):
+           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
+           aManagedTest=None):
+    require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
+    if aManagedTest is not None:
+        require(aInput is not None and aKeyboard and aCpus in (1,2) and
+                aMigrationStaged and aFaultStaged and not aRuntimeProcess and
+                aSupervisorImage is None and aOomLayout is None and
+                not aHistoricalBootMemory and not aBasicSmp and not aSmpSoak and
+                aServiceCli==managed_cli(aManagedTest),
+                "Managed test requires its explicit separate signed session contract")
+    else:
+        require(aServiceCli!=SERVICE_CLI_MANAGED,"Managed CLI requires its signed image scenario")
     require(aAdoptionContract in (ADOPTION_HISTORICAL,ADOPTION_COVERAGE),"Unknown adoption contract")
     require(aServiceCli in SERVICE_CLI_CONTRACTS,"Unknown service CLI contract")
     if aServiceCli in OPTIONAL_CLI:
@@ -495,9 +527,10 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         pWorkloadMarkers+=(b"AGENTOS COW ",b"AGENTOS DEMAND ")
         require(re.search(rb"AGENTOS IPC (?!TEST )",aLog) is None,
                 "Historical boot IPC evidence is forbidden in current signed images")
-    require(aLog.count(b"AGENTOS TEST RUNNER ")==(5+int(aFaultStaged))*int(aSupervisorImage=="test"),
-            "Unexpected runner invocation outside its foreground interval")
-    if aSupervisorImage!="test":
+    require(aLog.count(b"AGENTOS TEST RUNNER ")==
+            (5+int(aFaultStaged))*int(aSupervisorImage=="test")+2*int(aManagedTest=="test"),
+            "Unexpected runner invocation outside its authenticated interval")
+    if aSupervisorImage!="test" and aManagedTest!="test":
         require(not any(marker in aLog for marker in pWorkloadMarkers
                         if not (aSmpSoak and (marker==b"AGENTOS TEST " or
                              (marker==ADOPTION_MARKER and aAdoptionContract==ADOPTION_COVERAGE)))),
@@ -534,6 +567,51 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     pMigration=None
     pSoak=None
     pPrefixPids=set()
+    pManagedProof=None
+    pManagedInput=b""
+    pManagedRootCr3=None
+    if aManagedTest is not None:
+        pParks=re.findall(rb"(?m)^AGENTOS USER PARK PID=0000000000000001 CR3=("+
+                          HEX+rb") STATUS=0000000000000000\r\n",
+                          aLog[:pRoots[0].start()])
+        require(len(pParks)==1,"Missing original PID1 CR3")
+        pManagedRootCr3=int(pParks[0],16)
+        pShellCr3=int(pShellExits[0][2],16)
+        require(pManagedRootCr3>0 and pManagedRootCr3%4096==0 and
+                pManagedRootCr3!=pShellCr3,"Invalid live PID1/shell CR3")
+        pPrior={int(m[1],16) for m in re.finditer(
+            rb"AGENTOS USER (?:EXIT|FAULT|PARK|KILL) PID=("+HEX+rb")",
+            aLog[:pChildren[0].end()])}|{pRoot,pShell,pCorePid}
+        pStart=pChildren[0].end()+len(READY)
+        spec=importlib.util.spec_from_file_location("managed_test_evidence",
+                 Path(__file__).with_name("verify-managed-test.py"))
+        managed=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(managed)
+        pManagedLog=b""
+        try:
+            if aManagedTest=="control":
+                pConsumed,pManagedProof=managed.verify_absent(pInteractive)
+                pManagedLog=pInteractive[:pConsumed]
+                pInteractive=pInteractive[pConsumed:]
+                pManagedInput=managed.absent_input()
+            else:
+                pManagedProof={"present":True,"invocations":[]}
+                for command in ("start","restart"):
+                    pConsumed,pInvocation,pNewPids=managed.verify_natural(
+                        pInteractive,pShell,pShellCr3,pPrior|pPrefixPids,
+                        bootCpuRoster(aLog,aCpus),command=command,
+                        initially_completed=command=="restart",manager_cr3=pManagedRootCr3)
+                    pManagedProof["invocations"].append(pInvocation)
+                    pPrefixPids.update(pNewPids)
+                    pManagedInput+=managed.natural_input(command,pInvocation["status_queries"])
+                    pManagedLog+=pInteractive[:pConsumed]
+                    pInteractive=pInteractive[pConsumed:]
+        except managed.VerificationError as error:
+            raise VerificationError(f"Invalid managed test evidence: {error}") from error
+        require(aLog[pStart:pStart+len(pManagedLog)]==pManagedLog and
+                all(aLog.count(marker)==pManagedLog.count(marker) for marker in pWorkloadMarkers),
+                "Managed test evidence outside its exact authenticated interval")
+        pManagedProof["interval_bytes"]=[pStart,pStart+len(pManagedLog)]
     if aSmpSoak:
         pPrior={int(m[1],16) for m in re.finditer(
             rb"AGENTOS USER (?:EXIT|FAULT|PARK|KILL) PID=("+HEX+rb")",
@@ -664,8 +742,11 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             pPrefix+=ADOPTION_INPUT
             if aSupervisorImage=="test":
                 pPrefix+=adoption_bytes(aCpus,aAdoptionContract)
-        require(aInput==pPrefix+transmitted_input(pShell,aKeyboard,aServiceCli=aServiceCli),"Captured transmitted UART bytes differ from scenario")
-    if aServiceCli in OPTIONAL_CLI:
+        require(aInput==pManagedInput+pPrefix+transmitted_input(pShell,aKeyboard,aServiceCli=aServiceCli),"Captured transmitted UART bytes differ from scenario")
+    if aServiceCli==SERVICE_CLI_MANAGED:
+        require(not KERNEL_EVENT.search(pInteractive),"Unexpected process activity after managed completion")
+        pExits=[]
+    elif aServiceCli in OPTIONAL_CLI:
         pExits, pOptionalProof=verify_optional_service_events(pInteractive,pRoot,pShell,
                                                              int(pShellExits[0][2],16),pPrefixPids,
                                                              aServiceCli==SERVICE_CLI_STAGED)
@@ -702,6 +783,9 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     pExit = EXIT.fullmatch(pTail[len(pShutdown):])
     require(pExit is not None and int(pExit[1],16)==pRoot and int(pExit[2],16)>0 and
             int(pExit[2],16)%4096==0 and int(pExit[3],16)==0,"PID1 did not exit cleanly")
+    if aManagedTest is not None:
+        require(int(pExit[2],16)==pManagedRootCr3,
+                "PID1 did not exit from its original address space")
     if aServiceCli in OPTIONAL_CLI:
         require(int(pExit[2],16) not in {record["cr3"] for group in ("early_terminated","started","restarted")
                     for record in pOptionalProof[group] if "cr3" in record},
@@ -745,6 +829,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         result["service_cli_contract"]=aServiceCli
     if aServiceCli in OPTIONAL_CLI:
         result["optional_service"]=pOptionalProof
+    if aManagedTest is not None:
+        result["managed_test"]=pManagedProof
     if aSmpSoak:
         result["runtime_smp_soak"]=pSoak
         if aAdoptionContract==ADOPTION_COVERAGE:
@@ -776,13 +862,16 @@ def main():
     pParser.add_argument("--plan-pid",type=int)
     pParser.add_argument("--runtime-process-regression",action="store_true")
     pParser.add_argument("--supervisor-image",choices=("control","test"))
+    pParser.add_argument("--managed-test",choices=("control","test"),
+                         help="Replay the separate signed managed pipe service session")
     pParser.add_argument("--migration-staged",action="store_true",help="Use the explicit foreground migration contract")
     pParser.add_argument("--fault-staged",action="store_true",help="Require the separate syscall/fault locality workload")
     pParser.add_argument("--adoption-contract",choices=(ADOPTION_HISTORICAL,ADOPTION_COVERAGE),default=ADOPTION_HISTORICAL)
     pParser.add_argument("--service-cli",choices=SERVICE_CLI_CONTRACTS,default=SERVICE_CLI_HISTORICAL)
     pArgs = pParser.parse_args()
     if pArgs.plan_pid is not None:
-        require(not pArgs.runtime_process_regression and pArgs.supervisor_image is None,"Separate process regression uses the QEMU test driver")
+        require(not pArgs.runtime_process_regression and pArgs.supervisor_image is None and
+                pArgs.managed_test is None,"Separate process regression uses the QEMU test driver")
         require(pArgs.plan_pid>1,"Invalid shell PID for input plan")
         print(json.dumps({"steps":steps(pArgs.plan_pid,pArgs.keyboard,aServiceCli=pArgs.service_cli),
                           "kernel_event_pattern":KERNEL_EVENT.pattern.decode(),
@@ -795,7 +884,8 @@ def main():
         pResult = verify(pArgs.log.read_bytes(),pArgs.input.read_bytes() if pArgs.input else None,
                          pArgs.keyboard,pArgs.cpus,aRuntimeProcess=pArgs.runtime_process_regression,
                          aSupervisorImage=pArgs.supervisor_image,aMigrationStaged=pArgs.migration_staged,
-                         aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract,aServiceCli=pArgs.service_cli)
+                         aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract,
+                         aServiceCli=pArgs.service_cli,aManagedTest=pArgs.managed_test)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1

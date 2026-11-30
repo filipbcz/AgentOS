@@ -383,6 +383,17 @@ jobs:
             done
             python3 scripts/verify-supervisor-image.py --cpus "$CPU_COUNT" "${options[@]}"
           done
+      - name: Verify managed pipe service through the real signed ordinary and managed sessions
+        env:
+          CPU_COUNT: ${{ matrix.cpus }}
+        run: |
+          set -euo pipefail
+          for variant in control test; do
+            python3 scripts/qemu-smoke.py --cpus "$CPU_COUNT" --session \
+              --managed-test "$variant" \
+              --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+              --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --timeout 720
+          done
       - name: Preserve paired signed images and independent evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -431,3 +442,21 @@ jobs:
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session-sv-test/secureboot-vars.txt
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session-sv-test/OVMF_VARS.secboot.fd
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session-sv-test/esp.raw
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/*.log
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/*.json
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/*.bin
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/*.ppm
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/esp-bootx64.efi
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/esp-after.efi
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/secureboot-vars.txt
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/OVMF_VARS.secboot.fd
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-control/esp.raw
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/*.log
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/*.json
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/*.bin
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/*.ppm
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/esp-bootx64.efi
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/esp-after.efi
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/secureboot-vars.txt
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/OVMF_VARS.secboot.fd
+            build/check/qemu-cpu${{ matrix.cpus }}-session-managed-test/esp.raw

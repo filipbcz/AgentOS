@@ -781,6 +781,56 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(managed.VerificationError):
                 managed.verify_absent(bad)
 
+    def test_managed_full_session_requires_raw_input_and_frame_cleanup(self):
+        fixture=load("test-verify-stage3-session.py")
+        for apics in ((7,),(7,13)):
+            first=self.managed_fixture(apics=apics,polls=1)
+            second=self.managed_fixture(service=100,runner=101,apics=apics,
+                       initially_completed=True,command="restart",polls=0)
+            prefix=first+second
+            base=fixture.transcript(True).replace(fixture.HELP.encode(),fixture.NAMED_HELP.encode(),1)
+            cut=base.index(b"services\r\ncore: running")
+            keyboard=base.index(b"echo ps2-ox\b \bk\r\n")
+            completed=(b"core: running (attempts=1)\r\ntest: completed (attempts=1)\r\n"
+                       b"shell: running (attempts=1)\r\n")
+            stopped=completed.replace(b"completed (attempts=1)",b"stopped (attempts=0)")
+            replies=[
+                ("services",completed),
+                ("service status shell",b"shell: running (attempts=1, last-result=none)\r\n"),
+                ("service status test",b"test: completed (attempts=1, last-result=0)\r\n"),
+                ("idle",b"AGENTOS RUNTIME IDLE MS=0000000000001388 TIMERS=0000000000000005 IDLE=0000000000000005\r\n"),
+                ("services",completed),
+                ("service stop test",stopped),
+                ("service status test",b"test: stopped (attempts=0, last-result=0)\r\n"),
+                ("services",stopped),
+                ("service status flaky",b"service: unavailable\r\n"),
+                ("service start unavailable-name",b"service: unavailable\r\n")]
+            middle=b"".join(cmd.encode()+b"\r\n"+reply+b"agentos> " for cmd,reply in replies)
+            boot=b"".join((f"AGENTOS TASK {'BSP' if i==0 else 'AP'} APIC={apic:016x}"
+                          " TIMER-WAKES=0000000000000003\r\n").encode() for i,apic in enumerate(apics))
+            boot+=b"AGENTOS USER PARK PID=0000000000000001 CR3=0000000000400000 STATUS=0000000000000000\r\n"
+            log=boot+(base[:cut]+middle+base[keyboard:]).replace(session.READY,session.READY+prefix,1)
+            sent=(b"service status test\rservice start test\rservice status test\rservice status test\r"
+                  b"service status test\rservice restart test\rservice status test\r"
+                  b"help\rpid\recho shell-ox\x08k\rcat /stage\rcat /missing\rrun /missing\rno-such-command\r"+
+                  b"".join(cmd.encode()+b"\r" for cmd,_ in replies))
+            def verify(raw,actual):
+                return session.verify(raw,actual,True,len(apics),aMigrationStaged=True,
+                         aFaultStaged=True,aServiceCli=session.SERVICE_CLI_MANAGED,aManagedTest="test")
+            proof=verify(log,sent)["managed_test"]
+            self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,100])
+            lo,hi=proof["interval_bytes"]
+            self.assertEqual(log[lo:hi],prefix)
+            for bad,actual in (
+                    (log,sent.replace(b"service restart test\r",b"",1)),
+                    (log.replace(b"FRAMES=OK",b"FRAMES=NO",1),sent),
+                    (log.replace(b"AGENTOS SHELL READY\r\n",b"AGENTOS TEST unexpected\r\nAGENTOS SHELL READY\r\n",1),sent),
+                    (log.replace(b"CR3=0000000000800000",b"CR3=0000000000400000",1),sent),
+                    (log.replace(b"service stop test\r\n",b"AGENTOS USER EXIT PID=0000000000000999 CR3=0000000000a00000 STATUS=0000000000000000\r\nservice stop test\r\n",1),sent),
+                    (log.replace(b"test: stopped (attempts=0, last-result=0)",b"test: completed (attempts=1, last-result=0)",1),sent)):
+                with self.assertRaises(session.VerificationError):
+                    verify(bad,actual)
+
     def test_distinct_post_adoption_cpu_coverage(self):
         for n in (1,2,4,8):
             apics=tuple(range(7,7+2*n,2))

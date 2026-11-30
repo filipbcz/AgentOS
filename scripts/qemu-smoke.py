@@ -65,6 +65,8 @@ def main():
                         help="Separate foreground ELF/fault regression through the ordinary shell")
     parser.add_argument("--supervisor-image", choices=("control","test"),
                         help="Host-only paired signed image regression")
+    parser.add_argument("--managed-test",choices=("control","test"),
+                        help="Separate signed managed pipe service session (ordinary control or managed test)")
     parser.add_argument("--guest-oom",action="store_true",help="Explicit bounded 256 MiB HPET TCG signed pair only")
     parser.add_argument("--smp-soak",action="store_true",help="Explicit separate signed 60-second runtime test, only with --basic-smp-cpus")
     parser.add_argument("--timeout", type=int, default=720)
@@ -250,8 +252,38 @@ def wait_session(process, capture, serial, predicate, description, seconds=30):
     raise TimeoutError(f"Interactive guest did not complete {description}")
 
 
+def drive_managed_test(process,capture,serial,variant):
+    managed=load("managed_test_evidence","verify-managed-test.py")
+    def exchange(command,replies):
+        offset=serial.stat().st_size
+        print(f"QEMU managed {variant}: {command!r}",flush=True)
+        capture.send(command)
+        observed=wait_session(process,capture,serial,
+            lambda data:any(data[offset:].startswith(command+b"\n"+reply) for reply in replies),
+            "managed service command "+command.decode("ascii").strip())
+        return next(reply for reply in replies if observed[offset:].startswith(command+b"\n"+reply))
+    if variant=="control":
+        for command,reply in managed.absent_steps():
+            exchange(command,(reply,))
+        return
+    for action in ("start","restart"):
+        exchange(b"service status test\r",(managed.STOPPED if action=="start" else managed.COMPLETE,))
+        offset=serial.stat().st_size
+        exchange(("service "+action+" test\r").encode("ascii"),
+                 (managed.registry(b"test: starting (attempts=1)\r\n"),))
+        wait_session(process,capture,serial,
+            lambda data:managed.SUMMARY_EXIT.search(data[offset:]),
+            "actual managed pipe runner and service exit",45)
+        for _ in range(managed.MAX_STATUS_QUERIES):
+            reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
+            if reply==managed.COMPLETE:
+                break
+        else:
+            raise TimeoutError("Manager did not collect the managed service scope")
+
+
 def run_session(process, capture, qmp, destination, runtime_process_regression=False,
-                supervisor_image=None, guest_oom=False, smp_soak=False):
+                supervisor_image=None, guest_oom=False, smp_soak=False, managed_test=None):
     serial = destination / "com1.log"
     children = list(session.SHELL_START.finditer(serial.read_bytes()))
     if len(children) != 1:
@@ -335,7 +367,11 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
                else b"exit status 0\r\nagentos> ")
         wait_session(process,capture,serial,lambda data: reply in data[offset:],
                      session.ADOPTION_COMMAND,30)
-    for step in session.steps(shell, True, aServiceCli=session.current_service_cli(supervisor_image)):
+    cli=session.current_service_cli(supervisor_image)
+    if managed_test is not None:
+        drive_managed_test(process,capture,serial,managed_test)
+        cli=session.managed_cli(managed_test)
+    for step in session.steps(shell, True, aServiceCli=cli):
         if step["screenshot"]:
             qmp.screenshot(destination / "keyboard-before.ppm")
         offset = serial.stat().st_size
@@ -368,6 +404,15 @@ def boot(args):
     basic_smp=getattr(args,"basic_smp",False)
     smp_soak=getattr(args,"smp_soak",False)
     extended=getattr(args,"x2apic",False)
+    managed_test=getattr(args,"managed_test",None)
+    if managed_test not in (None,"control","test"):
+        raise ValueError("Invalid managed test variant")
+    if managed_test is not None and (
+            args.cpus not in (1,2) or not args.session or args.memory_mib!=256 or
+            args.no_hpet or args.accel!="tcg" or extended or basic_smp or smp_soak or
+            getattr(args,"supervisor_image",None) is not None or
+            getattr(args,"runtime_process_regression",False) or getattr(args,"guest_oom",False)):
+        raise ValueError("Managed test requires its separate 1/2 CPU HPET TCG signed session")
     if extended and (args.accel!="kvm" or args.cpus!=2 or not args.session or args.no_hpet or
                      basic_smp or getattr(args,"supervisor_image",None) is not None):
         raise ValueError("x2APIC proof requires the ordinary two-CPU KVM HPET session")
@@ -402,6 +447,14 @@ def boot(args):
         if supervisor_image=="test":
             image_path = "build/supervisor-staging/test.efi"
             image_sha = identity["test"]["signed_sha256"]
+    if managed_test is not None:
+        paired=load("managed_test_image_evidence","verify-supervisor-image.py")
+        managed_identity=paired.verify_identity(root,contract=paired.CURRENT_ARCHIVE,include_managed_test=True)
+        if managed_identity["source_commit"]!=commit or managed_identity["control"]["signed_sha256"]!=image_sha:
+            raise RuntimeError("Managed test identity is not bound to the actual ordinary build")
+        if managed_test=="test":
+            image_path="build/supervisor-staging/managed-test.efi"
+            image_sha=managed_identity["managed_test"]["signed_sha256"]
     if smp_soak:
         soak_image=load("smp_soak_image","smp-soak-image.py")
         image_path="build/smp-soak-staging/test.efi"
@@ -422,6 +475,8 @@ def boot(args):
         profile += "-sv-"+supervisor_image
     elif getattr(args, "runtime_process_regression", False):
         profile += "-runtime-process-regression"
+    if managed_test is not None:
+        profile += "-managed-"+managed_test
     if extended:
         # Keep AF_UNIX paths within sockaddr_un.sun_path on CI. This profile
         # has a fixed ordinary 2-CPU KVM configuration, with optional
@@ -565,7 +620,7 @@ def boot(args):
                     console.verify(destination / "shell-screen.ppm", aLevel="info", aOutput="both")
                     if args.session:
                         run_session(process, serial_capture, qmp, destination,
-                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak)
+                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test)
                     run_succeeded = True
                     break
                 if process.poll() is not None:
@@ -642,7 +697,7 @@ def boot(args):
         raise RuntimeError(f"Missing per-CPU APIC timer evidence: {apics}")
     boot_roots=processes.verify(text, apics, ipc_staged=True, allow_ipc_workload=supervisor_image=="test",
                                 pid1_start_v2=True, require_shutdown=args.session)
-    if supervisor_image!="test" and not smp_soak:
+    if supervisor_image!="test" and not smp_soak and managed_test!="test":
         supervisor.verify_absent(text)
     # The test image must pass the full authenticated runtime session below.
     orphans.verify_absent(text)
@@ -662,7 +717,9 @@ def boot(args):
                                         aRuntimeProcess=getattr(args,"runtime_process_regression",False),
                                         aSupervisorImage=supervisor_image,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,
                                         aBasicSmp=basic_smp,aSmpSoak=smp_soak,aAdoptionContract=session.ADOPTION_COVERAGE,
-                                        aServiceCli=session.current_service_cli(supervisor_image))
+                                        aServiceCli=(session.managed_cli(managed_test) if managed_test is not None
+                                                     else session.current_service_cli(supervisor_image)),
+                                        aManagedTest=managed_test)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         if smp_soak:
@@ -744,6 +801,20 @@ def boot(args):
         receipt["guest_oom"]=session_result["runtime_oom"]
     if supervisor_image is not None:
         receipt["supervisor_image"] = supervisor_image
+    if managed_test is not None:
+        after=destination/"esp-after.efi"
+        after.unlink(missing_ok=True)
+        subprocess.run(["mcopy","-i",f"{raw}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(after)],check=True)
+        if evidence.sha256(after)!=image_sha:
+            raise RuntimeError("Signed EFI changed during managed service session")
+        lo,hi=session_result["managed_test"]["interval_bytes"]
+        log=serial.read_bytes()
+        # Exclude only the already strictly verified interval for the
+        # independent distribution absence check. The raw log is preserved.
+        supervisor.verify_absent((log[:lo]+log[hi:]).decode("ascii"))
+        receipt["managed_test_image"]=managed_test
+        receipt["managed_test_identity_sha256"]=evidence.sha256(root/"build/supervisor-staging/managed-test-identity.json")
+        receipt["esp_after_efi_sha256"]=evidence.sha256(after)
     if args.session:
         receipt["com1_input_sha256"] = evidence.sha256(destination / "com1-input.bin")
         receipt["ps2_before_sha256"] = evidence.sha256(destination / "keyboard-before.ppm")
