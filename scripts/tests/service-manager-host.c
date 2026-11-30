@@ -45,7 +45,10 @@ static int oversized_control;
  * the zombie. These controls model that interleaving separately from reap. */
 static long gKillDelayMs, gWaitChildError, gWaitNaturalStatus;
 static long gKillAcknowledgeAt[MAX_CHILDREN], gNaturalStatus[MAX_CHILDREN];
-static unsigned gChildWaitCalls, gPendingKillProbes;
+static unsigned gChildWaitCalls, gPendingKillProbes, gScopeWaitProbes;
+static long gScopeDrainAt[MAX_CHILDREN];
+static unsigned gScopeFlags[MAX_CHILDREN], gDetached[MAX_CHILDREN];
+static long gDetachProbePid,gDetachKillPid,gDetachWaitPid,gUnexpectedProbePid;
 static int gShellExitOnProbe;
 static const char gResidentConfig[]="AGENTOS-SERVICE 1\nname=flaky\nexec=/svc_flaky\nmode=resident\nchannel=release\nrestart-limit=3\n";
 static const char gOneshotConfig[]="AGENTOS-SERVICE 1\nname=maintenance\nexec=/svc_flaky\nmode=oneshot\nchannel=release\nrestart-limit=1\n";
@@ -70,7 +73,11 @@ static void reset(void) {
     gConfig=gResidentConfig;gConfigOffset=gConfigReads=0;
     gConfigOpenError=gConfigExecError=0;
     gKillDelayMs=gWaitChildError=0;gWaitNaturalStatus=-1;
-    gChildWaitCalls=gPendingKillProbes=0;gShellExitOnProbe=0;
+    gChildWaitCalls=gPendingKillProbes=gScopeWaitProbes=0;gShellExitOnProbe=0;
+    memset(gScopeDrainAt,0,sizeof(gScopeDrainAt));
+    memset(gScopeFlags,0,sizeof(gScopeFlags));
+    memset(gDetached,0,sizeof(gDetached));
+    gDetachProbePid=gDetachKillPid=gDetachWaitPid=gUnexpectedProbePid=0;
     memset(gKillAcknowledgeAt,0,sizeof(gKillAcknowledgeAt));
     for (unsigned pIndex=0;pIndex<MAX_CHILDREN;pIndex++) gNaturalStatus[pIndex]=-1;
     owner_pid=0;shell_active=shutdown_requested=fatal_error=online_announced=0;
@@ -161,7 +168,8 @@ static long mock_call(long op,long a,long b,long c) {
         case SYS_CLOSE:
             if(a>=3 && a<32) {openfds[a]=0;fdchannel[a]=0;}
             return 0;
-        case SYS_SPAWN: {
+        case SYS_SPAWN:
+        case SYS_SPAWN_FLAGS: {
             assert(count<MAX_CHILDREN && openfds[SVC_CHANNEL_FD]);
             int kind=-1;
             if(b==9 && !memcmp((const void *)a,"svc_alive",9))kind=SVC_CORE;
@@ -169,6 +177,8 @@ static long mock_call(long op,long a,long b,long c) {
                (b==10 && !memcmp((const void *)a,"/svc_flaky",10)))kind=SVC_OPTIONAL;
             if(b==5 && !memcmp((const void *)a,"shell",5))kind=SVC_SHELL;
             assert(kind>=0);
+            assert(kind==SVC_SHELL?(op==SYS_SPAWN && c==0):
+                                   (op==SYS_SPAWN_FLAGS && c==SPAWN_LIFETIME_SCOPE));
             if(failure_mode==1 || (failure_mode==2 && kind==SVC_OPTIONAL)) return -12;
             if(kind==SVC_OPTIONAL) {
                 assert(registry[SVC_CORE].state==SVC_RUNNING);
@@ -183,6 +193,7 @@ static long mock_call(long op,long a,long b,long c) {
             }
             if(kind==SVC_SHELL)
                 assert(registry[SVC_CORE].state==SVC_RUNNING);
+            gScopeFlags[count]=(unsigned)c;
             struct worker *w=&workers[count++];
             *w=(struct worker){next_pid++,ticks,kind,(int)fdchannel[SVC_CHANNEL_FD],0,0,0,0};
             return w->pid;
@@ -254,6 +265,12 @@ static long mock_call(long op,long a,long b,long c) {
             struct worker *w=from_pid(a);
             assert(w && !w->reaped);
             unsigned pIndex=(unsigned)(w-workers);
+            if(a==gDetachProbePid)gDetached[pIndex]=1;
+            if(gDetached[pIndex] || a==gUnexpectedProbePid)return -10;
+            if(gScopeDrainAt[pIndex]>ticks) {
+                assert(gScopeFlags[pIndex]==SPAWN_LIFETIME_SCOPE);
+                gScopeWaitProbes++;return -11;
+            }
             if(gShellExitOnProbe==1 && w->kind==SVC_SHELL && w->ack) {
                 // The status probe observes a live shell. Immediately after
                 // its return another CPU commits exit 0 and endpoint EOF.
@@ -288,7 +305,7 @@ static long mock_call(long op,long a,long b,long c) {
             assert(b==0 && c==0 && a>=0);
             long found=0;
             for (unsigned i=0;i<count;i++) {
-                if (workers[i].reaped || workers[i].pid<=a)continue;
+                if (workers[i].reaped || gDetached[i] || workers[i].pid<=a)continue;
                 if (!found || workers[i].pid<found) found=workers[i].pid;
             }
             return found ? found : -10;
@@ -297,6 +314,8 @@ static long mock_call(long op,long a,long b,long c) {
             struct worker *w=from_pid(a);
             assert(w && !w->reaped);
             unsigned pIndex=(unsigned)(w-workers);
+            if(a==gDetachKillPid)gDetached[pIndex]=1;
+            if(gDetached[pIndex])return -3;
             if(gNaturalStatus[pIndex]>=0)return 1;
             if(!w->killed) {
                 w->killed=1;kill_order[total_kills++]=a;
@@ -314,13 +333,17 @@ static long mock_call(long op,long a,long b,long c) {
             for(unsigned pId=0;pId<SVC_COUNT;pId++) if(registry[pId].pid==a) {
                 assert(registry[pId].fd<0 || openfds[registry[pId].fd]);
             }
+            unsigned pIndex=(unsigned)(pWorker-workers);
+            if(a==gDetachWaitPid)gDetached[pIndex]=1;
             long pStatus=mock_call(SYS_TRY_WAIT,a,0,0);
             if(pStatus!=-11)return pStatus;
             if(gWaitChildError)return gWaitChildError;
-            assert(pWorker->killed);
-            unsigned pIndex=(unsigned)(pWorker-workers);
-            if(gKillAcknowledgeAt[pIndex]>b) {ticks=b;return -110;}
-            ticks=gKillAcknowledgeAt[pIndex];
+            assert(pWorker->killed || gNaturalStatus[pIndex]>=0);
+            long pReadyAt=ticks;
+            if(gKillAcknowledgeAt[pIndex]>pReadyAt)pReadyAt=gKillAcknowledgeAt[pIndex];
+            if(gScopeDrainAt[pIndex]>pReadyAt)pReadyAt=gScopeDrainAt[pIndex];
+            if(pReadyAt>b) {ticks=b;return -110;}
+            ticks=pReadyAt;
             if(gWaitNaturalStatus>=0)gNaturalStatus[pIndex]=gWaitNaturalStatus;
             return mock_call(SYS_TRY_WAIT,a,0,0);
         }
@@ -1155,6 +1178,141 @@ static void manifestRegistrationAndManualActivation(void) {
     no_leaked_children_or_channels();
 }
 
+/* The production manager cannot observe remote stack reclamation directly.
+ * Model the documented kernel wait contract: even after leader exit/kill,
+ * collection returns EAGAIN until the complete lifetime scope is drained.
+ * Actual kernel/owner-queue behavior is separately tested in Rust. */
+static void scopedCollectionGatesRestartAndCompletion(void) {
+    reset();
+    struct record *pService=startManagedChildForTest(SVC_OPTIONAL);
+    long pOldPid=pService->pid;
+    gKillDelayMs=25;gScopeDrainAt[from_pid(pOldPid)-workers]=900;
+    struct svc_request pRequest=hostRequest(SVC_OP_RESTART,SVC_OPTIONAL);
+    assert(apply_command(&pRequest,ticks)==SVC_OK && ticks==900);
+    assert(gScopeWaitProbes && from_pid(pOldPid)->reaped && count==2 &&
+           pService->pid!=pOldPid && from_pid(pService->pid)->start==900 &&
+           pService->ready_deadline==900+READY_TIMEOUT_MS);
+    assert(kill_and_reap(pService));
+    no_leaked_children_or_channels();
+
+    /* Actual zero status is not yet consumable while a member's stack
+     * remains on a remote CPU. Neither COMPLETED nor rearm may precede it. */
+    reset();pService=startOneshot();
+    ticks=120;assert(finish_start(SVC_OPTIONAL,ticks)==1);
+    pOldPid=pService->pid;
+    unsigned pIndex=(unsigned)(from_pid(pOldPid)-workers);
+    gNaturalStatus[pIndex]=0;gScopeDrainAt[pIndex]=300;
+    assert(advance_registry(ticks)==0 && pService->pid==pOldPid &&
+           pService->state==SVC_RUNNING && !pService->statusKnown);
+    pRequest=hostRequest(SVC_OP_START,SVC_OPTIONAL);
+    assert(apply_command(&pRequest,ticks)==SVC_ALREADY_RUNNING && count==1);
+    ticks=300;
+    assert(advance_registry(ticks)==0 && !pService->pid &&
+           pService->state==SVC_COMPLETED && pService->statusKnown &&
+           pService->last_status==0 && !pService->desired);
+    no_leaked_children_or_channels();
+
+    /* A prerequisite loss must wait for the same scope, including a
+     * natural exit that races the cancellation. No successful oneshot. */
+    reset();pService=startOneshot();ticks=120;
+    assert(finish_start(SVC_OPTIONAL,ticks)==1);
+    pOldPid=pService->pid;
+    gNaturalStatus[from_pid(pOldPid)-workers]=0;
+    gScopeDrainAt[from_pid(pOldPid)-workers]=700;
+    assert(suspend_dependents(SVC_CORE) && ticks==700 &&
+           !pService->pid && pService->state==SVC_FAILED &&
+           pService->statusKnown && pService->last_status==0 &&
+           !pService->desired && count==1);
+    no_leaked_children_or_channels();
+}
+
+static void collectedCoreCannotBeWaitedTwiceOnDependencyTimeout(void) {
+    reset();
+    struct record *pCore=startManagedChildForTest(SVC_CORE);
+    long pCorePid=pCore->pid,pCoreFd=pCore->fd;
+    pCore->state=SVC_RUNNING;
+    struct record *pOptional=startManagedChildForTest(SVC_OPTIONAL);
+    long pOptionalPid=pOptional->pid;
+    gNaturalStatus[from_pid(pCorePid)-workers]=73;
+    gScopeDrainAt[from_pid(pOptionalPid)-workers]=6100;gKillDelayMs=25;
+    assert(advance_registry(ticks)==-1 && ticks==5100);
+    assert(from_pid(pCorePid)->reaped && !pCore->pid && pCore->fd==-1 &&
+           !openfds[pCoreFd] && pCore->state==SVC_FAILED && !pCore->desired &&
+           pCore->statusKnown && pCore->last_status==73);
+    assert(pOptional->pid==pOptionalPid && !from_pid(pOptionalPid)->reaped && count==2);
+    /* Shutdown can still collect the remaining scope without a second
+     * wait or kill of the already-collected prerequisite. */
+    assert(stop_all() && ticks==6100 && count==2);
+    no_leaked_children_or_channels();
+}
+
+static void scopedStopTimeoutDoesNotRearm(void) {
+    for(unsigned pMode=0;pMode<2;pMode++) {
+        for(unsigned pOp=SVC_OP_STOP;pOp<=SVC_OP_RESTART;pOp++) {
+            reset();
+            struct record *pService=pMode?startOneshot():startManagedChildForTest(SVC_OPTIONAL);
+            registry[SVC_SHELL].desired=0;
+            long pPid=pService->pid,pFd=pService->fd;
+            gScopeDrainAt[from_pid(pPid)-workers]=6100;gKillDelayMs=25;
+            struct svc_request pRequest=hostRequest(pOp,SVC_OPTIONAL);
+            assert(apply_command(&pRequest,ticks)==SVC_INTERNAL_ERROR && ticks==5100);
+            assert(!pService->desired && pService->pid==pPid && pService->fd==pFd &&
+                   openfds[pFd] && !from_pid(pPid)->reaped && count==1);
+            pRequest=hostRequest(SVC_OP_START,SVC_OPTIONAL);
+            assert(apply_command(&pRequest,ticks)==SVC_ALREADY_RUNNING && !pService->desired);
+            /* Old READY deadline/EOF must not busy-loop or re-ACK a service
+             * for which the operator already withdrew the restart intent. */
+            assert(event_deadline(ticks)==ticks+QUIET_WAKE_MS && event_mask()==0);
+            assert(advance_registry(ticks)==0 && count==1 && !pService->desired &&
+                   !from_pid(pPid)->ready_sent);
+            ticks=6100;
+            assert(advance_registry(ticks)==0 && pService->state==SVC_STOPPED &&
+                   !pService->pid && pService->fd==-1 && pService->attempts==0 &&
+                   pService->statusKnown && pService->last_status==137);
+            ticks+=RESTART_WINDOW_MS;
+            assert(advance_registry(ticks)==0 && count==1);
+            /* A new explicit invocation is now legitimate. */
+            assert(apply_command(&pRequest,ticks)==SVC_OK &&
+                   pService->pid!=pPid && count==2);
+            assert(kill_and_reap(pService));
+            no_leaked_children_or_channels();
+        }
+    }
+}
+
+static void adoptedScopeMemberMayDisappearBetweenSyscalls(void) {
+    /* A real adoption remains collectable normally. If the kernel closes
+     * its scope after enumeration, PID1 must not invent a reap or fail the
+     * entire supervisor just because the enumerated child was detached. */
+    reset();owner_pid=100;
+    workers[0]=(struct worker){201,0,99,0,0,0,0,0};
+    workers[1]=(struct worker){202,0,99,0,0,1,0,0};
+    count=2;gDetachProbePid=201;
+    assert(reap_unmanaged() && gDetached[0] && workers[1].reaped &&
+           total_exits==1 && !total_kills);
+    assert(!strstr(log_text,"PID=00000000000000c9 ") &&
+           strstr(log_text,"PID=00000000000000ca STATUS=000000000000002a"));
+    reset();owner_pid=100;count=1;
+    workers[0]=(struct worker){201,0,99,0,0,0,0,0};
+    gUnexpectedProbePid=201;
+    assert(!reap_unmanaged() && !gDetached[0] && !chars);
+
+    for(unsigned pPhase=0;pPhase<3;pPhase++) {
+        reset();owner_pid=100;count=2;
+        workers[0]=(struct worker){201,0,99,0,0,0,0,0};
+        workers[1]=(struct worker){202,0,99,0,0,1,0,0};
+        if(pPhase==0)gDetachProbePid=201;
+        if(pPhase==1)gDetachKillPid=201;
+        if(pPhase==2)gDetachWaitPid=201;
+        assert(stop_unmanaged() && gDetached[0] && workers[1].reaped &&
+               total_exits==1 && !strstr(log_text,"PID=00000000000000c9 "));
+    }
+    reset();owner_pid=100;count=1;
+    workers[0]=(struct worker){201,0,99,0,0,0,0,0};
+    gUnexpectedProbePid=201;
+    assert(!stop_unmanaged() && !gDetached[0] && !chars);
+}
+
 int main(void){
     reset();
     registry[SVC_CORE].state=SVC_RUNNING;registry[SVC_CORE].pid=101;
@@ -1188,6 +1346,11 @@ int main(void){
     oneshotCommandAndExitLifecycle();
     oneshotReadinessAndDependencyFailures();
     manifestRegistrationAndManualActivation();
+    scopedCollectionGatesRestartAndCompletion();
+    collectedCoreCannotBeWaitedTwiceOnDependencyTimeout();
+    scopedStopTimeoutDoesNotRearm();
+    adoptedScopeMemberMayDisappearBetweenSyscalls();
+    puts("Scoped services: explicit lifetime policy, collection-gated replacement and adoption races passed");
     puts("One-shot lifecycle: authenticated activation, real completion, no automatic retry, cancellation and cleanup passed");
     puts("Persistent manager lifecycle, asynchronous stops, exit races, bounded IPC, restart budget and shutdown passed");
     return 0;

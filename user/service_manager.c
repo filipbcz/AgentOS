@@ -186,9 +186,10 @@ static void finish_endpoint(struct record *service) {
     if (service->fd>=0) { close_fd(service->fd); service->fd=-1; }
 }
 
-/* The owner CPU acknowledges an accepted kill asynchronously. A fresh HPET
- * deadline bounds that acknowledgement; the old READY/control deadline may
- * already have expired. Only the completed wait consumes the exit status.
+/* The owner CPU acknowledges an accepted kill asynchronously. A fresh
+ * monotonic deadline bounds that acknowledgement and, for a scoped leader,
+ * reclamation of all its members. The old READY/control deadline may already
+ * have expired. Only the completed wait consumes the actual exit status.
  */
 static long waitForChildExit(long aPid) {
     long pDeadline=deadline(clock_ms(),stopWaitMs);
@@ -255,7 +256,13 @@ static int start_entry(unsigned id,long now) {
     if (os_call(SYS_DUP2,child_fd,SVC_CHANNEL_FD,0)!=SVC_CHANNEL_FD) {
         close_fd(manager_fd);close_fd(child_fd);return failed(id,now,-9);
     }
-    long child=os_call(SYS_SPAWN,(long)service->elf,service->elf_length,0);
+    /* Managed workers own a lifetime scope, independent of reparenting.
+     * The interactive shell is a process launcher, not a daemon scope:
+     * its ordinary jobs retain the existing PID1 adoption policy. Do not
+     * use STDIO_ONLY here; the authenticated READY channel must survive. */
+    long child=id==SVC_SHELL?
+        os_call(SYS_SPAWN,(long)service->elf,service->elf_length,0):
+        os_call(SYS_SPAWN_FLAGS,(long)service->elf,service->elf_length,SPAWN_LIFETIME_SCOPE);
     close_fd(SVC_CHANNEL_FD);
     close_fd(child_fd);
     if (child<=0 || child==owner_pid) {
@@ -395,6 +402,17 @@ static int failed(unsigned id,long now,long status) {
     return 0;
 }
 
+/* Called only with no outstanding child. Keep the actual last result,
+ * whether a natural exit or cancellation won. */
+static void markStopped(struct record *aService) {
+    aService->desired=0;
+    aService->state=SVC_STOPPED;
+    aService->attempts=0;
+    aService->ready_once=0;
+    aService->ready_since=-1;
+    aService->retry_at=0;
+}
+
 static int apply_command(const struct svc_request *req,long now) {
     if (!svcRequestValid(req)) return SVC_BAD_REQUEST;
     if (req->operation==SVC_OP_STATUS) return SVC_OK;
@@ -411,8 +429,10 @@ static int apply_command(const struct svc_request *req,long now) {
     if (pSlot==SVC_SHELL) return SVC_BAD_REQUEST;
     struct record *service=&registry[pSlot];
     if (req->operation==SVC_OP_START) {
-        if (service->desired && service->state!=SVC_FAILED &&
-            service->state!=SVC_STOPPED) return SVC_ALREADY_RUNNING;
+        /* A failed or timed-out STOP/RESTART retains the old PID until
+         * actual collection. START must not change its cancellation policy. */
+        if (service->pid>0 || (service->desired && service->state!=SVC_FAILED &&
+            service->state!=SVC_STOPPED)) return SVC_ALREADY_RUNNING;
         if (!has_dependency(pSlot)) return SVC_BAD_DEPENDENCY;
         service->desired=1;service->attempts=0;service->ready_since=-1;service->retry_at=now;
         service->state=SVC_DOWN;
@@ -426,13 +446,18 @@ static int apply_command(const struct svc_request *req,long now) {
         if (req->operation==SVC_OP_RESTART && !has_dependency(pSlot))
             return SVC_BAD_DEPENDENCY;
         long pStoppedPid=service->pid;
+        /* Withdraw the previous invocation's restart intent before the
+         * stop. If collection times out, no automatic retry may overtake
+         * the draining group. A later explicit RESTART can retry the stop. */
+        service->desired=0;
         if (!kill_and_reap(service)) return SVC_INTERNAL_ERROR;
+        markStopped(service);
         if (pStoppedPid>0 && !refreshClock(&now)) return SVC_INTERNAL_ERROR;
-        service->desired=req->operation==SVC_OP_RESTART;
-        service->attempts=0;
-        service->ready_since=-1;
-        service->retry_at=now;
-        service->state=service->desired?SVC_DOWN:SVC_STOPPED;
+        if (req->operation==SVC_OP_RESTART) {
+            service->desired=1;
+            service->retry_at=now;
+            service->state=SVC_DOWN;
+        }
     }
     // An acknowledged START/RESTART means a real child has been created.
     // READY is deliberately separate and is reported by subsequent STATUS.
@@ -514,23 +539,43 @@ static int advance_registry(long now) {
     for (unsigned id=0;id<SVC_COUNT;id++) {
         struct record *service=&registry[id];
         if (service->pid>0) {
-            // Reaping is always by the immediate owning manager process.
+            /* Scoped leaders become collectable only once every member's
+             * resources have been reclaimed. A published leader exit alone
+             * is not completion and must not trigger a replacement. */
             long status=os_call(SYS_TRY_WAIT,service->pid,0,0);
             if (status>=0) {
-                if (id==SVC_CORE &&
-                    (!suspend_dependents(SVC_CORE) || !refreshClock(&now))) return -1;
+                if (id==SVC_CORE) {
+                    /* Its status was consumed already. A dependent scope
+                     * may take time to drain or fail its bounded wait; do
+                     * not retain a stale leader PID in that error path. */
+                    service->pid=0;
+                    finish_endpoint(service);
+                    service->last_status=status;
+                    service->statusKnown=1;
+                    if (!suspend_dependents(SVC_CORE) || !refreshClock(&now)) {
+                        service->desired=0;
+                        service->state=SVC_FAILED;
+                        return -1;
+                    }
+                }
                 if (id==SVC_SHELL && status==0) {
                     finishShellExit();
                     return 0;
                 }
-                if (service->mode==serviceOneshot && service->desired &&
+                if (!service->desired) {
+                    service->pid=0;
+                    finish_endpoint(service);
+                    service->last_status=status;
+                    service->statusKnown=1;
+                    markStopped(service);
+                } else if (service->mode==serviceOneshot &&
                     service->state==SVC_RUNNING && service->ready_once && status==0)
                     completeOneshot(service);
                 else if (failed(id,now,status)!=0) return -1;
                 continue;
             }
             if (status!=-11) return -1;
-            if (service->state==SVC_STARTING) {
+            if (service->desired && service->state==SVC_STARTING) {
                 int ready=finish_start(id,now);
                 if (ready<0 || (!ready && now>=service->ready_deadline)) {
                     // Missing/invalid READY is a policy failure even if the
@@ -568,7 +613,7 @@ static long event_deadline(long now) {
         // runnable after its array position has already been visited.
         if (!service->pid && service->desired && service->state==SVC_DOWN &&
             can_start(id,now)) return now;
-        if (service->pid>0 && service->state==SVC_STARTING &&
+        if (service->pid>0 && service->desired && service->state==SVC_STARTING &&
             service->ready_deadline<next) next=service->ready_deadline;
         if (!service->pid && service->desired && service->state==SVC_BACKOFF &&
             can_start(id,now) && service->retry_at<next) next=service->retry_at;
@@ -579,7 +624,7 @@ static long event_mask(void) {
     unsigned long mask=0;
     for (unsigned id=0;id<SVC_COUNT;id++) {
         const struct record *service=&registry[id];
-        if (service->fd<0 || (service->state!=SVC_STARTING &&
+        if (service->fd<0 || !service->desired || (service->state!=SVC_STARTING &&
             !(id==SVC_SHELL && service->state==SVC_RUNNING))) continue;
         if (service->fd>=32) return -1;
         mask|=1UL<<(unsigned)service->fd;
@@ -594,6 +639,16 @@ static int registered_child(long child) {
     for (unsigned id=0;id<SVC_COUNT;id++)
         if (registry[id].pid==child) return 1;
     return 0;
+}
+
+/* A scoped member can cease to be a direct child after enumeration:
+ * its leader may close the scope on another CPU. Recheck ownership before
+ * accepting a failed operation as disappearance, never as a collected exit.
+ * PIDs are positive and never reused, so cursor=child-1 is an exact probe.
+ */
+static int noLongerOwned(long aChild) {
+    long pNext=os_call(SYS_CHILD_AFTER,aChild-1,0,0);
+    return pNext==-10 || pNext>aChild;
 }
 
 /* Record the actual consumed exit status, not a kill request or a guessed
@@ -624,7 +679,7 @@ static int reap_unmanaged(void) {
         cursor=child;
         if (registered_child(child)) continue;
         long status=os_call(SYS_TRY_WAIT,child,0,0);
-        if (status==-11) continue;
+        if (status==-11 || (status==-10 && noLongerOwned(child))) continue;
         if (status<0 || !unmanaged_exit(child,status)) return 0;
     }
 }
@@ -644,9 +699,13 @@ static int stop_unmanaged(void) {
         long status=os_call(SYS_TRY_WAIT,child,0,0);
         if (status==-11) {
             long stopped=os_call(SYS_KILL,child,0,0);
-            if (stopped!=0 && stopped!=1) return 0;
+            if (stopped!=0 && stopped!=1) {
+                if ((stopped==-3 || stopped==-1) && noLongerOwned(child)) continue;
+                return 0;
+            }
             status=waitForChildExit(child);
         }
+        if (status==-10 && noLongerOwned(child)) continue;
         if (status<0 || !unmanaged_exit(child,status)) return 0;
     }
 }
