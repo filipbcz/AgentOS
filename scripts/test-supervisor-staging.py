@@ -1259,7 +1259,13 @@ class RuntimeTests(unittest.TestCase):
             park=b"AGENTOS USER PARK PID=0000000000000001 CR3=0000000000400000 STATUS=0000000000000000\r\n"
             created=b"AGENTOS USER START PID=0000000000000001 CR3=0000000000400000\r\n"
             direct=log.replace(park,created,1)
-            self.assertEqual(verify(direct,sent,True)["managed_test"],proof)
+            direct_proof=verify(direct,sent,True)["managed_test"]
+            lo,hi=proof["interval_bytes"]
+            dlo,dhi=direct_proof["interval_bytes"]
+            shift=len(created)-len(park)
+            self.assertEqual((dlo,dhi),(lo+shift,hi+shift))
+            self.assertEqual(direct[dlo:dhi],log[lo:hi])
+            self.assertEqual({**direct_proof,"interval_bytes":[lo,hi]},proof)
             for bad in (log,direct.replace(created,created+park),direct.replace(created,created*2),
                         direct.replace(created,created.replace(b"00400000",b"00300000"))):
                 with self.assertRaises(session.VerificationError):

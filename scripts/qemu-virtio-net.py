@@ -71,19 +71,20 @@ def verify_kernel(data, cpus, *, physical_oom_dir, source_commit):
     apics = re.findall(r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) "
                        r"TIMER-WAKES=0000000000000003\r?$",text)
     require(len(apics)==cpus and len(set(apics))==cpus,"Missing real per-CPU timer evidence")
-    smoke.processes.verify(text,[int(x,16) for x in apics],ipc_staged=True,pid1_start_v2=True)
+    smoke.processes.verify(text,[int(x,16) for x in apics],ipc_staged=True,pid1_direct_v3=True)
     smoke.supervisor.verify_absent(text)
     smoke.orphans.verify_absent(text)
     smoke.cow.verify_absent(text)
     smoke.demand.verify_absent(text)
     smoke.migration.verify_boot(text)
-    smoke.service_manager.verify(text,migration_staged=True,optional_manual=True)
+    smoke.service_manager.verify(text,migration_staged=True,optional_manual=True,direct_pid1=True)
 
 
 def run(args):
     sha = smoke.evidence.sha256
     commit = subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
     build = smoke.evidence.verify_build(ROOT,commit)
+    require(build.get("boot_process_contract")=="pid1-direct-v3","Missing direct PID1 build contract")
     require(build.get("profile")=="virtio-net","Build with scripts/build.sh --virtio-net first")
     root = ROOT / "build/check" / f"qemu-virtio-net-cpu{args.cpus}"
     root.mkdir(parents=True,exist_ok=True)

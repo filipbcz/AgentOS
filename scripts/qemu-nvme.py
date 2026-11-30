@@ -227,13 +227,13 @@ def phase(args, out, raw, vars_file, esp, mode, expected_details, commit):
                                        r"TIMER-WAKES=0000000000000003\r?$", text)
                     require(len(apics) == args.cpus and len(set(apics)) == args.cpus,
                             "Missing real per-CPU timer evidence after NVMe close")
-                    smoke.processes.verify(text, [int(x, 16) for x in apics], ipc_staged=True, pid1_start_v2=True)
+                    smoke.processes.verify(text, [int(x, 16) for x in apics], ipc_staged=True, pid1_direct_v3=True)
                     smoke.supervisor.verify_absent(text)
                     smoke.orphans.verify_absent(text)
                     smoke.cow.verify_absent(text)
                     smoke.demand.verify_absent(text)
                     smoke.migration.verify_boot(text)
-                    smoke.service_manager.verify(text,migration_staged=True,optional_manual=True)
+                    smoke.service_manager.verify(text,migration_staged=True,optional_manual=True,direct_pid1=True)
                     monitor.screenshot(folder / "shell-screen.ppm")
                     smoke.console.verify(folder / "shell-screen.ppm", aLevel="info", aOutput="both")
                 # Stop the emulator process, not a guest reset or snapshot.
@@ -270,6 +270,7 @@ def run(args):
     sha = smoke.evidence.sha256
     commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
     build = smoke.evidence.verify_build(ROOT, commit)
+    require(build.get("boot_process_contract")=="pid1-direct-v3","Missing direct PID1 build contract")
     require(build.get("profile") == "nvme-block", "Build with scripts/build.sh --nvme-block first")
     root = ROOT / "build/check" / f"qemu-nvme-cpu{args.cpus}"
     root.mkdir(parents=True, exist_ok=True)

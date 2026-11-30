@@ -739,7 +739,8 @@ def boot(args):
         demand.verify_absent(text)
     allow_migration=supervisor_image=="test" or managed_test=="test"
     migration.verify_boot(text, allow_foreground=allow_migration)
-    service_manager.verify(text, migration_staged=True, allow_migration_workload=allow_migration, optional_manual=True)
+    service_manager.verify(text, migration_staged=True, allow_migration_workload=allow_migration, optional_manual=True,
+                           direct_pid1=True)
     migration_result = {"absent":True}
     session_result = None
     soak_interval=None

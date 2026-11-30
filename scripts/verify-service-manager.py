@@ -7,9 +7,10 @@ bounded restarts the manager records a FAILED service without preventing local
 shell login. The shell child does not print SHELL READY until its handshake
 was accepted. It remains a separate process, owned by an active manager root.
 
-The operational manager must be the first BSP PID 1, parked by the kernel
-between boot acceptance and TTY initialization. Runtime control/cleanup is
-checked separately by the authenticated interactive shell verifier.
+The operational manager must be the first BSP PID 1 with a private address
+space. Current boots create it directly after TTY initialization; the
+historical park/resume contract remains explicitly selectable. Runtime
+control/cleanup is checked by the authenticated interactive shell verifier.
 """
 import argparse
 import importlib.util
@@ -20,6 +21,7 @@ import sys
 
 HEX=r"[0-9a-f]{16}"
 PARK=re.compile(rf"AGENTOS USER PARK PID=({HEX}) CR3=({HEX}) STATUS=0000000000000000")
+CREATED=re.compile(rf"AGENTOS USER START PID=({HEX}) CR3=({HEX})")
 SESSION=re.compile(rf"AGENTOS MANAGER SESSION START PID=({HEX})")
 PHASE=re.compile(rf"AGENTOS MANAGER (BEGIN|ONLIN|SHUTD|ENDED) ROOT=({HEX}) COUNT=00000003")
 EVENT=re.compile(rf"AGENTOS MANAGER (START|READY|RETRY|LIMIT) ROOT=({HEX}) SERVICE=(core |flaky|shell) PID=({HEX}) ATTEMPT=([0-9a-f]{{8}})")
@@ -32,7 +34,7 @@ class VerificationError(ValueError):
 def require(value,message):
     if not value: raise VerificationError(message)
 
-def verify(text, *, migration_staged=False, allow_migration_workload=False, optional_manual=False):
+def verify(text, *, migration_staged=False, allow_migration_workload=False, optional_manual=False, direct_pid1=False):
     lines=text.splitlines()
     pMigration = None
     require(not allow_migration_workload or migration_staged,"Mixed migration contracts")
@@ -57,12 +59,13 @@ def verify(text, *, migration_staged=False, allow_migration_workload=False, opti
     start,match=starts[0]
     root=int(match[1],16)
     require(root==1,"Operational manager must retain original BSP PID 1")
-    parked=[(i,PARK.fullmatch(line)) for i,line in enumerate(lines[:start])
-            if line.startswith("AGENTOS USER PARK")]
-    require(len(parked)==1 and parked[0][1] is not None and
-            int(parked[0][1][1],16)==root and
-            int(parked[0][1][2],16)!=0 and int(parked[0][1][2],16)%4096==0,
-            "Original PID 1 never parked after boot tests or used invalid CR3")
+    prefix,pattern,forbidden=("AGENTOS USER START",CREATED,"AGENTOS USER PARK") if direct_pid1 else (
+        "AGENTOS USER PARK",PARK,"AGENTOS USER START")
+    created=[(i,pattern.fullmatch(line)) for i,line in enumerate(lines) if line.startswith(prefix)]
+    require(forbidden not in text and len(created)==1 and created[0][1] is not None and
+            created[0][0]<start and int(created[0][1][1],16)==root and
+            int(created[0][1][2],16)>0 and int(created[0][1][2],16)%4096==0,
+            "Missing, mixed or invalid original PID 1 address space")
 
     shell=[i for i,v in enumerate(lines) if v.startswith("AGENTOS SHELL START")]
     require(len(shell)==1 and shell[0]>start,"Expected one shell child after root manager startup")
@@ -77,7 +80,7 @@ def verify(text, *, migration_staged=False, allow_migration_workload=False, opti
     # cannot silently be skipped as background noise.
     events=[]
     for n in range(start+1,shell_index+1):
-        # Migration runs after the SAME parked root resumes, before it opens
+        # Historical migration runs after the root resumes, before it opens
         # the service registry. Exclude only an independently complete and
         # strictly validated subtrace; arbitrary process exits remain errors.
         if pMigration is not None and pMigration["begin_line"] <= n <= pMigration["end_line"]:
@@ -149,9 +152,11 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log",type=Path,required=True)
     parser.add_argument("--optional-manual",action="store_true",help="Require current boot without optional processes")
+    parser.add_argument("--direct-pid1",action="store_true",help="Explicit direct PID1 creation contract")
     args=parser.parse_args()
     try:
-        root,shell=verify(args.log.read_text(encoding="ascii",errors="replace"),optional_manual=args.optional_manual)
+        root,shell=verify(args.log.read_text(encoding="ascii",errors="replace"),optional_manual=args.optional_manual,
+                          direct_pid1=args.direct_pid1)
     except (VerificationError,OSError) as error:
         print(f"Service manager guest verification failed: {error}",file=sys.stderr)
         return 1

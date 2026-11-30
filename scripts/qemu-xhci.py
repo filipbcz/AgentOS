@@ -35,6 +35,7 @@ def run(args):
     sha=smoke.evidence.sha256
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
     build=smoke.evidence.verify_build(ROOT,commit)
+    require(build.get("boot_process_contract")=="pid1-direct-v3","Missing direct PID1 build contract")
     require(build.get("profile")=="xhci","Build with scripts/build.sh --xhci first")
     root=ROOT/"build/check"/f"qemu-xhci-cpu{args.cpus}"
     root.mkdir(parents=True,exist_ok=True)

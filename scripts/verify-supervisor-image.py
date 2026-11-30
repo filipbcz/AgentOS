@@ -711,7 +711,8 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
             else:
                 orphans.verify(text,cpus)
             manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test",
-                           optional_manual=contract in OPTIONAL_CONTRACTS)
+                           optional_manual=contract in OPTIONAL_CONTRACTS,
+                           direct_pid1=boot_contract=="pid1-direct-v3")
         except (processes.VerificationError,orphans.VerificationError,manager.VerificationError) as error:
             raise VerificationError("Invalid boot root/orphan evidence: "+str(error)) from error
         require(receipt.get("boot_process_contract")==boot_contract and

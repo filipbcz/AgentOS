@@ -598,7 +598,8 @@ def scenario(args):
                     smoke.cow.verify_absent(text)
                     smoke.demand.verify_absent(text)
                 smoke.migration.verify_boot(text,allow_foreground=variant=="test")
-                smoke.service_manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test",optional_manual=True)
+                smoke.service_manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test",
+                                             optional_manual=True,direct_pid1=True)
                 receipt["runtime_session"]=smoke.session.verify(data,(dest/"com1-input.bin").read_bytes(),
                     True,args.cpus,aClockMaintenanceMs=1000,aRuntimeProcess=variant is not None,
                     aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aAdoptionContract=smoke.session.ADOPTION_COVERAGE,
