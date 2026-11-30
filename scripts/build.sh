@@ -61,23 +61,21 @@ python3 "$root/scripts/verify-trap-return.py" kernel.elf
 # Preserve the exact linked ELF for symbolization of a real guest fault.
 cp kernel.elf "$out/kernel.elf"
 printf 'AgentOS stage 1\n' > stage
-for app in init fault shell svc_ok svc_fail svc_hang manager svc_alive svc_flaky; do
+for app in init fault shell svc_ok svc_fail svc_hang manager svc_alive; do
     entry="$app"
-    if [[ "$app" == svc_alive || "$app" == svc_flaky ]]; then entry=svc_worker; fi
+    if [[ "$app" == svc_alive ]]; then entry=svc_worker; fi
     gcc-13 -c "$root/user/$entry.S" -o user.o
     objects=(user.o)
-    case "$app" in init) sources=(service_manager);; shell) sources=(shell service_client);; manager) sources=(service_manager);; svc_alive|svc_flaky) sources=(svc_worker);; *) sources=();; esac
+    case "$app" in init) sources=(service_manager);; shell) sources=(shell service_client);; manager) sources=(service_manager);; svc_alive) sources=(svc_worker);; *) sources=();; esac
     for src in "${sources[@]}"; do
-        defines=()
-        if [[ "$app" == svc_flaky ]]; then defines=(-DAGENTOS_FLAKY); fi
         gcc-13 -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
-            -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large "${defines[@]}" -c "$root/user/$src.c" -o "$src.o"
+            -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large -c "$root/user/$src.c" -o "$src.o"
         objects+=("$src.o")
     done
     ld --build-id=none -z noexecstack -s -T "$root/user/user.ld" -o "$app" "${objects[@]}"
     python3 "$root/scripts/verify-user-abi.py" "$app"
 done
-files=(stage init fault shell svc_ok svc_fail svc_hang manager svc_alive svc_flaky data)
+files=(stage init fault shell svc_ok svc_fail svc_hang manager svc_alive data)
 touch -d @0 "${files[@]}"
 printf '%s\n' "${files[@]}" | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
 python3 "$root/scripts/verify-supervisor-image.py" --distribution-archive initramfs.cpio
@@ -130,7 +128,7 @@ receipt = {
     "rustc_version": run("/usr/bin/rustc", "--version"),
     "gcc_version": run("gcc-13", "-dumpfullversion"),
     "initramfs_sha256": digest(initrd),
-    "initramfs_contract": "pid1-only-v2",
+    "initramfs_contract": "optional-service-v3",
     "artifacts": {
         name: digest(out / name)
         for name in ("agentos.unsigned.efi", "agentos.efi", "db.cer", "db.esl")
@@ -149,6 +147,17 @@ sha256sum "$out/"*.efi
 if ((staging)); then
     stage_out="$out/supervisor-staging"
     mkdir "$stage_out"
+    gcc-13 -c "$root/scripts/tests/flaky-service.S" -o flaky-entry.o
+    gcc-13 -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
+        -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
+        -c "$root/scripts/tests/flaky-service.c" -o flaky-service.o
+    ld --no-undefined --build-id=none -z noexecstack -s -T "$root/user/user.ld" \
+        -o svc_flaky flaky-entry.o flaky-service.o
+    python3 "$root/scripts/verify-user-abi.py" svc_flaky
+    cp "$root/scripts/tests/flaky-service.conf" service.conf
+    chmod 644 service.conf
+    cp svc_flaky service.conf "$stage_out/"
+    touch -d @0 svc_flaky service.conf
     gcc-13 -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
         -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
         -c "$root/scripts/tests/supervisor-workload.c" -o supervisor.o
@@ -235,7 +244,7 @@ if ((staging)); then
     # Creating the file changes the common directory mtime; restore its
     # canonical metadata before packing the separate test archive.
     touch -d @0 data data/transfer.bin
-    printf '%s\n' "${files[@]}" data/transfer.bin supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
+    printf '%s\n' "${files[@]}" svc_flaky service.conf data/transfer.bin supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
     cp initramfs.cpio "$stage_out/test.cpio"
     gcc-13 -c "$root/boot/payload.S" -o payload.o
     ld -nostdlib --build-id=none -znocombreloc -T layout.ld -shared -Bsymbolic \

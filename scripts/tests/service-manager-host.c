@@ -47,6 +47,11 @@ static long gKillDelayMs, gWaitChildError, gWaitNaturalStatus;
 static long gKillAcknowledgeAt[MAX_CHILDREN], gNaturalStatus[MAX_CHILDREN];
 static unsigned gChildWaitCalls, gPendingKillProbes;
 static int gShellExitOnProbe;
+static const char gResidentConfig[]="AGENTOS-SERVICE 1\nname=flaky\nexec=/svc_flaky\nmode=resident\nchannel=release\nrestart-limit=3\n";
+static const char gOneshotConfig[]="AGENTOS-SERVICE 1\nname=maintenance\nexec=/svc_flaky\nmode=oneshot\nchannel=release\nrestart-limit=1\n";
+static const char *gConfig;
+static unsigned gConfigOffset,gConfigReads;
+static long gConfigOpenError,gConfigExecError;
 
 static void reset(void) {
     memset(workers,0,sizeof(workers));
@@ -62,6 +67,8 @@ static void reset(void) {
     core_crash_at=0;core_crashes=0;
     control_count=0;response_failure=0;oversized_control=0;shell_exit_at=1000;
     gOptionalExitStatus=42;
+    gConfig=gResidentConfig;gConfigOffset=gConfigReads=0;
+    gConfigOpenError=gConfigExecError=0;
     gKillDelayMs=gWaitChildError=0;gWaitNaturalStatus=-1;
     gChildWaitCalls=gPendingKillProbes=0;gShellExitOnProbe=0;
     memset(gKillAcknowledgeAt,0,sizeof(gKillAcknowledgeAt));
@@ -94,7 +101,9 @@ static struct control *next_control(void) {
 static struct svc_request hostRequest(unsigned aOperation,unsigned aSlot) {
     struct svc_request pRequest;
     const char *pName=0;
-    if (aOperation>=SVC_OP_START) pName=aSlot<SVC_COUNT?registry[aSlot].name:"missing";
+    if (aOperation>=SVC_OP_START)
+        pName=aSlot<SVC_COUNT && registry[aSlot].name?registry[aSlot].name:
+              aSlot==SVC_OPTIONAL?"flaky":"missing";
     assert(svcMakeRequest(&pRequest,aOperation,pName));
     return pRequest;
 }
@@ -105,6 +114,26 @@ static void add_control(unsigned operation,unsigned service,long at) {
 static long mock_call(long op,long a,long b,long c) {
     switch(op) {
         case SYS_GETPID: return 100;
+        case SYS_OPEN:
+            assert(c==0 && a && b>0);
+            if (b==sizeof(SERVICE_CONFIG_PATH)-1 &&
+                !memcmp((const char *)a,SERVICE_CONFIG_PATH,(unsigned)b)) {
+                if (gConfigOpenError) return gConfigOpenError;
+                if (!gConfig) return -2;
+                assert(!openfds[3]);openfds[3]=1;return 3;
+            }
+            if (gConfigExecError) return gConfigExecError;
+            assert(!openfds[3]);openfds[3]=1;return 3;
+        case SYS_READ: {
+            assert(a==3 && openfds[3] && gConfig && c>0);
+            unsigned pLength=(unsigned)strlen(gConfig);
+            unsigned pCount=pLength-gConfigOffset;
+            if (pCount>(unsigned)c) pCount=(unsigned)c;
+            if (pCount>7) pCount=7;
+            memcpy((void *)b,gConfig+gConfigOffset,pCount);
+            gConfigOffset+=pCount;gConfigReads++;
+            return pCount;
+        }
         case SYS_MONOTONIC_MS: return ticks;
         case SYS_WRITE:
             assert(a==1 && b && c>0 && c<=256);
@@ -136,7 +165,8 @@ static long mock_call(long op,long a,long b,long c) {
             assert(count<MAX_CHILDREN && openfds[SVC_CHANNEL_FD]);
             int kind=-1;
             if(b==9 && !memcmp((const void *)a,"svc_alive",9))kind=SVC_CORE;
-            if(b==9 && !memcmp((const void *)a,"svc_flaky",9))kind=SVC_OPTIONAL;
+            if((b==9 && !memcmp((const void *)a,"svc_flaky",9)) ||
+               (b==10 && !memcmp((const void *)a,"/svc_flaky",10)))kind=SVC_OPTIONAL;
             if(b==5 && !memcmp((const void *)a,"shell",5))kind=SVC_SHELL;
             assert(kind>=0);
             if(failure_mode==1 || (failure_mode==2 && kind==SVC_OPTIONAL)) return -12;
@@ -364,7 +394,7 @@ static void fragmentedManagerOutput(void) {
         reset();gWriteChunk=pChunks[pIndex];
         assert(runServiceManager()==0);
         assert(chars==pLength && !memcmp(log_text,pExpected,pLength));
-        assert(gWriteCalls>pWrites && count==5 && total_exits==5 && total_kills==1);
+        assert(gWriteCalls>pWrites && count==2 && total_exits==2 && total_kills==1);
     }
     const long pFailures[]={0,-5,257};
     for (unsigned pIndex=0;pIndex<sizeof(pFailures)/sizeof(pFailures[0]);pIndex++) {
@@ -492,22 +522,22 @@ static void namedControlAndWireValidation(void) {
 static void normal_session(void) {
     reset();
     assert(runServiceManager()==0);
-    assert(count==5 && total_exits==5 && total_kills==1);
+    assert(count==2 && total_exits==2 && total_kills==1);
     assert(ticks>=1000 && sleeps>0 && sleeps<50);
     assert(registry[SVC_CORE].state==SVC_STOPPED &&
            registry[SVC_OPTIONAL].state==SVC_STOPPED &&
            registry[SVC_SHELL].state==SVC_STOPPED);
-    assert(registry[SVC_CORE].attempts==1 && registry[SVC_OPTIONAL].attempts==3 &&
+    assert(registry[SVC_CORE].attempts==1 && registry[SVC_OPTIONAL].attempts==0 &&
            registry[SVC_SHELL].attempts==1);
     assert(strstr(log_text,"AGENTOS MANAGER BEGIN ROOT=0000000000000064"));
     assert(strstr(log_text,"AGENTOS MANAGER ONLIN ROOT=0000000000000064"));
-    assert(strstr(log_text,"AGENTOS SHELL START PID=0000000000000069"));
+    assert(strstr(log_text,"AGENTOS SHELL START PID=0000000000000066"));
     assert(strstr(log_text,"AGENTOS MANAGER SHUTD ROOT=0000000000000064"));
     assert(strstr(log_text,"AGENTOS MANAGER ENDED ROOT=0000000000000064"));
     unsigned ready_count=0;
     const char *scan=log_text;
     while((scan=strstr(scan,"AGENTOS MANAGER READY"))){ready_count++;scan++;}
-    assert(ready_count==4); // core once, flaky three times; shell handshake separate
+    assert(ready_count==1); // core once; shell handshake separate; optional never started
     reset();spoof_control=1;
     assert(runServiceManager()==0 && spoof_control_sent &&
            total_kills==1 && registry[SVC_CORE].state==SVC_STOPPED);
@@ -534,6 +564,7 @@ static void dependency_failure_and_restart_window(void) {
      */
     reset();
     core_crash_at=700;
+    add_control(SVC_OP_START,SVC_OPTIONAL,100);
     assert(runServiceManager()==0);
     unsigned core_starts=0,shell_starts=0,flaky_starts=0;
     for (unsigned i=0;i<count;i++) {
@@ -722,7 +753,7 @@ static void full_loop_command_lifecycle(void) {
         assert(command->answered && command->answered_at==600 &&
                command->result==SVC_OK && command->state==SVC_STARTING &&
                command->attempts==1);
-        assert(starts_of(SVC_OPTIONAL)==6);
+        assert(starts_of(SVC_OPTIONAL)==3);
         unsigned starts_at_command=0;
         for (unsigned i=0;i<count;i++)
             if (workers[i].kind==SVC_OPTIONAL && workers[i].start==600) starts_at_command++;
@@ -732,10 +763,11 @@ static void full_loop_command_lifecycle(void) {
     /* Ordinary STOP is persistent intent. Later core recovery must restore
      * the terminal without reviving the deliberately stopped optional child. */
     reset();shell_exit_at=1200;core_crash_at=700;
+    add_control(SVC_OP_START,SVC_OPTIONAL,100);
     add_control(SVC_OP_STOP,SVC_OPTIONAL,600);
     assert(runServiceManager()==0 && core_crashes==1);
-    assert(controls[0].answered && controls[0].state==SVC_STOPPED &&
-           controls[0].attempts==0 && controls[0].result==SVC_OK);
+    assert(controls[1].answered && controls[1].state==SVC_STOPPED &&
+           controls[1].attempts==0 && controls[1].result==SVC_OK);
     assert(starts_of(SVC_CORE)==2 && starts_of(SVC_SHELL)==2 &&
            starts_of(SVC_OPTIONAL)==3);
     no_leaked_children_or_channels();
@@ -767,6 +799,7 @@ static void bounded_control_failures(void) {
     // An optional allocation failure consumes a finite startup budget,
     // closes both channel ends, and leaves the diagnostic shell usable.
     reset();failure_mode=2;
+    add_control(SVC_OP_START,SVC_OPTIONAL,100);
     assert(runServiceManager()==0 && starts_of(SVC_CORE)==1 &&
            starts_of(SVC_OPTIONAL)==0 && registry[SVC_OPTIONAL].attempts==3 &&
            starts_of(SVC_SHELL)==1);
@@ -973,7 +1006,7 @@ static struct record *startOneshot(void) {
 static void oneshotCommandAndExitLifecycle(void) {
     /* Real full manager loop: no optional autostart, two explicitly
      * requested executions, each READY/ACK and independently collected. */
-    reset();prepareOneshot();gOptionalExitStatus=0;shell_exit_at=1400;
+    reset();gConfig=gOneshotConfig;gOptionalExitStatus=0;shell_exit_at=1400;
     add_control(SVC_OP_STATUS,SVC_OPTIONAL,200);
     add_control(SVC_OP_START,SVC_OPTIONAL,300);
     add_control(SVC_OP_STATUS,SVC_OPTIONAL,350);
@@ -1079,14 +1112,59 @@ static void oneshotReadinessAndDependencyFailures(void) {
     assert(!can_start(SVC_OPTIONAL,100) && can_start(SVC_SHELL,100));
 }
 
+static void manifestRegistrationAndManualActivation(void) {
+    reset();gConfig=NULL;
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,100);
+    add_control(SVC_OP_START,SVC_OPTIONAL,200);
+    add_control(SVC_OP_STOP,SVC_OPTIONAL,300);
+    add_control(SVC_OP_RESTART,SVC_OPTIONAL,400);
+    assert(runServiceManager()==0 && registry_valid());
+    assert(controls[0].answered && controls[0].state==SVC_UNAVAILABLE && !controls[0].attempts);
+    for (unsigned i=1;i<4;i++)
+        assert(controls[i].answered && controls[i].result==SVC_NOT_AVAILABLE &&
+               controls[i].state==SVC_UNAVAILABLE);
+    assert(starts_of(SVC_CORE)==1 && starts_of(SVC_SHELL)==1 &&
+           !starts_of(SVC_OPTIONAL) && !gConfigReads &&
+           registry[SVC_OPTIONAL].state==SVC_UNAVAILABLE);
+    no_leaked_children_or_channels();
+
+    reset();
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,100);
+    add_control(SVC_OP_START,SVC_OPTIONAL,200);
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,800);
+    assert(runServiceManager()==0 && controls[0].state==SVC_STOPPED &&
+           controls[1].state==SVC_STARTING && controls[2].state==SVC_FAILED &&
+           controls[2].attempts==3 && starts_of(SVC_OPTIONAL)==3);
+    assert(gConfigReads>1 && times[0]==200 && times[1]-times[0]>=140 &&
+           times[2]-times[1]>=180);
+    for(unsigned i=0;i<count;i++) if(workers[i].kind==SVC_OPTIONAL)
+        assert(workers[i].start>=200 && workers[i].ack && workers[i].reaped);
+    no_leaked_children_or_channels();
+
+    const char *pInvalid[]={"bad",
+        "AGENTOS-SERVICE 1\nname=other\nexec=/shell\nmode=resident\nchannel=retain\nrestart-limit=3\n"};
+    for(unsigned i=0;i<sizeof(pInvalid)/sizeof(pInvalid[0]);i++) {
+        reset();gConfig=pInvalid[i];
+        assert(runServiceManager()==0 && registry[SVC_OPTIONAL].state==SVC_UNAVAILABLE &&
+               !starts_of(SVC_OPTIONAL) && strstr(log_text,"AGENTOS MANAGER CONFIG ERROR STATUS=ffffffffffffffea"));
+        no_leaked_children_or_channels();
+    }
+    reset();gConfigExecError=-2;
+    assert(runServiceManager()==0 && registry[SVC_OPTIONAL].state==SVC_UNAVAILABLE &&
+           !starts_of(SVC_OPTIONAL) && strstr(log_text,"AGENTOS MANAGER CONFIG ERROR STATUS=fffffffffffffffe"));
+    no_leaked_children_or_channels();
+}
+
 int main(void){
     reset();
     registry[SVC_CORE].state=SVC_RUNNING;registry[SVC_CORE].pid=101;
     registry[SVC_OPTIONAL].state=SVC_RUNNING;registry[SVC_OPTIONAL].pid=102;
     registry[SVC_OPTIONAL].ready_since=100;
-    assert(!can_start(SVC_SHELL,100));
-    assert(event_deadline(100)==100+RESTART_WINDOW_MS);
-    assert(can_start(SVC_SHELL,100+RESTART_WINDOW_MS));
+    assert(can_start(SVC_SHELL,100));
+    assert(!can_start(SVC_OPTIONAL,100));
+    assert(event_deadline(100)==100);
+    shell_active=1;
+    assert(can_start(SVC_OPTIONAL,100));
     remoteKillWaitsForActualOwnerExit();
     failedKillWaitPreservesIdentityAndEndpoint();
     naturalExitWinsAcceptedKillWithoutStatusRewrite();
@@ -1109,6 +1187,7 @@ int main(void){
     bounded_control_failures();
     oneshotCommandAndExitLifecycle();
     oneshotReadinessAndDependencyFailures();
+    manifestRegistrationAndManualActivation();
     puts("One-shot lifecycle: authenticated activation, real completion, no automatic retry, cancellation and cleanup passed");
     puts("Persistent manager lifecycle, asynchronous stops, exit races, bounded IPC, restart budget and shutdown passed");
     return 0;

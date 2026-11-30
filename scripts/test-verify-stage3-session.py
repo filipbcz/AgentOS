@@ -124,6 +124,81 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(v.VerificationError):
             v.verify(new,v.transmitted_input(9),aServiceCli=v.SERVICE_CLI_NAMED)
 
+    def test_optional_service_commands_and_real_exit_intervals(self):
+        absent=v.steps(9,aServiceCli=v.SERVICE_CLI_ABSENT)
+        staged=v.steps(9,aServiceCli=v.SERVICE_CLI_STAGED)
+        self.assertEqual([s["command"] for s in absent],[s["command"] for s in staged])
+        self.assertEqual(v.transmitted_input(9,aServiceCli=v.SERVICE_CLI_ABSENT),
+                         v.transmitted_input(9,aServiceCli=v.SERVICE_CLI_STAGED))
+        self.assertEqual(sum(s["wait_exits"] for s in absent),0)
+        self.assertEqual(sum(s["wait_exits"] for s in staged),6)
+        stopped=registry("stopped",0).encode()+b"agentos> "
+        start=b"service start flaky\r\n"
+        stop=b"service stop flaky\r\n"
+        restart=b"service restart flaky\r\n"
+        early=(start+stop+
+               b"AGENTOS USER KILL PID=000000000000000a PARENT=0000000000000001 STATUS=0000000000000089\r\n"+
+               stopped)
+        first=start+b"".join(worker_exit(pid).encode() for pid in (11,12,13))+stop+stopped
+        again=restart+b"".join(worker_exit(pid).encode() for pid in (14,15,16))+stop+stopped
+        data=early+b"idle\r\n"+first+again
+        exits,proof=v.verify_optional_service_events(data,1,9,0x300000,set(),True)
+        self.assertEqual([r["pid"] for r in proof["started"]],[11,12,13])
+        self.assertEqual([r["pid"] for r in proof["restarted"]],[14,15,16])
+        self.assertEqual(len(exits),3)
+        # Real kernel diagnostics may interrupt the terminal's echo.
+        record=worker_exit(10).encode()
+        interleaved=data.replace(
+            stop+b"AGENTOS USER KILL PID=000000000000000a PARENT=0000000000000001 STATUS=0000000000000089\r\n",
+            b"service st"+record+b"op flaky\r\n",1)
+        self.assertEqual(v.verify_optional_service_events(interleaved,1,9,0x300000,set(),True)[1]["early_terminated"],
+                         [{"pid":10,"cr3":0x200000,"status":42}])
+        for bad in (data.replace(start,b"service st"+worker_exit(17).encode()+b"art flaky\r\n",1),data.replace(worker_exit(12).encode(),b""),
+                    data.replace(worker_exit(14).encode(),worker_exit(11).encode()),
+                    data.replace(worker_exit(14).encode(),worker_exit(14).replace("002a","0000").encode()),
+                    data.replace(b"idle\r\n",worker_exit(17).encode()+b"idle\r\n"),
+                    data+worker_exit(17).encode()):
+            with self.assertRaises(v.VerificationError):
+                v.verify_optional_service_events(bad,1,9,0x300000,set(),True)
+        self.assertFalse(v.verify_optional_service_events(b"service: unavailable\r\n",1,9,0x300000,set(),False)[1]["present"])
+        with self.assertRaises(v.VerificationError):
+            v.verify_optional_service_events(data,1,9,0x300000,set(),False)
+        with self.assertRaises(v.VerificationError):
+            v.verify_optional_service_events(data,1,9,0x200000,set(),True)
+
+    def test_complete_ordinary_session_rejects_absent_optional_activity(self):
+        original=transcript()
+        start=original.index(b"services\r\ncore: running")
+        end=original.index(b"exit\r\nAGENTOS SHELL EXIT")
+        initial=registry("unavailable",0).replace("flaky:","optional:",1)
+        unavailable="service: unavailable\r\n"
+        replies=[
+            ("services",initial),
+            ("service status shell","shell: running (attempts=1, last-result=none)\r\n"),
+            ("service status flaky",unavailable),
+            ("service start flaky",unavailable),("service stop flaky",unavailable),
+            ("services",initial),
+            ("idle","AGENTOS RUNTIME IDLE MS=0000000000001388 TIMERS=0000000000000005 IDLE=0000000000000005\r\n"),
+            ("services",initial),
+            ("service start flaky",unavailable),("service status flaky",unavailable),
+            ("services",initial),("service stop flaky",unavailable),
+            ("service restart flaky",unavailable),("service status flaky",unavailable),
+            ("service stop flaky",unavailable),("services",initial),
+            ("service start unavailable-name",unavailable),
+        ]
+        middle="".join(cmd+"\r\n"+reply+"agentos> " for cmd,reply in replies).encode()
+        current=(original[:start]+middle+original[end:]).replace(HELP.encode(),NAMED_HELP.encode(),1)
+        sent=b"help\rpid\recho shell-ox\x08k\rcat /stage\rcat /missing\rrun /missing\rno-such-command\r"+b"".join((cmd+"\r").encode() for cmd,_ in replies)+b"exit\r"
+        proof=v.verify(current,sent,aServiceCli=v.SERVICE_CLI_ABSENT)
+        self.assertFalse(proof["optional_service"]["present"])
+        self.assertEqual(proof["restarted_pids"],[])
+        for bad,actual in ((current.replace(b"idle\r\n",worker_exit(10).encode()+b"idle\r\n",1),sent),
+                           (current.replace(b"optional: unavailable",b"flaky: stopped",1),sent),
+                           (current,sent.replace(b"service stop flaky\r",b"",1)),
+                           (current,None)):
+            with self.assertRaises(v.VerificationError):
+                v.verify(bad,actual,aServiceCli=v.SERVICE_CLI_ABSENT)
+
     def test_separate_runtime_programs_require_actual_exit_fault_and_same_shell(self):
         # This fixture intentionally uses disjoint PIDs from subsequent
         # service restart events. The real QEMU driver obtains all bytes.

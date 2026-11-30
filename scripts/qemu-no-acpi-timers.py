@@ -417,7 +417,7 @@ def scenario(args):
     variant_suffix="" if variant is None else "-sv-"+variant
     if variant is not None:
         paired=smoke.load("clock_supervisor_images","verify-supervisor-image.py")
-        identity=paired.verify_identity(ROOT)
+        identity=paired.verify_identity(ROOT,contract=paired.CURRENT_ARCHIVE)
         if variant=="test":
             image_path=ROOT/"build/supervisor-staging/test.efi"
             digest=identity["test"]["signed_sha256"]
@@ -597,11 +597,11 @@ def scenario(args):
                     smoke.cow.verify_absent(text)
                     smoke.demand.verify_absent(text)
                 smoke.migration.verify_boot(text,allow_foreground=variant=="test")
-                smoke.service_manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test")
+                smoke.service_manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test",optional_manual=True)
                 receipt["runtime_session"]=smoke.session.verify(data,(dest/"com1-input.bin").read_bytes(),
                     True,args.cpus,aClockMaintenanceMs=1000,aRuntimeProcess=variant is not None,
                     aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aAdoptionContract=smoke.session.ADOPTION_COVERAGE,
-                    aServiceCli=smoke.session.SERVICE_CLI_NAMED)
+                    aServiceCli=smoke.session.current_service_cli(variant))
                 receipt["migration_contract"]="foreground-v1"
                 receipt["migration"]=receipt["runtime_session"].get("runtime_migration",{"absent":True})
                 receipt["fault_contract"]="staged-v1"

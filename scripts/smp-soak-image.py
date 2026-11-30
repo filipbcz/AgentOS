@@ -100,7 +100,7 @@ def build(root=ROOT):
     stage=out/DIRECTORY
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=root,text=True).strip()
     provenance=evidence.verify_build(root,commit)
-    images.verify_archive_contract(provenance,images.PID1_ONLY)
+    images.verify_archive_contract(provenance,images.CURRENT_ARCHIVE)
     require(provenance.get("profile")=="default" and not subprocess.check_output(
         ["git","status","--porcelain","--untracked-files=normal"],cwd=root),
         "SMP staging needs the clean ordinary build")
@@ -136,7 +136,7 @@ def build(root=ROOT):
             shutil.copyfile(work/name,stage/name)
         shutil.copyfile(out/"kernel.elf",work/"kernel.elf")
         archive=(out/"initramfs.cpio").read_bytes()
-        test_archive=append_client(archive,elf,contract=images.PID1_ONLY,adoption=adoption_elf)
+        test_archive=append_client(archive,elf,contract=images.CURRENT_ARCHIVE,adoption=adoption_elf)
         (stage/"test.cpio").write_bytes(test_archive)
         for name,cpio in (("control.relinked",archive),("test.unsigned",test_archive)):
             (work/"initramfs.cpio").write_bytes(cpio)
@@ -151,7 +151,7 @@ def build(root=ROOT):
         keys=Path(os.environ.get("XDG_DATA_HOME",str(Path.home()/".local/share")))/"agentos/stage1-test-keys"
         command("sbsign","--key",str(keys/"db.key"),"--cert",str(keys/"db.crt"),
                 "--output",str(stage/"test.efi"),str(stage/"test.unsigned.efi"))
-    identity=verify_image(root,stage/"test.efi",commit,adoption=True)
+    identity=verify_image(root,stage/"test.efi",commit,contract=images.CURRENT_ARCHIVE,adoption=True)
     (stage/"identity.json").write_text(json.dumps(identity,indent=2,sort_keys=True)+"\n")
     print("Signed separate SMP soak image:",json.dumps(identity,sort_keys=True),flush=True)
 

@@ -32,7 +32,7 @@ class VerificationError(ValueError):
 def require(value,message):
     if not value: raise VerificationError(message)
 
-def verify(text, *, migration_staged=False, allow_migration_workload=False):
+def verify(text, *, migration_staged=False, allow_migration_workload=False, optional_manual=False):
     lines=text.splitlines()
     pMigration = None
     require(not allow_migration_workload or migration_staged,"Mixed migration contracts")
@@ -69,6 +69,10 @@ def verify(text, *, migration_staged=False, allow_migration_workload=False):
     shell_index=shell[0]
     ready=[i for i,v in enumerate(lines) if v=="AGENTOS SHELL READY"]
     require(len(ready)==1 and ready[0]>shell_index,"Shell did not acknowledge manager readiness")
+    if optional_manual:
+        require(not any(line.startswith(("AGENTOS USER ","AGENTOS IPC ","AGENTOS MANAGER ","AGENTOS SHELL "))
+                        for line in lines[shell_index+1:ready[0]]),
+                "Unexpected optional/process activity before actual shell READY")
     # Strict event order; unknown process exits or malformed manager events
     # cannot silently be skipped as background noise.
     events=[]
@@ -117,39 +121,42 @@ def verify(text, *, migration_staged=False, allow_migration_workload=False):
     require(core>root and core not in seen,"Invalid core PID")
     seen.add(core)
     event("ready","core",core,1)
-    for attempt in (1,2,3):
-        child=event("start","flaky",attempt=attempt)
-        require(child>0 and child not in seen and child!=core,"Flaky worker PID reused")
-        seen.add(child)
-        event("ready","flaky",child,attempt)
-        require(i<len(events) and events[i][0]=="exit","Flaky service did not actually terminate")
-        ex_pid,cr3,status=events[i][1]
-        require(ex_pid==child and cr3!=0 and cr3%4096==0 and status==42,
-                "Flaky worker exited with wrong PID, CR3 or crash status")
-        i+=1
-        if attempt<3: event("retry","flaky",0,attempt)
-        else: event("limit","flaky",0,attempt)
+    if not optional_manual:
+        for attempt in (1,2,3):
+            child=event("start","flaky",attempt=attempt)
+            require(child>0 and child not in seen and child!=core,"Flaky worker PID reused")
+            seen.add(child)
+            event("ready","flaky",child,attempt)
+            require(i<len(events) and events[i][0]=="exit","Flaky service did not actually terminate")
+            ex_pid,cr3,status=events[i][1]
+            require(ex_pid==child and cr3!=0 and cr3%4096==0 and status==42,
+                    "Flaky worker exited with wrong PID, CR3 or crash status")
+            i+=1
+            if attempt<3: event("retry","flaky",0,attempt)
+            else: event("limit","flaky",0,attempt)
     require(i<len(events) and events[i]==("onlin",(root,)),
-            "Manager did not remain online after bounded service failure")
+            "Manager did not announce readiness at the required point")
     i+=1
     shell_pid=event("start","shell",attempt=1)
     require(shell_pid!=root and shell_pid not in seen and shell_pid>0,
             "Shell reuses worker/root PID")
     seen.add(shell_pid)
     require(i<len(events) and events[i]==("shell_start",(shell_pid,)) and i==len(events)-1,
-            "Shell child started before dependency probation or had wrong PID")
+            "Shell child startup has unexpected events or wrong PID")
     return root,shell_pid
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log",type=Path,required=True)
+    parser.add_argument("--optional-manual",action="store_true",help="Require current boot without optional processes")
     args=parser.parse_args()
     try:
-        root,shell=verify(args.log.read_text(encoding="ascii",errors="replace"))
+        root,shell=verify(args.log.read_text(encoding="ascii",errors="replace"),optional_manual=args.optional_manual)
     except (VerificationError,OSError) as error:
         print(f"Service manager guest verification failed: {error}",file=sys.stderr)
         return 1
-    print(f"Verified operational root {root}, three authenticated restart-limited attempts and child shell {shell}")
+    mode="without optional boot activity" if args.optional_manual else "with three authenticated restart-limited attempts"
+    print(f"Verified operational root {root} {mode} and child shell {shell}")
     return 0
 
 if __name__=="__main__":

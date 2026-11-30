@@ -10,15 +10,9 @@
 
 static long mock_call(long,long,long,long);
 #define os_call mock_call
-#define AGENTOS_FLAKY 1
-#define runServiceWorker runFlakyWorker
-#include "../../user/svc_worker.c"
-#undef runServiceWorker
-#undef AGENTOS_FLAKY
+#include "flaky-service.c"
 #define runServiceWorker runStableWorker
-#define close_unrelated close_stable_unrelated
 #include "../../user/svc_worker.c"
-#undef close_unrelated
 #undef runServiceWorker
 #undef os_call
 

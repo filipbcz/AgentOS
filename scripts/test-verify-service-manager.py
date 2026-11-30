@@ -36,6 +36,20 @@ class ManagerEvidenceTests(unittest.TestCase):
     def test_good_registry_dependency_crash_budget_and_shell(self):
         self.assertEqual(v.verify(transcript()),(1,105))
 
+    def test_current_boot_has_no_optional_activity(self):
+        old=transcript()
+        lines=old.splitlines()
+        current="\r\n".join(lines[:5]+lines[17:])+"\r\n"
+        self.assertEqual(v.verify(current,optional_manual=True),(1,105))
+        self.rejected(current)
+        with self.assertRaises(v.VerificationError):
+            v.verify(old,optional_manual=True)
+        for bad in (current.replace("AGENTOS MANAGER ONLIN", "AGENTOS MANAGER BOGUS"),
+                    current.replace("AGENTOS SHELL READY",
+                        "AGENTOS USER EXIT PID=000000000000006a CR3=0000000000800000 STATUS=000000000000002a\r\nAGENTOS SHELL READY")):
+            with self.assertRaises(v.VerificationError):
+                v.verify(bad,optional_manual=True)
+
     def rejected(self,s):
         with self.assertRaises(v.VerificationError):v.verify(s)
 

@@ -100,7 +100,7 @@ def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
     require(kernel==(out/"kernel.elf").read_bytes() and cpio==(out/"initramfs.cpio").read_bytes(),
             "Actual signed payload differs from build")
     entries=images.verify_distribution(cpio,contract=contract)
-    require(len(entries)==(13 if contract==images.SHARED_TRANSFER else 11 if contract==images.PID1_ONLY else 12),"Unexpected distribution entries")
+    require(len(entries)==(10 if contract==images.OPTIONAL_SERVICE else 13 if contract==images.SHARED_TRANSFER else 11 if contract==images.PID1_ONLY else 12),"Unexpected distribution entries")
     require(hashlib.sha256(cpio).hexdigest()==build["initramfs_sha256"],"Wrong initramfs provenance")
     # Use the exact public certificate covered by the build provenance.
     cert=Path(efi).parent/"verified-db.pem"

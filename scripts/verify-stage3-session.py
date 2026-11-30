@@ -176,11 +176,58 @@ def literal(aText):
 
 SERVICE_CLI_HISTORICAL="fixed-service-cli-v1"
 SERVICE_CLI_NAMED="named-service-cli-v2"
+SERVICE_CLI_ABSENT="optional-absent-cli-v3"
+SERVICE_CLI_STAGED="optional-staged-cli-v3"
+OPTIONAL_CLI=(SERVICE_CLI_ABSENT,SERVICE_CLI_STAGED)
+SERVICE_CLI_CONTRACTS=(SERVICE_CLI_HISTORICAL,SERVICE_CLI_NAMED,*OPTIONAL_CLI)
+
+
+def current_service_cli(variant):
+    # Explicit scenario identity, never select a contract from guest text.
+    require(variant in (None,"control","test"),"Unknown signed image variant")
+    return SERVICE_CLI_STAGED if variant=="test" else SERVICE_CLI_ABSENT
+
+
+def optional_registry(state,attempts):
+    if state=="unavailable":
+        return registry_text(state,attempts).replace("flaky:","optional:",1)
+    return registry_text(state,attempts)
+
+
+def optional_commands(present):
+    # The same exact input is used in ordinary/control and staged sessions.
+    # Only the presence established by the signed archive changes outcomes.
+    absent="service: unavailable\r\n"
+    def registry(state,attempts):
+        return optional_registry(state,attempts) if present else absent
+    def detail(state,attempts,result):
+        return f"flaky: {state} (attempts={attempts}, last-result={result})\r\n" if present else absent
+    initial=optional_registry("stopped" if present else "unavailable",0)
+    failed=optional_registry("failed" if present else "unavailable",3 if present else 0)
+    return [
+        ("services",initial,0),
+        ("service status shell","shell: running (attempts=1, last-result=none)\r\n",0),
+        ("service status flaky",detail("stopped",0,"none"),0),
+        ("service start flaky",registry("starting",1),0),
+        ("service stop flaky",registry("stopped",0),0),
+        ("services",initial,0),
+        ("idle",None,0),
+        ("services",initial,0),
+        ("service start flaky",registry("starting",1),3 if present else 0),
+        ("service status flaky",detail("failed",3,"42"),0),
+        ("services",failed,0),
+        ("service stop flaky",registry("stopped",0),0),
+        ("service restart flaky",registry("starting",1),3 if present else 0),
+        ("service status flaky",detail("failed",3,"42"),0),
+        ("service stop flaky",registry("stopped",0),0),
+        ("services",initial,0),
+        ("service start unavailable-name",absent,0),
+    ]
 
 
 def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
-    require(aServiceCli in (SERVICE_CLI_HISTORICAL,SERVICE_CLI_NAMED),"Unknown service CLI contract")
-    pServiceHelp = ("service start|stop|restart|status NAME\r\n" if aServiceCli==SERVICE_CLI_NAMED
+    require(aServiceCli in SERVICE_CLI_CONTRACTS,"Unknown service CLI contract")
+    pServiceHelp = ("service start|stop|restart|status NAME\r\n" if aServiceCli!=SERVICE_CLI_HISTORICAL
                     else "service start|stop|restart core|flaky\r\n")
     pHelp = ("help       List commands\r\npid        Show process ID\r\n"
              "echo TEXT  Print text\r\ncat PATH   Read an initramfs file\r\n"
@@ -215,11 +262,16 @@ def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
             ("service status shell","shell: running (attempts=1, last-result=none)\r\n"),
             ("service start unavailable-name","service: unavailable\r\n"),
         ]
+    optional_wait={}
+    if aServiceCli in OPTIONAL_CLI:
+        current=optional_commands(aServiceCli==SERVICE_CLI_STAGED)
+        pCommands=pCommands[:7]+[(command,reply) for command,reply,_ in current]
+        optional_wait={7+i:wait for i,(_,_,wait) in enumerate(current)}
     if aKeyboard:
         pCommands.append(("echo ps2-ox\x08k","ps2-ok\r\n"))
     pCommands.append(("exit","AGENTOS SHELL EXIT\r\n"))
     pSteps = []
-    for pCommand,pReply in pCommands:
+    for pIndex,(pCommand,pReply) in enumerate(pCommands):
         pEcho = pCommand.replace("\x08", "\x08 \x08")+"\r\n"
         pReplyPattern = literal(pReply) if pReply is not None else IDLE.pattern.decode()
         pPattern = literal(pEcho)+pReplyPattern
@@ -227,7 +279,7 @@ def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
         pSteps.append({
             "command":pCommand,"pattern":pPattern,
             "transport":"keyboard" if aKeyboard and pCommand in ("echo ps2-ox\x08k","exit") else "serial",
-            "wait_exits":3 if pCommand=="service restart flaky" else 0,
+            "wait_exits":optional_wait.get(pIndex,0) if aServiceCli in OPTIONAL_CLI else (3 if pCommand=="service restart flaky" else 0),
             "screenshot":aKeyboard and pCommand=="echo ps2-ox\x08k",
         })
     return pSteps
@@ -321,10 +373,92 @@ def verify_idle(aBytes, aCpus=1, aClockMaintenanceMs=1000):
             "timer_cpu_count":aCpus}
 
 
+def verify_optional_service_events(data, root, shell, shell_cr3, prior, present):
+    # Every post-prefix EXIT/KILL must belong to an explicit service
+    # invocation. The fixture reaches exit 42 only after genuine READY/ACK.
+    if not present:
+        require(not KERNEL_EVENT.search(data),"Absent optional service created or killed a process")
+        return [],{"present":False,"started":[],"restarted":[],"early_terminated":[]}
+    start=b"service start flaky\r\n"
+    restart=b"service restart flaky\r\n"
+    stop=b"service stop flaky\r\n"
+    # Kernel records may interrupt an echoed command byte-for-byte. Find
+    # boundaries in the exact clean transcript, then map them back into the
+    # original capture without discarding any event or inventing a record.
+    events=list(KERNEL_EVENT.finditer(data))
+    clean=without_kernel_events(data)
+    def raw_before(offset):
+        raw=offset
+        for event in events:
+            if event.start()>=raw:
+                break
+            raw+=event.end()-event.start()
+        return raw
+    starts=[m.start() for m in re.finditer(re.escape(start),clean)]
+    restarts=[m.start() for m in re.finditer(re.escape(restart),clean)]
+    stops=[m.start() for m in re.finditer(re.escape(stop),clean)]
+    require(len(starts)==2 and len(restarts)==1 and len(stops)==3 and
+            starts[0]<stops[0]<starts[1]<stops[1]<restarts[0]<stops[2],
+            "Missing explicit activation, stop, cap or rearm boundary")
+    stopped=registry_text("stopped",0).encode()+b"agentos> "
+    def after_stop(index):
+        offset=clean.find(stopped,index+len(stop))
+        require(offset>=0,"Missing confirmed STOP response")
+        return offset+len(stopped)
+    early_end,first_end,last_end=(after_stop(index) for index in stops)
+    require(early_end<=starts[1] and first_end<=restarts[0] and last_end<=len(clean),
+            "Invalid STOP response boundaries")
+    early_begin=raw_before(starts[0]+len(start))
+    first_begin=raw_before(starts[1]+len(start))
+    restart_begin=raw_before(restarts[0]+len(restart))
+    early_end=raw_before(early_end)
+    first_stop=raw_before(stops[1])
+    last_stop=raw_before(stops[2])
+    early=data[early_begin:early_end]
+    first=data[first_begin:first_stop]
+    again=data[restart_begin:last_stop]
+    early_exits=list(EXIT.finditer(early))
+    early_kills=list(KILL.finditer(early))
+    first_exits=list(EXIT.finditer(first))
+    restart_exits=list(EXIT.finditer(again))
+    require(1<=len(early_exits)+len(early_kills)<=3 and len(early_kills)<=1,
+            "Early explicit START/STOP did not terminate a real child")
+    require(len(first_exits)==len(restart_exits)==3 and not KILL.search(first) and not KILL.search(again),
+            "START and RESTART must each produce three actual natural worker exits")
+    require(not any(KERNEL_EVENT.search(data[a:b]) for a,b in (
+        (0,early_begin),(early_end,first_begin),(first_stop,restart_begin),(last_stop,len(data)))),
+        "Optional child activity before START, after STOP, or outside explicit invocation")
+    seen=set(prior)|{root,shell}
+    def evidence(matches):
+        result=[]
+        for match in matches:
+            pid,cr3,status=(int(x,16) for x in match.groups())
+            require(pid>shell and pid not in seen and cr3>0 and cr3%4096==0 and
+                    cr3!=shell_cr3 and status==42,"Foreign, reused or malformed optional worker exit")
+            seen.add(pid)
+            result.append({"pid":pid,"cr3":cr3,"status":status})
+        return result
+    early_records=evidence(early_exits)
+    for match in early_kills:
+        pid,parent=int(match[1],16),int(match[2],16)
+        require(pid>shell and pid not in seen and parent==root,"Foreign or reused optional STOP PID")
+        seen.add(pid)
+        early_records.append({"pid":pid,"status":137})
+    first_records=evidence(first_exits)
+    restart_records=evidence(restart_exits)
+    return restart_exits,{
+        "present":True,"early_terminated":early_records,
+        "started":first_records,"restarted":restart_records}
+
+
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL):
     require(aAdoptionContract in (ADOPTION_HISTORICAL,ADOPTION_COVERAGE),"Unknown adoption contract")
+    require(aServiceCli in SERVICE_CLI_CONTRACTS,"Unknown service CLI contract")
+    if aServiceCli in OPTIONAL_CLI:
+        require(aServiceCli==current_service_cli(aSupervisorImage),"Optional service CLI does not match signed image variant")
+        require(aInput is not None,"Current optional service evidence requires actual transmitted bytes")
     require(not aSmpSoak or aBasicSmp,"SMP soak requires explicit 4/8 CPU session")
     if aBasicSmp:
         require(aCpus in (4,8) and aInput is not None and aKeyboard and aMigrationStaged and aFaultStaged and
@@ -531,25 +665,30 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             if aSupervisorImage=="test":
                 pPrefix+=adoption_bytes(aCpus,aAdoptionContract)
         require(aInput==pPrefix+transmitted_input(pShell,aKeyboard,aServiceCli=aServiceCli),"Captured transmitted UART bytes differ from scenario")
-    pRestart = pInteractive.find(b"service restart flaky\r\n")
-    require(pRestart>=0,"No explicit service RESTART command")
-    pAfterRestart = pInteractive[pRestart:]
-    pExits = list(EXIT.finditer(pAfterRestart))
-    require(len(pExits)==3,"Restart did not produce exactly three real worker exits")
-    pSeen = set(pPrefixPids)
-    for pMatch in EXIT.finditer(pInteractive):
-        pPid,pCr3,pStatus = (int(pValue,16) for pValue in pMatch.groups())
-        require(pPid>pShell and pPid not in pSeen and pCr3>0 and pCr3%4096==0 and pStatus==42,
-                "Foreign, duplicate or malformed restarted worker exit")
-        pSeen.add(pPid)
-    pKilled = set()
-    for pMatch in KILL.finditer(pInteractive):
-        pPid,pParent = int(pMatch[1],16),int(pMatch[2],16)
-        require(pPid>pShell and pParent==pRoot and pPid not in pSeen and pPid not in pKilled,
-                "Service STOP killed a foreign or already-reaped process")
-        pKilled.add(pPid)
-    require(pKilled or len(pSeen)-len(pPrefixPids)>3,
-            "Initial START/STOP has no actual worker termination evidence")
+    if aServiceCli in OPTIONAL_CLI:
+        pExits, pOptionalProof=verify_optional_service_events(pInteractive,pRoot,pShell,
+                                                             int(pShellExits[0][2],16),pPrefixPids,
+                                                             aServiceCli==SERVICE_CLI_STAGED)
+    else:
+        pRestart = pInteractive.find(b"service restart flaky\r\n")
+        require(pRestart>=0,"No explicit service RESTART command")
+        pAfterRestart = pInteractive[pRestart:]
+        pExits = list(EXIT.finditer(pAfterRestart))
+        require(len(pExits)==3,"Restart did not produce exactly three real worker exits")
+        pSeen = set(pPrefixPids)
+        for pMatch in EXIT.finditer(pInteractive):
+            pPid,pCr3,pStatus = (int(pValue,16) for pValue in pMatch.groups())
+            require(pPid>pShell and pPid not in pSeen and pCr3>0 and pCr3%4096==0 and pStatus==42,
+                    "Foreign, duplicate or malformed restarted worker exit")
+            pSeen.add(pPid)
+        pKilled = set()
+        for pMatch in KILL.finditer(pInteractive):
+            pPid,pParent = int(pMatch[1],16),int(pMatch[2],16)
+            require(pPid>pShell and pParent==pRoot and pPid not in pSeen and pPid not in pKilled,
+                    "Service STOP killed a foreign or already-reaped process")
+            pKilled.add(pPid)
+        require(pKilled or len(pSeen)-len(pPrefixPids)>3,
+                "Initial START/STOP has no actual worker termination evidence")
     pTail = pPhase[pShellExits[0].end():]
     pShutdown = (f"AGENTOS MANAGER SHUTD ROOT={pRoot:016x} COUNT=00000003\r\n"
                  f"AGENTOS USER KILL PID={pCorePid:016x} PARENT={pRoot:016x} STATUS=0000000000000089\r\n")
@@ -563,6 +702,10 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     pExit = EXIT.fullmatch(pTail[len(pShutdown):])
     require(pExit is not None and int(pExit[1],16)==pRoot and int(pExit[2],16)>0 and
             int(pExit[2],16)%4096==0 and int(pExit[3],16)==0,"PID1 did not exit cleanly")
+    if aServiceCli in OPTIONAL_CLI:
+        require(int(pExit[2],16) not in {record["cr3"] for group in ("early_terminated","started","restarted")
+                    for record in pOptionalProof[group] if "cr3" in record},
+                "Optional worker reused the live PID1 address space")
     if aSmpSoak:
         require(int(pExit[2],16) not in ({pSoak["root_cr3"]}|set(pSoak["worker_cr3"].values())),
                 "SMP worker or foreground address space aliased the live PID1")
@@ -598,8 +741,10 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 "Unexpected data after kernel session completion")
     result={"root_pid":pRoot,"shell_pid":pShell,"core_pid":pCorePid,
             "restarted_pids":sorted(int(pMatch[1],16) for pMatch in pExits),"idle":pIdle}
-    if aServiceCli==SERVICE_CLI_NAMED:
+    if aServiceCli!=SERVICE_CLI_HISTORICAL:
         result["service_cli_contract"]=aServiceCli
+    if aServiceCli in OPTIONAL_CLI:
+        result["optional_service"]=pOptionalProof
     if aSmpSoak:
         result["runtime_smp_soak"]=pSoak
         if aAdoptionContract==ADOPTION_COVERAGE:
@@ -634,7 +779,7 @@ def main():
     pParser.add_argument("--migration-staged",action="store_true",help="Use the explicit foreground migration contract")
     pParser.add_argument("--fault-staged",action="store_true",help="Require the separate syscall/fault locality workload")
     pParser.add_argument("--adoption-contract",choices=(ADOPTION_HISTORICAL,ADOPTION_COVERAGE),default=ADOPTION_HISTORICAL)
-    pParser.add_argument("--service-cli",choices=(SERVICE_CLI_HISTORICAL,SERVICE_CLI_NAMED),default=SERVICE_CLI_HISTORICAL)
+    pParser.add_argument("--service-cli",choices=SERVICE_CLI_CONTRACTS,default=SERVICE_CLI_HISTORICAL)
     pArgs = pParser.parse_args()
     if pArgs.plan_pid is not None:
         require(not pArgs.runtime_process_regression and pArgs.supervisor_image is None,"Separate process regression uses the QEMU test driver")

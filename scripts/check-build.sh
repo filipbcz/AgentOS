@@ -258,24 +258,22 @@ printf 'Compiling and linking the kernel with %s and %s\n' "$pRustc" "$pCc"
 "$pOut/kernel-elf-tests" "$pOut/kernel-xhci.elf"
 "$pPython" "$pRoot/scripts/verify-trap-return.py" "$pOut/kernel-xhci.elf"
 
-for pApp in init fault shell svc_ok svc_fail svc_hang manager svc_alive svc_flaky; do
+for pApp in init fault shell svc_ok svc_fail svc_hang manager svc_alive; do
     printf 'Compiling and linking user program %s\n' "$pApp"
     pEntry="$pApp"
-    if [[ "$pApp" == svc_alive || "$pApp" == svc_flaky ]]; then pEntry=svc_worker; fi
+    if [[ "$pApp" == svc_alive ]]; then pEntry=svc_worker; fi
     "$pCc" -c "$pRoot/user/$pEntry.S" -o "$pOut/$pApp-entry.o"
     pObjects=("$pOut/$pApp-entry.o")
     case "$pApp" in
         init) pSources=(service_manager);;
         shell) pSources=(shell service_client);;
         manager) pSources=(service_manager);;
-        svc_alive|svc_flaky) pSources=(svc_worker);;
+        svc_alive) pSources=(svc_worker);;
         *) pSources=();;
     esac
     for pSource in "${pSources[@]}"; do
-        pDefines=()
-        if [[ "$pApp" == svc_flaky ]]; then pDefines=(-DAGENTOS_FLAKY); fi
         "$pCc" -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
-            -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large "${pDefines[@]}" \
+            -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
             -c "$pRoot/user/$pSource.c" -o "$pOut/$pSource.o"
         pObjects+=("$pOut/$pSource.o")
     done
@@ -283,6 +281,13 @@ for pApp in init fault shell svc_ok svc_fail svc_hang manager svc_alive svc_flak
         -o "$pOut/$pApp" "${pObjects[@]}"
     "$pPython" "$pRoot/scripts/verify-user-abi.py" "$pOut/$pApp"
 done
+"$pCc" -c "$pRoot/scripts/tests/flaky-service.S" -o "$pOut/flaky-entry.o"
+"$pCc" -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
+    -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
+    -c "$pRoot/scripts/tests/flaky-service.c" -o "$pOut/flaky-service.o"
+"$pLd" --no-undefined --build-id=none -z noexecstack -s -T "$pRoot/user/user.ld" \
+    -o "$pOut/svc_flaky" "$pOut/flaky-entry.o" "$pOut/flaky-service.o"
+"$pPython" "$pRoot/scripts/verify-user-abi.py" "$pOut/svc_flaky"
 "$pCc" -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
     -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
     -c "$pRoot/scripts/tests/supervisor-workload.c" -o "$pOut/supervisor.o"

@@ -9,8 +9,8 @@
  * capped exponential restart with timer-backed waits and ordered shutdown.
  * The kernel remains the ultimate authority on PID ownership and memory.
  *
- * Initial optional-worker probation precedes the first terminal prompt.
- * That boot policy never prevents recovery of an established shell session.
+ * Optional services are declared by the authenticated image and activated
+ * explicitly by the authenticated shell, never by bootstrap probation.
  */
 #define MAX_MS 0x7fffffffffffffffUL
 enum { QUIET_WAKE_MS=60000, READY_TIMEOUT_MS=5000, RESTART_BASE_MS=40, RESTART_WINDOW_MS=5000, MAX_ATTEMPTS=SVC_RESTART_MAX };
@@ -27,9 +27,10 @@ struct record {
 
 static struct record registry[SVC_COUNT] = {
     { "core", "svc_alive", 4, 9, SVC_COUNT, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0, serviceResident },
-    { "flaky", "svc_flaky", 5, 9, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 1, 0, serviceResident },
+    { .dependency=SVC_COUNT, .state=SVC_UNAVAILABLE, .fd=-1, .ready_since=-1 },
     { "shell", "shell", 5, 5, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0, serviceResident }
 };
+static struct serviceConfig optionalConfig;
 static long owner_pid;
 static int shell_active, shutdown_requested, fatal_error, online_announced;
 /* Read the complete bounded kernel message before checking its protocol.
@@ -122,16 +123,47 @@ static int reaches(unsigned id, unsigned ancestor) {
     }
     return -1;
 }
+/* Registration owns the strings until manager shutdown. A signed optional
+ * declaration never grants authority to replace a fixed system executable. */
+static long configureOptional(void) {
+    struct record *pService=&registry[SVC_OPTIONAL];
+    *pService=(struct record){.dependency=SVC_COUNT,.state=SVC_UNAVAILABLE,
+                              .fd=-1,.ready_since=-1};
+    long pLoaded=loadServiceConfig(&optionalConfig);
+    if (pLoaded!=1) return pLoaded;
+    const char *pExec=optionalConfig.fExec;
+    unsigned pLength=optionalConfig.fExecLength;
+    if (svcNameEqual(pExec,pLength,"/svc_alive",10) ||
+        svcNameEqual(pExec,pLength,"/shell",6) ||
+        svcNameEqual(pExec,pLength,"/init",5) ||
+        svcNameEqual(pExec,pLength,"/manager",8)) return -22;
+    *pService=(struct record){
+        .name=optionalConfig.fName,.elf=optionalConfig.fExec,
+        .name_length=optionalConfig.fNameLength,.elf_length=pLength,
+        .dependency=SVC_CORE,.state=SVC_STOPPED,.limit=optionalConfig.fRestartLimit,
+        .fd=-1,.ready_since=-1,.releaseAfterReady=optionalConfig.fReleaseAfterReady,
+        .mode=optionalConfig.fMode
+    };
+    return 1;
+}
+
 static int registry_valid(void) {
     for (unsigned id=0;id<SVC_COUNT;id++) {
         const struct record *s=&registry[id];
+        if (s->state==SVC_UNAVAILABLE) {
+            if (id!=SVC_OPTIONAL || s->name || s->elf || s->name_length || s->elf_length ||
+                s->desired || s->attempts || s->limit || s->pid || s->fd!=-1 ||
+                s->statusKnown || s->dependency!=SVC_COUNT) return 0;
+            continue;
+        }
         if (s->dependency>SVC_COUNT || reaches(id,id)!=0 || !s->limit ||
             s->limit>MAX_ATTEMPTS || !validServiceName(s) ||
             !validRegistryText(s->elf,s->elf_length,legacySpawnPathMax) ||
             s->releaseAfterReady>1 || (id==SVC_SHELL && s->releaseAfterReady) ||
             s->mode>serviceOneshot ||
             (s->mode==serviceOneshot && (id!=SVC_OPTIONAL || s->limit!=1)) ||
-            (s->dependency<SVC_COUNT && registry[s->dependency].mode==serviceOneshot)) return 0;
+            (s->dependency<SVC_COUNT && (registry[s->dependency].mode==serviceOneshot ||
+                registry[s->dependency].state==SVC_UNAVAILABLE))) return 0;
         for (unsigned prev=0;prev<id;prev++)
             if (s->name_length==registry[prev].name_length) {
                 unsigned i=0;
@@ -454,15 +486,13 @@ static int check_control(long now) {
 }
 
 static int can_start(unsigned id,long now) {
-    /* An explicit command starts a one-shot directly; the automatic
-     * event-loop start/retry path never starts one, even after recovery. */
-    if (registry[id].mode==serviceOneshot || !has_dependency(id)) return 0;
-    return id!=SVC_SHELL || online_announced ||
-        registry[SVC_OPTIONAL].mode==serviceOneshot ||
-        !registry[SVC_OPTIONAL].desired || registry[SVC_OPTIONAL].state==SVC_FAILED ||
-        reaches(SVC_OPTIONAL,SVC_SHELL)>0 ||
-        (registry[SVC_OPTIONAL].state==SVC_RUNNING &&
-         now-registry[SVC_OPTIONAL].ready_since>=RESTART_WINDOW_MS);
+    (void)now;
+    /* A one-shot is started only by an explicit authenticated command.
+     * Resident optional retries wait for an established shell, but shell
+     * readiness itself depends only on its actual prerequisite. */
+    if (registry[id].state==SVC_UNAVAILABLE ||
+        registry[id].mode==serviceOneshot || !has_dependency(id)) return 0;
+    return id!=SVC_OPTIONAL || shell_active;
 }
 
 /* Called only after the kernel has actually collected a normal exit.
@@ -514,10 +544,6 @@ static int advance_registry(long now) {
                    (service->state==SVC_DOWN ||
                     (service->state==SVC_BACKOFF && now>=service->retry_at)) &&
                    can_start(id,now)) {
-            // The optional unstable service gets three real attempts during
-            // boot probation. Once exhausted, the shell remains available
-            // for diagnosis and manual restart; no background crash can
-            // corrupt its initial prompt/transcript. Manager keeps running.
             if (id==SVC_SHELL && !online_announced) {
                 if (!manager_phase("ONLIN")) return -1;
                 online_announced=1;
@@ -536,13 +562,6 @@ static int advance_registry(long now) {
 static long event_deadline(long now) {
     long next=deadline(now,QUIET_WAKE_MS);
     if (next<0) return -1;
-    if (!online_announced && registry[SVC_OPTIONAL].mode==serviceResident &&
-        registry[SVC_OPTIONAL].state==SVC_RUNNING &&
-        registry[SVC_SHELL].desired && has_dependency(SVC_SHELL)) {
-        long probation=deadline(registry[SVC_OPTIONAL].ready_since,RESTART_WINDOW_MS);
-        if (probation<0) return -1;
-        if (probation>now && probation<next) next=probation;
-    }
     for (unsigned id=0;id<SVC_COUNT;id++) {
         const struct record *service=&registry[id];
         // State changes earlier in this iteration can make a dependency
@@ -641,7 +660,7 @@ static int stop_subtree(unsigned id, unsigned char seen[SVC_COUNT]) {
     struct record *service=&registry[id];
     if (!kill_and_reap(service)) return 0;
     finish_endpoint(service);
-    service->state=SVC_STOPPED;
+    if (service->state!=SVC_UNAVAILABLE) service->state=SVC_STOPPED;
     return 1;
 }
 static int stop_all(void) {
@@ -655,7 +674,16 @@ static int stop_all(void) {
 
 int runServiceManager(void) {
     owner_pid=os_call(SYS_GETPID,0,0,0);
-    if (owner_pid<=0 || !registry_valid() || !manager_phase("BEGIN")) return 80;
+    if (owner_pid<=0) return 80;
+    long pConfig=configureOptional();
+    if (pConfig<0) {
+        /* Refuse the invalid optional declaration, not local management.
+         * No optional process or name is installed on a partial load. */
+        char pLine[]="AGENTOS MANAGER CONFIG ERROR STATUS=0000000000000000\r\n";
+        format_hex(pLine+sizeof("AGENTOS MANAGER CONFIG ERROR STATUS=")-1,(unsigned long)pConfig,16);
+        if (!put(pLine,sizeof(pLine)-1)) return 80;
+    }
+    if (!registry_valid() || !manager_phase("BEGIN")) return 80;
     for (;;) {
         long now=clock_ms();
         if (now<0 || (unsigned long)now>MAX_MS-READY_TIMEOUT_MS-200)

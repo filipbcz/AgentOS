@@ -27,7 +27,7 @@ def archive(entries):
     output = bytearray()
     for inode, (name, contents) in enumerate([*entries, ("TRAILER!!!", b"")]):
         path = name.encode("ascii")+b"\0"
-        fields = (inode,0o100755,0,0,1,0,len(contents),0,0,0,0,len(path),0)
+        fields = (inode,0o100644 if name==images.FLAKY_MANIFEST else 0o100755,0,0,1,0,len(contents),0,0,0,0,len(path),0)
         output += b"070701"+b"".join(f"{f:08x}".encode("ascii") for f in fields)+path
         output += b"\0"*((-len(output))%4)
         output += contents
@@ -95,14 +95,14 @@ class ImageTests(unittest.TestCase):
         self.staged=archive([*self.entries,*self.additions])
         self.kernel=b"kernel fixture"
 
-    def check(self, control, staged, runner=None, *, contract=images.SHARED_TRANSFER):
+    def check(self, control, staged, runner=None, *, contract=images.SHARED_TRANSFER, **optional):
         a=pe(self.kernel,control)
         b=pe(self.kernel,staged)
         return images.verify_contents(images.signed_payload(a,fake_certificate(a)),
             images.signed_payload(b,fake_certificate(b)),self.kernel,control,staged,
             self.runner if runner is None else runner,self.pipe_runner,self.pipe_receiver,
             self.cow_runner,self.demand_runner,self.adoption_runner,self.ipc_runner,self.ipc_service,self.migration_runner,self.fault_runner,self.fault_probe,
-            self.oom_runner,self.oom_pressure,self.oom_survivor,contract=contract)
+            self.oom_runner,self.oom_pressure,self.oom_survivor,contract=contract,**optional)
 
     def test_exact_archive_addition(self):
         result=self.check(self.control,self.staged)
@@ -152,6 +152,29 @@ class ImageTests(unittest.TestCase):
                            (archive([(n,b"AGENTOS ORPHAN BEGIN" if n=="init" else b) for n,b in ordinary]),current)):
             with self.assertRaises(images.VerificationError):
                 images.verify_distribution(a,contract=contract)
+
+    def test_optional_service_archive_contract(self):
+        ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
+        control=archive(ordinary)
+        worker=b"separately linked failure fixture"
+        extras=[(images.FLAKY_ELF,worker),(images.FLAKY_MANIFEST,images.FLAKY_CONFIG)]
+        entries=[*ordinary,self.entries[-1],*self.additions,*extras]
+        kwargs={"contract":images.OPTIONAL_SERVICE,"flaky_worker":worker,"service_config":images.FLAKY_CONFIG}
+        images.verify_archive_contract({"initramfs_contract":images.OPTIONAL_SERVICE},images.OPTIONAL_SERVICE)
+        self.assertEqual(set(self.check(control,archive(entries),**kwargs)),{n for n,_ in ordinary})
+        for addition in extras:
+            with self.assertRaises(images.VerificationError):
+                images.verify_distribution(archive([*ordinary,addition]),contract=images.OPTIONAL_SERVICE)
+        for bad in (entries[:-1],entries[:-2]+extras[1:],
+                    entries[:-1]+[(images.FLAKY_MANIFEST,b"wrong")],
+                    entries[:-2]+[(images.FLAKY_ELF,b"wrong"),extras[1]],
+                    entries+[("extra",b"x")]):
+            with self.assertRaises(images.VerificationError):
+                self.check(control,archive(bad),**kwargs)
+        with self.assertRaises(images.VerificationError):
+            images.verify_distribution(control,contract=images.PID1_ONLY)
+        with self.assertRaises(images.VerificationError):
+            images.verify_archive_contract({"initramfs_contract":images.PID1_ONLY},images.OPTIONAL_SERVICE)
 
     def test_explicit_archive_provenance_contract(self):
         current=images.STAGED_TRANSFER

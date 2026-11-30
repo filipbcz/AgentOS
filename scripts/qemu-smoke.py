@@ -335,7 +335,7 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
                else b"exit status 0\r\nagentos> ")
         wait_session(process,capture,serial,lambda data: reply in data[offset:],
                      session.ADOPTION_COMMAND,30)
-    for step in session.steps(shell, True, aServiceCli=session.SERVICE_CLI_NAMED):
+    for step in session.steps(shell, True, aServiceCli=session.current_service_cli(supervisor_image)):
         if step["screenshot"]:
             qmp.screenshot(destination / "keyboard-before.ppm")
         offset = serial.stat().st_size
@@ -396,7 +396,7 @@ def boot(args):
         if not args.session or not getattr(args, "runtime_process_regression", False):
             raise ValueError("Supervisor pair requires the full foreground and shell regressions")
         paired = load("supervisor_image_evidence", "verify-supervisor-image.py")
-        identity = paired.verify_identity(root)
+        identity = paired.verify_identity(root,contract=paired.CURRENT_ARCHIVE)
         if guest_oom:
             oom_layout=identity["oom_layout"]
         if supervisor_image=="test":
@@ -405,7 +405,7 @@ def boot(args):
     if smp_soak:
         soak_image=load("smp_soak_image","smp-soak-image.py")
         image_path="build/smp-soak-staging/test.efi"
-        identity=soak_image.verify_image(root,root/image_path,commit,adoption=True)
+        identity=soak_image.verify_image(root,root/image_path,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True)
         image_sha=identity["signed_sha256"]
     profile = f"qemu-cpu{args.cpus}"
     if args.memory_mib != 256:
@@ -461,8 +461,8 @@ def boot(args):
     if evidence.sha256(copied) != image_sha:
         raise RuntimeError("EFI on QEMU ESP differs from the signed build output")
     if basic_smp:
-        identity=(soak_image.verify_image(root,copied,commit,adoption=True) if smp_soak
-                  else basic.verify_image(root,copied,commit))
+        identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
+                  else basic.verify_image(root,copied,commit,contract="optional-service-v3"))
     vm_vars = destination / "OVMF_VARS.secboot.fd"
     if vm_vars.exists():
         vm_vars.unlink()
@@ -652,7 +652,7 @@ def boot(args):
         cow.verify_absent(text)
         demand.verify_absent(text)
     migration.verify_boot(text, allow_foreground=supervisor_image=="test")
-    service_manager.verify(text, migration_staged=True, allow_migration_workload=supervisor_image=="test")
+    service_manager.verify(text, migration_staged=True, allow_migration_workload=supervisor_image=="test", optional_manual=True)
     migration_result = {"absent":True}
     session_result = None
     soak_interval=None
@@ -662,7 +662,7 @@ def boot(args):
                                         aRuntimeProcess=getattr(args,"runtime_process_regression",False),
                                         aSupervisorImage=supervisor_image,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,
                                         aBasicSmp=basic_smp,aSmpSoak=smp_soak,aAdoptionContract=session.ADOPTION_COVERAGE,
-                                        aServiceCli=session.SERVICE_CLI_NAMED)
+                                        aServiceCli=session.current_service_cli(supervisor_image))
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         if smp_soak:
@@ -723,8 +723,8 @@ def boot(args):
         after=destination/"esp-after.efi"
         after.unlink(missing_ok=True)
         subprocess.run(["mcopy","-i",f"{raw}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(after)],check=True)
-        after_identity=(soak_image.verify_image(root,after,commit,adoption=True) if smp_soak
-                        else basic.verify_image(root,after,commit))
+        after_identity=(soak_image.verify_image(root,after,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
+                        else basic.verify_image(root,after,commit,contract="optional-service-v3"))
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
         progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-start-v2",

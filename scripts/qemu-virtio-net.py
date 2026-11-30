@@ -77,7 +77,7 @@ def verify_kernel(data, cpus, *, physical_oom_dir, source_commit):
     smoke.cow.verify_absent(text)
     smoke.demand.verify_absent(text)
     smoke.migration.verify_boot(text)
-    smoke.service_manager.verify(text,migration_staged=True)
+    smoke.service_manager.verify(text,migration_staged=True,optional_manual=True)
 
 
 def run(args):
