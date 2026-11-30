@@ -77,7 +77,7 @@ def block(aCpus=2):
     return pLines
 
 
-def foreground(apics=(7,19), root=200, shell=9):
+def foreground(apics=(7,19), root=200, shell=9, *, managed=False):
     """Synthetic host mutation fixture; never a VM receipt."""
     records=[]
     for record in block(len(apics)):
@@ -94,11 +94,12 @@ def foreground(apics=(7,19), root=200, shell=9):
         records.append(record)
     def owner(kind):
         return (f"AGENTOS MIGRATION {kind} ROOT={root:016x} PARENT={shell:016x} "
-                f"CPU={apics[0]:016x} FDS=0000000000000007 CHILD_AFTER=fffffffffffffff6")
+                f"CPU={apics[0]:016x} FDS={6 if managed else 7:016x} CHILD_AFTER=fffffffffffffff6")
     records=[owner("OWNER"),*records,owner("CLEAN"),
-             f"AGENTOS USER EXIT PID={root:016x} CR3=0000000000600000 STATUS=0000000000000000",
-             "exit status 0"]
-    return ("\r\n".join(records)+"\r\nagentos> ").encode("ascii")
+             f"AGENTOS USER EXIT PID={root:016x} CR3=0000000000600000 STATUS=0000000000000000"]
+    if managed:
+        return ("\r\n".join(records)+"\r\n").encode("ascii")
+    return ("\r\n".join([*records,"exit status 0"])+"\r\nagentos> ").encode("ascii")
 
 
 def scenario(aCpus=2):
@@ -156,6 +157,42 @@ class MigrationEvidenceTests(unittest.TestCase):
         with self.assertRaises(gMigration.VerificationError):
             gMigration.verify(foreground().decode("ascii"),2)
 
+    def testManagedIdentityRosterAndOriginalDescriptorState(self):
+        for apics in ((7,), (7,19)):
+            data=foreground(apics,root=200,shell=19,managed=True)
+            def verify(raw,prior={1,9,19}):
+                return gMigration.verify_foreground(raw,19,0x800000,prior,set(apics),
+                       managed=True,additional_live_cr3=(0x300000,0x400000))
+            end,result,pids=verify(data+b"NEXT")
+            self.assertEqual(end,len(data))
+            self.assertEqual(result["runner_pid"],200)
+            self.assertEqual(result["service_pid"],19)
+            self.assertEqual(result["stdio_mask"],6)
+            self.assertEqual(result["covered_apics"],list(apics))
+            self.assertEqual(pids,set(range(200,205)))
+            self.assertEqual(result["work_observed_moves"],2 if len(apics)==2 else 0)
+            self.assertEqual(result["remote_kill"],len(apics)==2)
+            for old,new in ((b"PARENT=0000000000000013",b"PARENT=0000000000000009"),
+                            (b"FDS=0000000000000006",b"FDS=0000000000000007"),
+                            (b"AGAIN=fffffffffffffff6",b"AGAIN=0000000000000000"),
+                            (b"CR3=0000000000700000",b"CR3=0000000000400000"),
+                            (b"CR3=0000000000700000",b"CR3=0000000000800000"),
+                            (b"CR3=0000000000700000",b"CR3=0000000000702000"),
+                            (b"CR3=0000000000600000",b"CR3=0000000000300000"),
+                            (b"AGENTOS MIGRATION ENDED",b"AGENTOS MIGRATION LOST")):
+                self.assertIn(old,data)
+                with self.subTest(old=old),self.assertRaises(gMigration.VerificationError):
+                    verify(data.replace(old,new,1))
+            with self.assertRaises(gMigration.VerificationError):
+                verify(data,{1,9,19,205})
+            with self.assertRaises(gMigration.VerificationError):
+                verify(foreground(apics,root=200,shell=19))
+            with self.assertRaises(gMigration.VerificationError):
+                gMigration.verify_foreground(data,19,0x800000,{1,9,19},set(apics))
+            with self.assertRaises(gMigration.VerificationError):
+                gMigration.verify_foreground(data,19,0x800000,{1,9,19},set(apics),
+                       managed=True,additional_live_cr3=(0x800000,))
+    
     def testEveryProtocolRecordIsRequiredAndDuplicatesAreRejected(self):
         pLines = scenario().splitlines()
         pBegin = next(pIndex for pIndex, pLine in enumerate(pLines) if pLine.startswith("AGENTOS MIGRATION BEGIN"))

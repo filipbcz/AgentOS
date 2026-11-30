@@ -87,8 +87,9 @@ static int boundary(const char *aKind, const struct ScheduleStats *aStats,
     return output(pLine, pLength);
 }
 
-/* Foreground spawn inherits only stdio. DUP2(fd,fd) validates an open
- * descriptor without changing it, and CHILD_AFTER is scoped to its owner. */
+/* Foreground and managed spawn inherit only occupied stdio. DUP2(fd,fd)
+ * validates an open descriptor without changing it. CHILD_AFTER is scoped
+ * to its owner. The service deliberately leaves fd0 vacant. */
 static long descriptorMask(void) {
     unsigned long pMask = 0;
     for (long pFd = 0; pFd < 32; ++pFd) {
@@ -99,12 +100,14 @@ static long descriptorMask(void) {
     return (long)pMask;
 }
 
-static int ownerEvent(const char *aKind, const struct ScheduleStats *aStats) {
+static int ownerEvent(const char *aKind, const struct ScheduleStats *aStats,
+                      long aInitialMask) {
     char pLine[256];
     unsigned pLength = 0;
     long pMask = descriptorMask();
     long pEmpty = os_call(SYS_CHILD_AFTER, 0, 0, 0);
-    if (pMask != 7 || pEmpty != -10 || aStats->fPid != (unsigned long)gRoot ||
+    if ((aInitialMask != 6 && aInitialMask != 7) || pMask != aInitialMask ||
+        pEmpty != -10 || aStats->fPid != (unsigned long)gRoot ||
         aStats->fParent <= 1) return 0;
     appendText(pLine, &pLength, "AGENTOS MIGRATION ");
     appendText(pLine, &pLength, aKind);
@@ -375,12 +378,13 @@ static int migrationScenario(void) {
     unsigned char pBytes[16];
     long pNow = now();
     gRoot = os_call(SYS_GETPID, 0, 0, 0);
+    long pInitialMask = descriptorMask();
     if (gRoot <= 0 || pNow < 0 || pNow > 0x7fffffffffffffffL - pTimeoutMs ||
         !scheduleStats(&pBefore) || pBefore.fPid != (unsigned long)gRoot ||
         os_call(SYS_SCHED_STATS, 0, sizeof(pBefore), 0) != -14 ||
         os_call(SYS_SCHED_STATS, (long)&pBefore, sizeof(pBefore) - 1, 0) != -22 ||
         os_call(SYS_SCHED_STATS, (long)&pBefore, sizeof(pBefore), 1) != -22 ||
-        !ownerEvent("OWNER", &pBefore) || !boundary("BEGIN", &pBefore, 0, pNow)) return 171;
+        !ownerEvent("OWNER", &pBefore, pInitialMask) || !boundary("BEGIN", &pBefore, 0, pNow)) return 171;
     long pTimeout = pNow + pTimeoutMs;
     gMigrationMemory[0] = 0x31;
     static const char pFile[] = "/data/transfer.bin";
@@ -517,7 +521,7 @@ static int migrationScenario(void) {
         (pAfter.fCpus > 1 && (pObserved < 2 || pAfter.fTotalMoves - pBefore.fTotalMoves < pObserved ||
                            pAfter.fWakeups == pBefore.fWakeups)) ||
         pAfter.fParent != pBefore.fParent ||
-        !boundary("ENDED", &pAfter, pObserved, pNow) || !ownerEvent("CLEAN", &pAfter)) return 186;
+        !boundary("ENDED", &pAfter, pObserved, pNow) || !ownerEvent("CLEAN", &pAfter, pInitialMask)) return 186;
     return 0;
 }
 

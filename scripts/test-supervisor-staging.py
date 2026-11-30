@@ -286,7 +286,7 @@ class ImageTests(unittest.TestCase):
                 (images.IPC_RUNNER,self.ipc_runner),(images.IPC_SERVICE,self.ipc_service),
                 (images.FAULT_RUNNER,self.fault_runner),(images.FAULT_PROBE,self.fault_probe),
                 (images.RUNNER,self.runner)]
-        def check(entries,contract=images.MANAGED_TEST):
+        def check(entries,contract=images.MANAGED_SUPERVISOR):
             payload=archive(entries)
             return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
                 images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
@@ -304,6 +304,33 @@ class ImageTests(unittest.TestCase):
             check([*ordinary,*extras],images.MANAGED_IPC)
         with self.assertRaises(images.VerificationError):
             check([*ordinary,*extras,(images.MIGRATION_RUNNER,self.migration_runner)])
+
+    def test_managed_migration_suite_archive_contract(self):
+        ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
+        control=archive(ordinary)
+        service=b"native managed migration suite fixture"
+        extras=[(images.TEST_SERVICE,service),(images.FLAKY_MANIFEST,images.TEST_CONFIG),
+                self.entries[-1],(images.PIPE_RUNNER,self.pipe_runner),(images.PIPE_RECEIVER,self.pipe_receiver),
+                (images.COW_RUNNER,self.cow_runner),(images.DEMAND_RUNNER,self.demand_runner),
+                (images.IPC_RUNNER,self.ipc_runner),(images.IPC_SERVICE,self.ipc_service),
+                (images.FAULT_RUNNER,self.fault_runner),(images.FAULT_PROBE,self.fault_probe),
+                (images.RUNNER,self.runner),(images.MIGRATION_RUNNER,self.migration_runner)]
+        def check(entries,contract=images.MANAGED_TEST):
+            payload=archive(entries)
+            return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
+                images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
+                service,self.pipe_runner,self.pipe_receiver,images.TEST_CONFIG,contract=contract,
+                cow_runner=self.cow_runner,demand_runner=self.demand_runner,
+                ipc_runner=self.ipc_runner,ipc_service=self.ipc_service,
+                fault_runner=self.fault_runner,fault_probe=self.fault_probe,supervisor_runner=self.runner,
+                migration_runner=self.migration_runner)
+        self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
+        for changed in (extras[:-1], [*extras[:-1],(images.MIGRATION_RUNNER,b"wrong")],
+                        [*extras,(images.ADOPTION_RUNNER,self.adoption_runner)]):
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*changed])
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*extras],images.MANAGED_SUPERVISOR)
 
     def test_explicit_archive_provenance_contract(self):
         current=images.STAGED_TRANSFER
@@ -792,6 +819,13 @@ class RuntimeTests(unittest.TestCase):
                       " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
                       " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
                       " RESULT=PASS\r\n").encode()
+            current=runner+120
+            migration_fixture=load("test-verify-migration.py")
+            raw+=migration_fixture.foreground(apics,root=current,shell=service,managed=True)
+            raw+=(f"AGENTOS TEST SERVICE MIG PID={service:016x} CHILD={current:016x}"
+                  " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
+                  " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
+                  " RESULT=PASS\r\n").encode()
             summary=exit_line
         status=(b"service status test\r\n"
                 b"test: running (attempts=1, last-result=none)\r\nagentos> ")*polls
@@ -970,7 +1004,15 @@ class RuntimeTests(unittest.TestCase):
                              [(400,"stop"),(500,"restart")])
             self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],602)
             for inv in proof["invocations"]:
-                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc","fault","sup"})
+                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc","fault","sup","mig"})
+                mig=inv["workloads"]["mig"]
+                self.assertEqual(mig["stdio_mask"],6)
+                self.assertEqual(mig["workers"],4)
+                self.assertEqual(mig["worker_apics"],list(apics))
+                self.assertEqual(mig["work_observed_moves"],2 if len(apics)==2 else 0)
+                self.assertEqual(mig["remote_kill"],len(apics)==2)
+                self.assertEqual(len(mig["worker_pids"]),4)
+                self.assertEqual(len(mig["worker_exits"]),3)
                 for interval in inv["workloads"]["fault"]["intervals"]:
                     self.assertEqual(interval["fault"],{"vector":14,"error":5,"address":0x02000000})
                     self.assertEqual(interval["collected_status"],270)
@@ -1029,6 +1071,9 @@ class RuntimeTests(unittest.TestCase):
                     (log.replace(b"AGENTOS TEST SERVICE IPC ",b"AGENTOS TEST SERVICE DEMAND ",1),sent),
                     (log.replace(b"AGENTOS TEST SERVICE FAULT ",b"AGENTOS TEST SERVICE IPC ",1),sent),
                     (log.replace(b"AGENTOS TEST SERVICE SUP ",b"AGENTOS TEST SERVICE FAULT ",1),sent),
+                    (log.replace(b"AGENTOS TEST SERVICE MIG ",b"AGENTOS TEST SERVICE SUP ",1),sent),
+                    (log.replace(b"FDS=0000000000000006 CHILD_AFTER",b"FDS=0000000000000007 CHILD_AFTER",1),sent),
+                    (log.replace(b"AGENTOS MIGRATION ENDED",b"AGENTOS MIGRATION LOST",1),sent),
                     (log.replace(b"VECTOR=000000000000000e ERROR=0000000000000005 ADDRESS=0000000002000000",
                                  b"VECTOR=000000000000000e ERROR=0000000000000004 ADDRESS=0000000002000000",1),sent),
                     (log.replace(b"ATTEMPT=00000003",b"ATTEMPT=00000004",1),sent),

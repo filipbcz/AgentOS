@@ -13,6 +13,9 @@ static long mock_call(long, long, long, long);
 static long clockMs, wakeOffset[2], targets[2];
 static unsigned cpu, moves, sleeps, moveRecords, sleepRecords;
 static unsigned long lastWork;
+static long gFdMask, gChildAfter;
+static unsigned gOwnerRecords;
+static char gOwnerLine[257];
 
 static long mock_call(long op, long a, long b, long c) {
     switch (op) {
@@ -31,11 +34,20 @@ static long mock_call(long op, long a, long b, long c) {
         targets[sleeps] = a;
         clockMs = a + wakeOffset[sleeps++];
         return 0;
+    case SYS_DUP2:
+        assert(a==b && a>=0 && a<32 && !c);
+        return gFdMask & (1L<<a) ? a : -9;
+    case SYS_CHILD_AFTER:
+        assert(!a && !b && !c);
+        return gChildAfter;
     case SYS_WRITE: {
         char line[257] = {0};
         assert(a == 1 && c > 0 && (size_t)c < sizeof(line));
         memcpy(line, (const void *)b, c);
-        if (strstr(line, " MOVED ")) {
+        if (strstr(line, " OWNER ") || strstr(line, " CLEAN ")) {
+            memcpy(gOwnerLine,line,sizeof(line));
+            ++gOwnerRecords;
+        } else if (strstr(line, " MOVED ")) {
             unsigned long work;
             assert(sscanf(strstr(line, " WORK="), " WORK=%lx", &work) == 1);
             assert(work > lastWork);
@@ -69,7 +81,31 @@ static void checkSleep(long firstOffset, long finalOffset, int success, unsigned
     assert(sleepRecords == (unsigned)success);
 }
 
+static void checkOwner(void) {
+    struct ScheduleStats pStats={.fPid=20,.fParent=9,.fCpu=7,.fCpus=2};
+    gRoot=20;
+    for(long pInitial=6;pInitial<=7;++pInitial) {
+        gFdMask=pInitial;gChildAfter=-10;gOwnerRecords=0;
+        assert(ownerEvent("OWNER",&pStats,pInitial));
+        assert(gOwnerRecords==1 && strstr(gOwnerLine,"PARENT=0000000000000009") &&
+               strstr(gOwnerLine,pInitial==6?"FDS=0000000000000006":"FDS=0000000000000007"));
+        assert(ownerEvent("CLEAN",&pStats,pInitial) && gOwnerRecords==2);
+        gFdMask=pInitial^1;
+        assert(!ownerEvent("CLEAN",&pStats,pInitial) && gOwnerRecords==2);
+        gFdMask=pInitial|8;
+        assert(!ownerEvent("CLEAN",&pStats,pInitial) && gOwnerRecords==2);
+        gFdMask=pInitial;gChildAfter=21;
+        assert(!ownerEvent("CLEAN",&pStats,pInitial) && gOwnerRecords==2);
+        gChildAfter=-10;pStats.fParent=1;
+        assert(!ownerEvent("CLEAN",&pStats,pInitial) && gOwnerRecords==2);
+        pStats.fParent=9;
+    }
+    gFdMask=14;
+    assert(!ownerEvent("OWNER",&pStats,14));
+}
+
 int main(void) {
+    checkOwner();
     gRoot = 1;
     cpu = moves = 1;
     clockMs = 10;

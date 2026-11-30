@@ -275,7 +275,7 @@ def drive_managed_test(process,capture,serial,variant):
     def natural(offset):
         wait_session(process,capture,serial,
             lambda data:managed.SUITE_EXIT.search(data[offset:]),
-            "actual managed pipe, COW, demand, IPC, fault, supervisor and service exit",140)
+            "actual managed native clients, migration and service exit",160)
         for _ in range(managed.MAX_STATUS_QUERIES):
             reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
             if reply==managed.COMPLETE:
@@ -731,8 +731,9 @@ def boot(args):
     if supervisor_image!="test" and managed_test!="test":
         cow.verify_absent(text)
         demand.verify_absent(text)
-    migration.verify_boot(text, allow_foreground=supervisor_image=="test")
-    service_manager.verify(text, migration_staged=True, allow_migration_workload=supervisor_image=="test", optional_manual=True)
+    allow_migration=supervisor_image=="test" or managed_test=="test"
+    migration.verify_boot(text, allow_foreground=allow_migration)
+    service_manager.verify(text, migration_staged=True, allow_migration_workload=allow_migration, optional_manual=True)
     migration_result = {"absent":True}
     session_result = None
     soak_interval=None
@@ -747,6 +748,9 @@ def boot(args):
                                         aManagedTest=managed_test)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
+        elif managed_test=="test":
+            migration_result={"managed_invocations":[i["workloads"]["mig"]
+                              for i in session_result["managed_test"]["invocations"]]}
         if smp_soak:
             # Only the exact authenticated foreground interval may contain the
             # new test markers. All original absence checks remain mandatory.
@@ -786,7 +790,7 @@ def boot(args):
         "runtime_session": session_result,
         "boot_process_contract": "pid1-start-v2",
         "boot_roots": boot_roots,
-        "migration_contract": "foreground-v1",
+        "migration_contract": "managed-v1" if managed_test=="test" else "foreground-v1",
         "migration": migration_result,
         "fault_contract": "staged-v1",
         "fault": session_result["runtime_fault"] if supervisor_image is not None else {"absent":True},
@@ -840,6 +844,7 @@ def boot(args):
         supervisor.verify_absent(outside)
         cow.verify_absent(outside)
         demand.verify_absent(outside)
+        migration.verify_boot(outside)
         if "AGENTOS IPC TEST " in outside:
             raise RuntimeError("IPC workload outside verified managed interval")
         receipt["managed_test_image"]=managed_test

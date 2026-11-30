@@ -307,12 +307,21 @@ def verify_boot(text, *, allow_foreground=False):
             "Migration workload before the authenticated foreground phase")
 
 
-def verify_foreground(data, shell, shell_cr3, prior_pids, apics):
+def verify_foreground(data, shell, shell_cr3, prior_pids, apics, *,
+                      managed=False, additional_live_cr3=()):
     """Consume actual foreground bytes immediately after the command echo.
 
     Legacy verify() remains bound to the original parked PID1. The current
-    interval uses the actual shell parent, process exits and boot CPU roster.
+    interval uses the actual parent, process exits and boot CPU roster.
+    Managed callers explicitly supply the service parent, closed stdin and
+    live PID1/shell roots; collection follows in the real service summary.
     """
+    require(managed or not additional_live_cr3,
+            "Additional live roots require explicit managed migration")
+    live_roots={shell_cr3,*additional_live_cr3}
+    require(all(r>0 and r%4096==0 for r in live_roots) and
+            len(live_roots)==1+len(additional_live_cr3),"Invalid live migration roots")
+    initial_mask=6 if managed else 7
     def line(offset):
         end = data.find(b"\r\n", offset)
         require(end >= 0, "Incomplete migration foreground line")
@@ -323,7 +332,8 @@ def verify_foreground(data, shell, shell_cr3, prior_pids, apics):
     require(m is not None and m[1] == "OWNER", "Missing foreground migration owner")
     root, parent, cpu, fds, empty = (int(v, 16) for v in m.groups()[1:])
     require(root > shell and root not in prior_pids and parent == shell and cpu in apics
-            and fds == 7 and empty == 0xfffffffffffffff6, "Invalid foreground owner, APIC or inherited FDs")
+            and fds == initial_mask and empty == 0xfffffffffffffff6, "Invalid migration owner, APIC or inherited FDs")
+    require(not managed or root>max(set(prior_pids)|{shell}),"Replayed managed migration runner PID")
     begin = pos
     while True:
         record, pos = line(pos)
@@ -337,20 +347,28 @@ def verify_foreground(data, shell, shell_cr3, prior_pids, apics):
     m = gOwner.fullmatch(clean)
     require(m is not None and m[1] == "CLEAN", "Missing foreground descriptor/child cleanup")
     r, p, c, f, n = (int(v, 16) for v in m.groups()[1:])
-    require((r,p,f,n) == (root,shell,7,0xfffffffffffffff6) and c in apics,
+    require((r,p,f,n) == (root,shell,initial_mask,0xfffffffffffffff6) and c in apics,
             "Incorrect foreground cleanup identity, FDs or remaining children")
     exited, pos = line(pos)
     m = gExit.fullmatch(exited)
     require(m is not None, "Missing actual migration runner exit")
     pid, cr3, status = (int(v, 16) for v in m.groups())
+    worker_roots={x["cr3"] for x in result["worker_exits"]}
     require(pid == root and status == 0 and cr3 > 0 and cr3 % 4096 == 0
-            and cr3 != shell_cr3 and cr3 not in {x["cr3"] for x in result["worker_exits"]}
-            and all(x["cr3"] != shell_cr3 for x in result["worker_exits"]),
+            and cr3 not in live_roots and cr3 not in worker_roots
+            and not (worker_roots & live_roots),
             "Invalid migration runner exit, status or address space")
-    prompt = b"exit status 0\r\nagentos> "
-    require(data[pos:pos+len(prompt)] == prompt, "Shell did not collect the actual runner status")
+    if managed:
+        # All four workers fork before any exit. The three observed natural
+        # exit roots must be distinct; no root is invented for the killed one.
+        require(len(worker_roots)==3,"Aliased concurrent migration worker roots")
+        result.update(service_pid=parent,runner_pid=root,covered_apics=result["worker_apics"])
+    else:
+        prompt = b"exit status 0\r\nagentos> "
+        require(data[pos:pos+len(prompt)] == prompt, "Shell did not collect the actual runner status")
+        pos+=len(prompt)
     result.update(parent=parent, cr3=cr3, start_apic=cpu, end_apic=c, stdio_mask=fds)
-    return pos + len(prompt), result, set(result["worker_pids"]) | {root}
+    return pos, result, set(result["worker_pids"]) | {root}
 
 
 def main():
