@@ -329,7 +329,8 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
             offset = serial.stat().st_size
             print(f"QEMU separate runtime process regression: {command!r}", flush=True)
             capture.send((command+"\r").encode("ascii"))
-            reply = f"exit status {status}\r\nagentos> ".encode("ascii")
+            reply = (f"exit status {status}\r\nagentos> ".encode("ascii")
+                     if supervisor_image=="test" else session.SUPERVISOR_MISSING)
             wait_session(process, capture, serial,
                          lambda data: reply in data[offset:], command, 30)
     if supervisor_image is not None:
@@ -748,7 +749,8 @@ def boot(args):
                                         aServiceCli=(session.managed_cli(managed_test) if managed_test is not None
                                                      else session.current_service_cli(supervisor_image)),
                                         aManagedTest=managed_test,aManagedAdoption=managed_test=="test",
-                                        aManagedOomLayout=managed_oom_layout)
+                                        aManagedOomLayout=managed_oom_layout,
+                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False))
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":

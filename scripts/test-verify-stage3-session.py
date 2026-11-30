@@ -219,6 +219,24 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(v.VerificationError):
                 v.verify(bad,actual,aServiceCli=v.SERVICE_CLI_ABSENT)
 
+    def test_staged_runtime_fixtures_are_absent_in_ordinary_image(self):
+        absent=b"".join((command+"\r\n").encode()+b"run: spawn failed (-2)\r\nagentos> "
+                        for command,_ in v.RUNTIME_PROGRAMS)
+        log=transcript().replace(v.READY,v.READY+absent,1)
+        sent=v.runtime_input()+v.transmitted_input(9)
+        proof=v.verify(log,sent,aRuntimeProcess=True,aStagedRuntimeFixtures=True)
+        self.assertEqual(proof["runtime_process_regression"],
+                         [{"command":command,"absent":True} for command,_ in v.RUNTIME_PROGRAMS])
+        for bad in (log.replace(b"spawn failed (-2)",b"spawn failed (-12)",1),
+                    log.replace(b"run: spawn failed (-2)\r\n",
+                        b"AGENTOS USER EXIT PID=0000000000000020 CR3=0000000000500000 STATUS=0000000000000000\r\n"
+                        b"exit status 0\r\n",1),
+                    log.replace(absent,b"",1)):
+            with self.assertRaises(v.VerificationError):
+                v.verify(bad,sent,aRuntimeProcess=True,aStagedRuntimeFixtures=True)
+        with self.assertRaises(v.VerificationError):
+            v.verify(log,sent,aRuntimeProcess=True)
+
     def test_separate_runtime_programs_require_actual_exit_fault_and_same_shell(self):
         # This fixture intentionally uses disjoint PIDs from subsequent
         # service restart events. The real QEMU driver obtains all bytes.

@@ -177,6 +177,35 @@ class ImageTests(unittest.TestCase):
         with self.assertRaises(images.VerificationError):
             images.verify_archive_contract({"initramfs_contract":images.PID1_ONLY},images.OPTIONAL_SERVICE)
 
+    def test_current_distribution_and_staged_runtime_fixtures(self):
+        old=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
+        ordinary=[entry for entry in old if entry[0] not in images.RUNTIME_FIXTURES]
+        fixtures={name:payload for name,payload in old if name in images.RUNTIME_FIXTURES}
+        control=archive(ordinary)
+        extras=[(images.FLAKY_ELF,b"separately linked failure fixture"),
+                (images.FLAKY_MANIFEST,images.FLAKY_CONFIG)]
+        additions=[self.entries[-1],*self.additions,*extras,*fixtures.items()]
+        entries=[*ordinary,*additions]
+        kwargs={"contract":images.STAGED_FIXTURES,"flaky_worker":extras[0][1],
+                "service_config":images.FLAKY_CONFIG,"runtime_fixtures":fixtures}
+        self.assertEqual(set(images.verify_distribution(control,contract=images.CURRENT_ARCHIVE)),
+                         {n for n,_ in ordinary})
+        self.assertEqual(set(self.check(control,archive(entries),**kwargs)),{n for n,_ in ordinary})
+        images.verify_archive_contract({"initramfs_contract":images.STAGED_FIXTURES},images.CURRENT_ARCHIVE)
+        for name,payload in fixtures.items():
+            with self.assertRaises(images.VerificationError):
+                images.verify_distribution(archive([*ordinary,(name,payload)]),contract=images.CURRENT_ARCHIVE)
+            with self.assertRaises(images.VerificationError):
+                self.check(control,archive([entry for entry in entries if entry[0]!=name]),**kwargs)
+            with self.assertRaises(images.VerificationError):
+                self.check(control,archive([(n,b"wrong" if n==name else v) for n,v in entries]),**kwargs)
+        with self.assertRaises(images.VerificationError):
+            images.verify_archive_contract({"initramfs_contract":images.OPTIONAL_SERVICE},images.CURRENT_ARCHIVE)
+        with self.assertRaises(images.VerificationError):
+            images.verify_distribution(archive(old),contract=images.CURRENT_ARCHIVE)
+        with self.assertRaises(images.VerificationError):
+            images.verify_distribution(control,contract=images.OPTIONAL_SERVICE)
+
     def test_managed_pipe_service_is_a_distinct_minimal_archive(self):
         ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
         control=archive(ordinary)
@@ -217,14 +246,14 @@ class ImageTests(unittest.TestCase):
                 check(entries,**kwargs)
         for addition in extras:
             with self.assertRaises(images.VerificationError):
-                images.verify_distribution(archive([*ordinary,addition]),contract=images.CURRENT_ARCHIVE)
+                images.verify_distribution(archive([*ordinary,addition]),contract=images.OPTIONAL_SERVICE)
         # The original flaky verifier must not silently accept this image.
         with self.assertRaises(images.VerificationError):
-            self.check(control,archive(entries),contract=images.CURRENT_ARCHIVE,
+            self.check(control,archive(entries),contract=images.OPTIONAL_SERVICE,
                        flaky_worker=b"flaky",service_config=images.FLAKY_CONFIG)
         with self.assertRaises(images.VerificationError):
             images.verify_distribution(archive([(n,b"AGENTOS TEST SERVICE PIPE " if n=="init" else value)
-                                                for n,value in ordinary]),contract=images.CURRENT_ARCHIVE)
+                                                for n,value in ordinary]),contract=images.OPTIONAL_SERVICE)
 
     def test_managed_memory_suite_archive_contract(self):
         ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
@@ -315,31 +344,49 @@ class ImageTests(unittest.TestCase):
                 (images.IPC_RUNNER,self.ipc_runner),(images.IPC_SERVICE,self.ipc_service),
                 (images.FAULT_RUNNER,self.fault_runner),(images.FAULT_PROBE,self.fault_probe),
                 (images.RUNNER,self.runner),(images.MIGRATION_RUNNER,self.migration_runner)]
-        def check(entries,contract=images.MANAGED_MIGRATION):
+        def check(entries,contract=images.MANAGED_MIGRATION,*,base=control,runtime_fixtures=None):
             payload=archive(entries)
-            return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
-                images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
+            return images.verify_managed_contents(images.pe_sections(pe(self.kernel,base))[2],
+                images.pe_sections(pe(self.kernel,payload))[2],self.kernel,base,payload,
                 service,self.pipe_runner,self.pipe_receiver,images.TEST_CONFIG,contract=contract,
                 cow_runner=self.cow_runner,demand_runner=self.demand_runner,
                 ipc_runner=self.ipc_runner,ipc_service=self.ipc_service,
                 fault_runner=self.fault_runner,fault_probe=self.fault_probe,supervisor_runner=self.runner,
                 migration_runner=self.migration_runner,
-                adoption_runner=self.adoption_runner if contract in (images.MANAGED_ADOPTION,images.MANAGED_TEST) else None,
-                oom_runner=self.oom_runner if contract==images.MANAGED_TEST else None,
-                oom_pressure=self.oom_pressure if contract==images.MANAGED_TEST else None,
-                oom_survivor=self.oom_survivor if contract==images.MANAGED_TEST else None)
+                adoption_runner=self.adoption_runner if contract in (images.MANAGED_ADOPTION,images.MANAGED_OOM,images.MANAGED_TEST) else None,
+                oom_runner=self.oom_runner if contract in (images.MANAGED_OOM,images.MANAGED_TEST) else None,
+                oom_pressure=self.oom_pressure if contract in (images.MANAGED_OOM,images.MANAGED_TEST) else None,
+                oom_survivor=self.oom_survivor if contract in (images.MANAGED_OOM,images.MANAGED_TEST) else None,
+                runtime_fixtures=runtime_fixtures)
         self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
         adopted=[*extras,(images.ADOPTION_RUNNER,self.adoption_runner)]
         self.assertEqual(set(check([*ordinary,*adopted],images.MANAGED_ADOPTION)),{n for n,_ in ordinary})
         pressure=[(images.OOM_RUNNER,self.oom_runner),(images.OOM_PRESSURE,self.oom_pressure),
                   (images.OOM_SURVIVOR,self.oom_survivor)]
-        self.assertEqual(set(check([*ordinary,*adopted,*pressure],images.MANAGED_TEST)),{n for n,_ in ordinary})
+        self.assertEqual(set(check([*ordinary,*adopted,*pressure],images.MANAGED_OOM)),{n for n,_ in ordinary})
         for i in range(len(pressure)):
             with self.assertRaises(images.VerificationError):
-                check([*ordinary,*adopted,*pressure[:i],*pressure[i+1:]],images.MANAGED_TEST)
+                check([*ordinary,*adopted,*pressure[:i],*pressure[i+1:]],images.MANAGED_OOM)
             with self.assertRaises(images.VerificationError):
                 check([*ordinary,*adopted,*pressure[:i],(pressure[i][0],b"wrong"),*pressure[i+1:]],
-                      images.MANAGED_TEST)
+                      images.MANAGED_OOM)
+        clean=[entry for entry in ordinary if entry[0] not in images.RUNTIME_FIXTURES]
+        fixtures={n:v for n,v in ordinary if n in images.SUPERVISOR_FIXTURES}
+        current=[*clean,*adopted,*pressure,*fixtures.items()]
+        def check_current(entries):
+            return check(entries,images.MANAGED_TEST,base=archive(clean),runtime_fixtures=fixtures)
+        self.assertEqual(set(check_current(current)),{n for n,_ in clean})
+        for name in fixtures:
+            with self.assertRaises(images.VerificationError):
+                check_current([entry for entry in current if entry[0]!=name])
+            with self.assertRaises(images.VerificationError):
+                check_current([(n,b"wrong" if n==name else v) for n,v in current])
+        with self.assertRaises(images.VerificationError):
+            check_current([*current,("fault",b"foreground only")])
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*adopted,*pressure],images.MANAGED_TEST)
+        with self.assertRaises(images.VerificationError):
+            check(current,images.MANAGED_OOM,base=archive(clean))
         with self.assertRaises(images.VerificationError):
             check([*ordinary,*adopted,*pressure],images.MANAGED_ADOPTION)
         for changed in (extras,[*extras,(images.ADOPTION_RUNNER,b"wrong")]):
@@ -1321,6 +1368,18 @@ class RuntimeTests(unittest.TestCase):
                          b"AGENTOS MANAGER REAP ROOT=0000000000000001 PID=000000000000006a STATUS=0000000000000089\r\n")
                 log=log.replace(ending,cleanup+ending,1)
             result=session.verify(log,serial,True,1,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True)
+            absent=b"".join((command+"\r\n").encode()+b"run: spawn failed (-2)\r\nagentos> "
+                            for command,_ in session.RUNTIME_PROGRAMS)
+            current_log=log.replace(fg,absent,1) if variant=="control" else log
+            current=session.verify(current_log,serial,True,1,aRuntimeProcess=True,aSupervisorImage=variant,
+                                   aMigrationStaged=True,aFaultStaged=True,aStagedRuntimeFixtures=True)
+            if variant=="control":
+                self.assertTrue(all(item["absent"] for item in current["runtime_process_regression"]))
+                with self.assertRaises(session.VerificationError):
+                    session.verify(log,serial,True,1,aRuntimeProcess=True,aSupervisorImage=variant,
+                                   aMigrationStaged=True,aFaultStaged=True,aStagedRuntimeFixtures=True)
+            else:
+                self.assertEqual(current,result)
             oom=load("test-verify-oom-workload.py")
             adoption_echo=(session.ADOPTION_COMMAND+"\r\n").encode()
             interval=((session.OOM_COMMAND+"\r\n").encode()+session.SUPERVISOR_MISSING

@@ -1,8 +1,8 @@
-#include "abi.h"
+#include "../../user/abi.h"
 .global _start
 .text
 _start:
     mov $SYS_EXIT, %eax
-    mov $42, %edi
+    xor %edi, %edi
     syscall
     ud2

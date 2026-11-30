@@ -268,7 +268,7 @@ printf 'Compiling and linking the kernel with %s and %s\n' "$pRustc" "$pCc"
 "$pOut/kernel-elf-tests" "$pOut/kernel-xhci.elf"
 "$pPython" "$pRoot/scripts/verify-trap-return.py" "$pOut/kernel-xhci.elf"
 
-for pApp in init fault shell svc_ok svc_fail svc_hang manager svc_alive; do
+for pApp in init shell manager svc_alive; do
     printf 'Compiling and linking user program %s\n' "$pApp"
     pEntry="$pApp"
     if [[ "$pApp" == svc_alive ]]; then pEntry=svc_worker; fi
@@ -289,6 +289,13 @@ for pApp in init fault shell svc_ok svc_fail svc_hang manager svc_alive; do
     done
     "$pLd" --no-undefined --build-id=none -z noexecstack -s -T "$pRoot/user/user.ld" \
         -o "$pOut/$pApp" "${pObjects[@]}"
+    "$pPython" "$pRoot/scripts/verify-user-abi.py" "$pOut/$pApp"
+done
+# Historical foreground and supervisor ELF fixtures remain separately tested.
+for pApp in fault svc_ok svc_fail svc_hang; do
+    "$pCc" -c "$pRoot/scripts/tests/$pApp.S" -o "$pOut/$pApp-entry.o"
+    "$pLd" --no-undefined --build-id=none -z noexecstack -s -T "$pRoot/user/user.ld" \
+        -o "$pOut/$pApp" "$pOut/$pApp-entry.o"
     "$pPython" "$pRoot/scripts/verify-user-abi.py" "$pOut/$pApp"
 done
 "$pCc" -c "$pRoot/scripts/tests/flaky-service.S" -o "$pOut/flaky-entry.o"

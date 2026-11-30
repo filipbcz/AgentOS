@@ -160,8 +160,12 @@ def cpio_entries(data):
 # Archive policy is selected explicitly, never inferred from a missing fixture.
 PID1_ONLY = "pid1-only-v2"
 OPTIONAL_SERVICE = "optional-service-v3"
-PID1_CONTRACTS = (PID1_ONLY, OPTIONAL_SERVICE)
-CURRENT_ARCHIVE = OPTIONAL_SERVICE
+STAGED_FIXTURES = "optional-service-staged-fixtures-v4"
+OPTIONAL_CONTRACTS = (OPTIONAL_SERVICE, STAGED_FIXTURES)
+PID1_CONTRACTS = (PID1_ONLY, *OPTIONAL_CONTRACTS)
+CURRENT_ARCHIVE = STAGED_FIXTURES
+SUPERVISOR_FIXTURES = ("svc_ok","svc_fail","svc_hang")
+RUNTIME_FIXTURES = ("fault",*SUPERVISOR_FIXTURES)
 FLAKY_ELF = "svc_flaky"
 FLAKY_MANIFEST = "service.conf"
 FLAKY_CONFIG = (b"AGENTOS-SERVICE 1\nname=flaky\nexec=/svc_flaky\n"
@@ -172,7 +176,8 @@ MANAGED_IPC = "managed-test-ipc-v3"
 MANAGED_SUPERVISOR = "managed-test-supervisor-v4"
 MANAGED_MIGRATION = "managed-test-migration-v5"
 MANAGED_ADOPTION = "managed-test-adoption-v6"
-MANAGED_TEST = "managed-test-oom-v7"
+MANAGED_OOM = "managed-test-oom-v7"
+MANAGED_TEST = "managed-test-staged-fixtures-v8"
 TEST_SERVICE = "test-service"
 TEST_CONFIG = (b"AGENTOS-SERVICE 1\nname=test\nexec=/test-service\n"
                b"mode=oneshot\nchannel=release\nrestart-limit=1\n")
@@ -183,7 +188,7 @@ TRANSFER_BYTES = bytes((i*73+i//251*19)%256 for i in range(8193))
 
 
 def verify_archive_contract(build, contract):
-    require(contract in (OPTIONAL_SERVICE,PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
+    require(contract in (*OPTIONAL_CONTRACTS,PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
     if contract in (*PID1_CONTRACTS,STAGED_TRANSFER):
         require(build.get("initramfs_contract")==contract,"Missing current initramfs contract in provenance")
     else:
@@ -199,12 +204,14 @@ def verify_transfer(entries):
 
 def verify_distribution(archive, *, contract=STAGED_TRANSFER):
     """Validate actual CPIO using the chosen version, not payload autodetection."""
-    require(contract in (OPTIONAL_SERVICE,PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
+    require(contract in (*OPTIONAL_CONTRACTS,PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),"Unknown initramfs contract")
     distribution=cpio_entries(archive)
     required={"stage","init","fault","shell","svc_ok","svc_fail","svc_hang",
               "manager","svc_alive","svc_flaky","data"}
-    if contract==OPTIONAL_SERVICE:
+    if contract in OPTIONAL_CONTRACTS:
         required.remove(FLAKY_ELF)
+    if contract==STAGED_FIXTURES:
+        required.difference_update(RUNTIME_FIXTURES)
     if contract not in PID1_CONTRACTS:
         required.add("orphan_parent")
     if contract==SHARED_TRANSFER:
@@ -233,7 +240,7 @@ def verify_distribution(archive, *, contract=STAGED_TRANSFER):
 def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe_runner, pipe_receiver,
                     cow_runner, demand_runner, adoption_runner, ipc_runner, ipc_service, migration_runner,
                     fault_runner, fault_probe, oom_runner, oom_pressure, oom_survivor, *, contract=STAGED_TRANSFER,
-                    flaky_worker=None, service_config=None):
+                    flaky_worker=None, service_config=None, runtime_fixtures=None):
     for sections, archive in ((control,control_cpio),(test,test_cpio)):
         require(sections[".kernel"][1]==kernel and sections[".initrd"][1]==archive,
                 "Actual embedded kernel/initramfs differs from build files")
@@ -245,7 +252,7 @@ def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe
                FAULT_RUNNER:fault_runner,FAULT_PROBE:fault_probe,
                OOM_RUNNER:oom_runner,OOM_PRESSURE:oom_pressure,OOM_SURVIVOR:oom_survivor}
     extra_data={TRANSFER_PATH} if contract in (*PID1_CONTRACTS,STAGED_TRANSFER) else set()
-    if contract==OPTIONAL_SERVICE:
+    if contract in OPTIONAL_CONTRACTS:
         require(isinstance(flaky_worker,bytes) and bool(flaky_worker) and service_config==FLAKY_CONFIG,
                 "Missing separately linked optional worker or canonical declaration")
         additions[FLAKY_ELF]=flaky_worker
@@ -255,6 +262,13 @@ def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe
                 "Staged optional declaration differs from its signed contract")
     else:
         require(flaky_worker is None and service_config is None,"Mixed historical and current archive contracts")
+    if contract==STAGED_FIXTURES:
+        require(isinstance(runtime_fixtures,dict) and set(runtime_fixtures)==set(RUNTIME_FIXTURES) and
+                all(isinstance(v,bytes) and v for v in runtime_fixtures.values()),
+                "Missing separately linked runtime fixtures")
+        additions.update(runtime_fixtures)
+    else:
+        require(runtime_fixtures is None,"Mixed runtime fixture archive contracts")
     require(set(staged)==set(distribution)|set(additions)|extra_data,
             "Staged archive must add exactly the separate test ELFs and required fixture")
     require(all(staged[name]==entry for name,entry in distribution.items()),
@@ -273,43 +287,54 @@ def verify_managed_contents(control, managed, kernel, control_cpio, managed_cpio
                             ipc_runner=None,ipc_service=None,
                             fault_runner=None,fault_probe=None,supervisor_runner=None,
                             migration_runner=None,adoption_runner=None,
-                            oom_runner=None,oom_pressure=None,oom_survivor=None):
+                            oom_runner=None,oom_pressure=None,oom_survivor=None,
+                            runtime_fixtures=None):
     """Explicit third-image contract; never reinterpret the flaky staging
     archive or infer the service declaration from whatever files exist."""
     for sections, archive in ((control,control_cpio),(managed,managed_cpio)):
         require(sections[".kernel"][1]==kernel and sections[".initrd"][1]==archive,
                 "Managed-service pair differs from the actual embedded build files")
-    ordinary=verify_distribution(control_cpio,contract=CURRENT_ARCHIVE)
+    # Select archive policy explicitly by the managed contract, never by
+    # the presence or absence of any file. Older contracts remain readable.
+    ordinary=verify_distribution(control_cpio,contract=STAGED_FIXTURES if contract==MANAGED_TEST
+                                 else OPTIONAL_SERVICE)
     entries=cpio_entries(managed_cpio)
     additions={TEST_SERVICE:test_service,PIPE_RUNNER:pipe_runner,PIPE_RECEIVER:pipe_receiver}
-    require(contract in (MANAGED_PIPE,MANAGED_MEMORY,MANAGED_IPC,MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_TEST),
+    require(contract in (MANAGED_PIPE,MANAGED_MEMORY,MANAGED_IPC,MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_OOM,MANAGED_TEST),
             "Unknown managed archive contract")
-    if contract in (MANAGED_MEMORY,MANAGED_IPC,MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_TEST):
+    if contract in (MANAGED_MEMORY,MANAGED_IPC,MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_OOM,MANAGED_TEST):
         additions.update({COW_RUNNER:cow_runner,DEMAND_RUNNER:demand_runner})
     else:
         require(cow_runner is None and demand_runner is None,"Mixed managed archive contracts")
-    if contract in (MANAGED_IPC,MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_TEST):
+    if contract in (MANAGED_IPC,MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_OOM,MANAGED_TEST):
         additions.update({IPC_RUNNER:ipc_runner,IPC_SERVICE:ipc_service})
     else:
         require(ipc_runner is None and ipc_service is None,"Mixed managed IPC archive contracts")
-    if contract in (MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_TEST):
+    if contract in (MANAGED_SUPERVISOR,MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_OOM,MANAGED_TEST):
         additions.update({FAULT_RUNNER:fault_runner,FAULT_PROBE:fault_probe,RUNNER:supervisor_runner})
     else:
         require(fault_runner is None and fault_probe is None and supervisor_runner is None,
                 "Mixed managed fault/supervisor archive contracts")
-    if contract in (MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_TEST):
+    if contract in (MANAGED_MIGRATION,MANAGED_ADOPTION,MANAGED_OOM,MANAGED_TEST):
         additions[MIGRATION_RUNNER]=migration_runner
     else:
         require(migration_runner is None,"Mixed managed migration archive contracts")
-    if contract in (MANAGED_ADOPTION,MANAGED_TEST):
+    if contract in (MANAGED_ADOPTION,MANAGED_OOM,MANAGED_TEST):
         additions[ADOPTION_RUNNER]=adoption_runner
     else:
         require(adoption_runner is None,"Mixed managed adoption archive contracts")
-    if contract==MANAGED_TEST:
+    if contract in (MANAGED_OOM,MANAGED_TEST):
         additions.update({OOM_RUNNER:oom_runner,OOM_PRESSURE:oom_pressure,OOM_SURVIVOR:oom_survivor})
     else:
         require(oom_runner is None and oom_pressure is None and oom_survivor is None,
                 "Mixed managed OOM archive contracts")
+    if contract==MANAGED_TEST:
+        require(isinstance(runtime_fixtures,dict) and set(runtime_fixtures)==set(SUPERVISOR_FIXTURES) and
+                all(isinstance(v,bytes) and v for v in runtime_fixtures.values()),
+                "Missing separately linked managed supervisor fixtures")
+        additions.update(runtime_fixtures)
+    else:
+        require(runtime_fixtures is None,"Mixed managed runtime fixture contracts")
     require(service_config==TEST_CONFIG,"Invalid managed test declaration")
     require(set(entries)==set(ordinary)|set(additions)|{FLAKY_MANIFEST,TRANSFER_PATH},
             "Managed test image must add exactly its declared native clients, manifest and fixture")
@@ -363,7 +388,7 @@ def reproduce(root, out, stage, write_maps, *, contract=STAGED_TRANSFER, include
                 "-T",str(root/"user/user.ld"),"-o","init",*init_objects)
         require((work/"init").read_bytes()==cpio_entries((out/"initramfs.cpio").read_bytes())["init"][1],
                 "Embedded production init does not reproduce without supervisor/pipe/COW/demand/IPC/migration workloads")
-        if contract==OPTIONAL_SERVICE:
+        if contract in OPTIONAL_CONTRACTS:
             command(work,"gcc-13","-c",str(root/"scripts/tests/flaky-service.S"),"-o","flaky-entry.o")
             command(work,"gcc-13",*CFLAGS,"-c",str(root/"scripts/tests/flaky-service.c"),"-o","flaky-service.o")
             command(work,"ld","--no-undefined","--build-id=none","-z","noexecstack","-s",
@@ -371,6 +396,13 @@ def reproduce(root, out, stage, write_maps, *, contract=STAGED_TRANSFER, include
             require((work/FLAKY_ELF).read_bytes()==(stage/FLAKY_ELF).read_bytes() and
                     (root/"scripts/tests/flaky-service.conf").read_bytes()==FLAKY_CONFIG,
                     "Optional staged fixture differs from its sources")
+        if contract==STAGED_FIXTURES:
+            for name in RUNTIME_FIXTURES:
+                command(work,"gcc-13","-c",str(root/"scripts/tests"/(name+".S")),"-o",name+".o")
+                command(work,"ld","--no-undefined","--build-id=none","-z","noexecstack","-s",
+                        "-T",str(root/"user/user.ld"),"-o",name,name+".o")
+                require((work/name).read_bytes()==(stage/name).read_bytes(),
+                        "Runtime fixture relink differs: "+name)
         command(work,"gcc-13",*CFLAGS,"-c",str(root/"scripts/tests/supervisor-workload.c"),"-o","supervisor.check.o")
         require((work/"supervisor.check.o").read_bytes()==(work/"supervisor.o").read_bytes(),
                 "Runner supervisor object differs from source")
@@ -496,9 +528,13 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
          stage/OOM_RUNNER,stage/OOM_PRESSURE,stage/OOM_SURVIVOR))
     require(build["initramfs_sha256"]==digest(control_cpio),"Distribution receipt archive mismatch")
     optional={}
-    if contract==OPTIONAL_SERVICE:
+    if contract in OPTIONAL_CONTRACTS:
         optional={"flaky_worker":(stage/FLAKY_ELF).read_bytes(),"service_config":(stage/FLAKY_MANIFEST).read_bytes()}
         load(root,"verify-user-abi.py").verify(optional["flaky_worker"])
+    if contract==STAGED_FIXTURES:
+        optional["runtime_fixtures"]={name:(stage/name).read_bytes() for name in RUNTIME_FIXTURES}
+        for elf in optional["runtime_fixtures"].values():
+            load(root,"verify-user-abi.py").verify(elf)
     common=verify_contents(control,test,kernel,control_cpio,test_cpio,runner,pipe_runner,pipe_receiver,cow_runner,demand_runner,adoption_runner,ipc_runner,ipc_service,migration_runner,fault_runner,fault_probe,oom_runner,oom_pressure,oom_survivor,contract=contract,**optional)
     for elf in (runner,pipe_runner,pipe_receiver,cow_runner,demand_runner,adoption_runner,ipc_runner,ipc_service,migration_runner,fault_runner,fault_probe,oom_runner,oom_pressure,oom_survivor):
         load(root,"verify-user-abi.py").verify(elf)
@@ -517,7 +553,8 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
                     ipc_runner=ipc_runner,ipc_service=ipc_service,
                     fault_runner=fault_runner,fault_probe=fault_probe,supervisor_runner=runner,
                     migration_runner=migration_runner,adoption_runner=adoption_runner,
-                    oom_runner=oom_runner,oom_pressure=oom_pressure,oom_survivor=oom_survivor)==common,
+                    oom_runner=oom_runner,oom_pressure=oom_pressure,oom_survivor=oom_survivor,
+                    runtime_fixtures={name:optional["runtime_fixtures"][name] for name in SUPERVISOR_FIXTURES})==common,
                 "Managed test and flaky staging disagree about their ordinary archive")
     reproduce(root,out,stage,write,contract=contract,include_managed_test=include_managed_test)
 
@@ -547,9 +584,11 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
     if contract in (*PID1_CONTRACTS,STAGED_TRANSFER):
         result["initramfs_contract"]=contract
         result["transfer_fixture"]={"path":TRANSFER_PATH,"size":len(TRANSFER_BYTES),"sha256":digest(TRANSFER_BYTES)}
-    if contract==OPTIONAL_SERVICE:
+    if contract in OPTIONAL_CONTRACTS:
         result["optional_service"]={"elf_path":FLAKY_ELF,"elf_sha256":digest(optional["flaky_worker"]),
             "manifest_path":FLAKY_MANIFEST,"manifest_sha256":digest(optional["service_config"])}
+    if contract==STAGED_FIXTURES:
+        result["runtime_fixtures"]={name:digest(elf) for name,elf in optional["runtime_fixtures"].items()}
     require(result["control"]["signed_sha256"]!=result["test"]["signed_sha256"],"Expected distinct signed images")
     if write:
         path.write_text(json.dumps(result,sort_keys=True,indent=2)+"\n",encoding="utf-8")
@@ -574,6 +613,7 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
                  "adoption_runner_sha256":digest(adoption_runner),
                  "oom_runner_sha256":digest(oom_runner),"oom_pressure_sha256":digest(oom_pressure),
                  "oom_survivor_sha256":digest(oom_survivor),"oom_layout":oom_layout,
+                 "runtime_fixtures":{name:digest(optional["runtime_fixtures"][name]) for name in SUPERVISOR_FIXTURES},
                  "transfer_fixture":result["transfer_fixture"]}
         require(len({result["control"]["signed_sha256"],result["test"]["signed_sha256"],
                      managed["managed_test"]["signed_sha256"]})==3,
@@ -589,7 +629,7 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
 
 def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONLY, adoption_contract="pid1-coverage-v2", service_cli="fixed-service-cli-v1"):
     require(not guest_oom or not no_hpet,"OOM pair requires HPET")
-    require((contract==OPTIONAL_SERVICE)==(service_cli=="optional-service-cli-v3"),
+    require((contract in OPTIONAL_CONTRACTS)==(service_cli=="optional-service-cli-v3"),
             "Mixed archive and optional-service session contracts")
     root=Path(root).resolve()
     clock_suffix="-no-hpet" if no_hpet else ""
@@ -639,13 +679,14 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
             else:
                 orphans.verify(text,cpus)
             manager.verify(text,migration_staged=True,allow_migration_workload=variant=="test",
-                           optional_manual=contract==OPTIONAL_SERVICE)
+                           optional_manual=contract in OPTIONAL_CONTRACTS)
         except (processes.VerificationError,orphans.VerificationError,manager.VerificationError) as error:
             raise VerificationError("Invalid boot root/orphan evidence: "+str(error)) from error
         require(receipt.get("boot_process_contract")==("pid1-start-v2" if contract in PID1_CONTRACTS else "root-orphan-v1") and
                 receipt.get("boot_roots")==boot_roots,"Missing explicitly verified boot root/orphan contract: "+variant)
-        selected_cli=(session.SERVICE_CLI_STAGED if variant=="test" else session.SERVICE_CLI_ABSENT) if contract==OPTIONAL_SERVICE else service_cli
-        result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,aAdoptionContract=adoption_contract,aServiceCli=selected_cli)
+        selected_cli=(session.SERVICE_CLI_STAGED if variant=="test" else session.SERVICE_CLI_ABSENT) if contract in OPTIONAL_CONTRACTS else service_cli
+        result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,aAdoptionContract=adoption_contract,aServiceCli=selected_cli,
+                              aStagedRuntimeFixtures=contract==STAGED_FIXTURES)
         require(receipt.get("migration_contract")=="foreground-v1" and receipt.get("migration")==result["runtime_migration"],
                 "Missing explicitly verified migration contract: "+variant)
         require(receipt.get("fault_contract")=="staged-v1" and receipt.get("fault")==result["runtime_fault"],
@@ -688,7 +729,7 @@ def main():
     mode.add_argument("--cpus",type=int,choices=(1,2))
     parser.add_argument("--no-hpet",action="store_true")
     parser.add_argument("--guest-oom",action="store_true")
-    parser.add_argument("--archive-contract",choices=(OPTIONAL_SERVICE,PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),default=CURRENT_ARCHIVE,
+    parser.add_argument("--archive-contract",choices=(*OPTIONAL_CONTRACTS,PID1_ONLY,STAGED_TRANSFER,SHARED_TRANSFER),default=CURRENT_ARCHIVE,
                         help="Select shared-transfer-v1 only for original historical archives")
     parser.add_argument("--adoption-contract",choices=("pid1-adoption-v1","pid1-coverage-v2"),default="pid1-coverage-v2")
     parser.add_argument("--service-cli",choices=("fixed-service-cli-v1","named-service-cli-v2","optional-service-cli-v3"),
@@ -696,7 +737,7 @@ def main():
     args=parser.parse_args()
     if args.include_managed_test and not args.write_identity:
         parser.error("--include-managed-test requires --write-identity")
-    selected_cli=args.service_cli or ("optional-service-cli-v3" if args.archive_contract==OPTIONAL_SERVICE
+    selected_cli=args.service_cli or ("optional-service-cli-v3" if args.archive_contract in OPTIONAL_CONTRACTS
         else "named-service-cli-v2" if args.archive_contract==PID1_ONLY else "fixed-service-cli-v1")
     if args.distribution_archive is not None:
         require(not args.no_hpet and not args.guest_oom,"Clock/OOM options require paired sessions")

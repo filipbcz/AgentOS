@@ -61,7 +61,7 @@ python3 "$root/scripts/verify-trap-return.py" kernel.elf
 # Preserve the exact linked ELF for symbolization of a real guest fault.
 cp kernel.elf "$out/kernel.elf"
 printf 'AgentOS stage 1\n' > stage
-for app in init fault shell svc_ok svc_fail svc_hang manager svc_alive; do
+for app in init shell manager svc_alive; do
     entry="$app"
     if [[ "$app" == svc_alive ]]; then entry=svc_worker; fi
     gcc-13 -c "$root/user/$entry.S" -o user.o
@@ -75,7 +75,7 @@ for app in init fault shell svc_ok svc_fail svc_hang manager svc_alive; do
     ld --build-id=none -z noexecstack -s -T "$root/user/user.ld" -o "$app" "${objects[@]}"
     python3 "$root/scripts/verify-user-abi.py" "$app"
 done
-files=(stage init fault shell svc_ok svc_fail svc_hang manager svc_alive data)
+files=(stage init shell manager svc_alive data)
 touch -d @0 "${files[@]}"
 printf '%s\n' "${files[@]}" | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
 python3 "$root/scripts/verify-supervisor-image.py" --distribution-archive initramfs.cpio
@@ -128,7 +128,7 @@ receipt = {
     "rustc_version": run("/usr/bin/rustc", "--version"),
     "gcc_version": run("gcc-13", "-dumpfullversion"),
     "initramfs_sha256": digest(initrd),
-    "initramfs_contract": "optional-service-v3",
+    "initramfs_contract": "optional-service-staged-fixtures-v4",
     "artifacts": {
         name: digest(out / name)
         for name in ("agentos.unsigned.efi", "agentos.efi", "db.cer", "db.esl")
@@ -147,6 +147,17 @@ sha256sum "$out/"*.efi
 if ((staging)); then
     stage_out="$out/supervisor-staging"
     mkdir "$stage_out"
+    # Test-only native ELF fixtures. The fault ELF is used only by the
+    # foreground shell regression; the supervisor uses the other three.
+    test_fixtures=(fault svc_ok svc_fail svc_hang)
+    for app in "${test_fixtures[@]}"; do
+        gcc-13 -c "$root/scripts/tests/$app.S" -o "$app-entry.o"
+        ld --no-undefined --build-id=none -z noexecstack -s -T "$root/user/user.ld" \
+            -o "$app" "$app-entry.o"
+        python3 "$root/scripts/verify-user-abi.py" "$app"
+    done
+    cp "${test_fixtures[@]}" "$stage_out/"
+    touch -d @0 "${test_fixtures[@]}"
     gcc-13 -c "$root/scripts/tests/flaky-service.S" -o flaky-entry.o
     gcc-13 -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
         -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
@@ -244,7 +255,7 @@ if ((staging)); then
     # Creating the file changes the common directory mtime; restore its
     # canonical metadata before packing the separate test archive.
     touch -d @0 data data/transfer.bin
-    printf '%s\n' "${files[@]}" svc_flaky service.conf data/transfer.bin supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
+    printf '%s\n' "${files[@]}" "${test_fixtures[@]}" svc_flaky service.conf data/transfer.bin supervisor-runner pipe-runner pipe-receiver cow-runner demand-runner adoption-runner ipc-runner ipc-service migration-runner fault-runner fault-probe oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
     cp initramfs.cpio "$stage_out/test.cpio"
     gcc-13 -c "$root/boot/payload.S" -o payload.o
     ld -nostdlib --build-id=none -znocombreloc -T layout.ld -shared -Bsymbolic \
@@ -267,7 +278,7 @@ if ((staging)); then
     cp test-service "$stage_out/"
     cp service.conf "$stage_out/managed-test.conf"
     touch -d @0 test-service service.conf
-    printf '%s\n' "${files[@]}" test-service service.conf data/transfer.bin pipe-runner pipe-receiver cow-runner demand-runner ipc-runner ipc-service fault-runner fault-probe supervisor-runner migration-runner adoption-runner oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
+    printf '%s\n' "${files[@]}" svc_ok svc_fail svc_hang test-service service.conf data/transfer.bin pipe-runner pipe-receiver cow-runner demand-runner ipc-runner ipc-service fault-runner fault-probe supervisor-runner migration-runner adoption-runner oom-runner oom-pressure oom-survivor | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
     cp initramfs.cpio "$stage_out/managed-test.cpio"
     gcc-13 -c "$root/boot/payload.S" -o payload.o
     ld -nostdlib --build-id=none -znocombreloc -T layout.ld -shared -Bsymbolic \

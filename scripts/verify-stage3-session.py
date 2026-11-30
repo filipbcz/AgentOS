@@ -27,7 +27,8 @@ FAULT = re.compile(rb"AGENTOS USER FAULT PID=("+HEX+rb") PARENT=("+HEX+
                    rb") ADDRESS=("+HEX+rb")\r\n")
 READY = b"AGENTOS SHELL READY\r\nagentos> "
 # Only the separate test harness sends these ordinary shell commands.
-# These ELF fixtures already exist in the historical signed initramfs.
+# Historical images included these ELFs in ordinary initramfs. The current
+# archive contract keeps them in the separate signed foreground image only.
 RUNTIME_PROGRAMS = (("run /svc_ok",0),("run /svc_fail",42),("run /fault",270))
 MIGRATION_COMMAND = "run /migration-runner"
 MIGRATION_INPUT = (MIGRATION_COMMAND+"\r").encode("ascii")
@@ -65,7 +66,7 @@ REAP_MARKER = b"AGENTOS MANAGER REAP "
 def runtime_input():
     return b"".join((command+"\r").encode("ascii") for command,_ in RUNTIME_PROGRAMS)
 
-def runtime_process_prefix(data, shell, shell_cr3, prior_pids):
+def runtime_process_prefix(data, shell, shell_cr3, prior_pids, *, absent=False):
     """Consume exactly three real command intervals and their own kernel
     evidence. No missing/foreign/extra events are removed from the transcript.
     Normal exit, nonzero exit and fatal user #PF must return to the same shell.
@@ -79,6 +80,12 @@ def runtime_process_prefix(data, shell, shell_cr3, prior_pids):
         echo=(command+"\r\n").encode("ascii")
         require(data.startswith(echo,offset),"Missing runtime command echo: "+command)
         offset+=len(echo)
+        if absent:
+            require(data.startswith(SUPERVISOR_MISSING,offset),
+                    "Historical runtime fixture present in ordinary image: "+command)
+            offset+=len(SUPERVISOR_MISSING)
+            records.append({"command":command,"absent":True})
+            continue
         if status==270:
             match=FAULT.match(data,offset)
             require(match is not None,"Missing actual user fault for foreground child")
@@ -475,7 +482,7 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None):
+           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False):
     require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
     require(not aManagedAdoption or aManagedTest=="test","Managed adoption requires explicit test session")
     require(aManagedOomLayout is None or (aManagedTest=="test" and aManagedAdoption),
@@ -507,6 +514,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         require(OOM_MARKER not in aLog and PAGE_OOM not in aLog,"Unexpected runtime OOM evidence")
     require(not aFaultStaged or (aMigrationStaged and not aHistoricalBootMemory),
             "Mixed historical and staged syscall/fault contracts")
+    require(not aStagedRuntimeFixtures or aRuntimeProcess,
+            "Explicit staged runtime fixture contract requires runtime commands")
     require(aSupervisorImage is None or (aRuntimeProcess and aSupervisorImage in ("control","test")),
             "Supervisor image scenario requires the existing foreground regression")
     require(re.search(rb"AGENTOS PIPE (?!TEST )",aLog) is None,
@@ -648,9 +657,10 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             aLog[:pChildren[0].end()])}
         pPrior.update((pRoot,pShell,pCorePid))
         pConsumed,pRuntimeRecords=runtime_process_prefix(
-            pInteractive,pShell,int(pShellExits[0][2],16),pPrior)
+            pInteractive,pShell,int(pShellExits[0][2],16),pPrior,
+            absent=aStagedRuntimeFixtures and aSupervisorImage!="test")
         pInteractive=pInteractive[pConsumed:]
-        pPrefixPids={r["pid"] for r in pRuntimeRecords}
+        pPrefixPids={r["pid"] for r in pRuntimeRecords if "pid" in r}
         if aSupervisorImage is not None:
             pApicList=[int(m[1],16) for m in re.finditer(
                 rb"(?m)^AGENTOS TASK (?:BSP|AP) APIC=("+HEX+rb") TIMER-WAKES=0000000000000003\r?$",
@@ -864,6 +874,8 @@ def main():
     pParser.add_argument("--cpus",type=int,choices=(1,2))
     pParser.add_argument("--plan-pid",type=int)
     pParser.add_argument("--runtime-process-regression",action="store_true")
+    pParser.add_argument("--staged-runtime-fixtures",action="store_true",
+                         help="Explicit current archive contract, runtime fixtures absent from ordinary image")
     pParser.add_argument("--supervisor-image",choices=("control","test"))
     pParser.add_argument("--managed-adoption",action="store_true",help="Explicit managed adoption transcript")
     pParser.add_argument("--managed-oom-pressure-elf",type=Path,
@@ -903,7 +915,7 @@ def main():
                          aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract,
                          aServiceCli=pArgs.service_cli,aManagedTest=pArgs.managed_test,
                          aManagedAdoption=pArgs.managed_adoption or pManagedLayout is not None,
-                         aManagedOomLayout=pManagedLayout)
+                         aManagedOomLayout=pManagedLayout,aStagedRuntimeFixtures=pArgs.staged_runtime_fixtures)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1
