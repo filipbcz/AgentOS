@@ -58,7 +58,7 @@ jobs:
           python3 scripts/qemu-smoke.py --cpus "$CPU_COUNT" --session \
             --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
             --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --timeout 720
-      - name: Separate foreground ELF and fault regression after real shell readiness
+      - name: Verify absence of historical foreground ELF after real shell readiness
         env:
           CPU_COUNT: ${{ matrix.cpus }}
         run: |
@@ -78,8 +78,9 @@ jobs:
           for field in ("source_commit","signed_efi_sha256","esp_boot_efi_sha256","ovmf_code_sha256","cpus"):
               if normal[field]!=separate[field]:
                   raise SystemExit("Different production image or platform: "+field)
-          if [r["status"] for r in separate["runtime_session"]["runtime_process_regression"]]!=[0,42,270]:
-              raise SystemExit("Missing actual foreground process results")
+          expected=[{"command":cmd,"absent":True} for cmd in ("run /svc_ok","run /svc_fail","run /fault")]
+          if separate["runtime_session"]["runtime_process_regression"]!=expected:
+              raise SystemExit("Missing actual ENOENT results in the ordinary distribution")
           PY
       - name: Verify the same signed kernel relocates with different physical RAM
         if: matrix.cpus == 1

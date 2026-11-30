@@ -450,6 +450,7 @@ def boot(args):
             getattr(args,"supervisor_image",None) is not None or getattr(args,"guest_oom",False)):
             raise ValueError("Basic SMP requires an ordinary 4/8 CPU, 256 MiB HPET TCG session; no staged workload")
         basic=load("basic_smp_evidence","verify-basic-smp.py")
+        basic_archive=basic.load("verify-supervisor-image.py").CURRENT_ARCHIVE
     elif args.cpus not in (1,2):
         raise ValueError("The existing smoke contract requires 1/2 CPUs")
     root = ROOT
@@ -545,7 +546,7 @@ def boot(args):
         raise RuntimeError("EFI on QEMU ESP differs from the signed build output")
     if basic_smp:
         identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
-                  else basic.verify_image(root,copied,commit,contract="optional-service-v3"))
+                  else basic.verify_image(root,copied,commit,contract=basic_archive))
     vm_vars = destination / "OVMF_VARS.secboot.fd"
     if vm_vars.exists():
         vm_vars.unlink()
@@ -815,7 +816,7 @@ def boot(args):
         after.unlink(missing_ok=True)
         subprocess.run(["mcopy","-i",f"{raw}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(after)],check=True)
         after_identity=(soak_image.verify_image(root,after,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
-                        else basic.verify_image(root,after,commit,contract="optional-service-v3"))
+                        else basic.verify_image(root,after,commit,contract=basic_archive))
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
         progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-start-v2",
