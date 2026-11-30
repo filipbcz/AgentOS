@@ -402,6 +402,48 @@ fn invalidNativeNoteFailsBeforeMemoryAllocationAndLoaderOomRollsBack() {
 }
 
 #[test]
+fn scopedElfLoadInheritsMembershipAndRollsBackFailedRegistration() {
+    let mut pHarness = Harness::new(programImage());
+    let pRoot = pHarness.load().unwrap();
+    let pBaseline = pHarness.fFrames.used();
+    // Cover all four loader allocations, including the registry node.
+    for pBudget in 0..4 {
+        pHarness.fFrames.allow(pBudget);
+        let pResult=unsafe { pHarness.fPrograms.loadWithScope(&mut pHarness.fFrames,
+            b"program",pRoot.pid,process::Credentials::BOOT_USER,true) };
+        assert_eq!(pResult.err(),Some(-12));
+        assert_eq!(pHarness.fFrames.used(),pBaseline);
+        assert_eq!(pHarness.fPrograms.fRegistry.childAfter(&mut pHarness.fFrames,pRoot.pid,0),Err(-10));
+    }
+    pHarness.fFrames.allow(usize::MAX);
+    let mut pLeader=unsafe { pHarness.fPrograms.loadWithScope(&mut pHarness.fFrames,
+        b"program",pRoot.pid,process::Credentials::BOOT_USER,true) }.unwrap();
+    assert_eq!(pLeader.fLifecycle.snapshot(&mut pHarness.fFrames).fScope,pLeader.pid);
+    let pScopedBaseline=pHarness.fFrames.used();
+    pHarness.fFrames.allow(0);
+    let pNested=unsafe { pHarness.fPrograms.loadWithScope(&mut pHarness.fFrames,
+        b"program",pLeader.pid,process::Credentials::BOOT_USER,true) };
+    assert_eq!(pNested.err(),Some(-22));
+    assert_eq!(pHarness.fFrames.used(),pScopedBaseline);
+    pHarness.fFrames.allow(usize::MAX);
+    let mut pChild=unsafe { pHarness.fPrograms.load(&mut pHarness.fFrames,b"program",
+        pLeader.pid,process::Credentials::BOOT_USER) }.unwrap();
+    assert_eq!(pChild.fLifecycle.snapshot(&mut pHarness.fFrames).fScope,pLeader.pid);
+    pChild.finish(&mut pHarness.fFrames,0);
+    assert_eq!(pHarness.fPrograms.fRegistry.collect(&mut pHarness.fFrames,pLeader.pid,pChild.pid),Ok(0));
+    pLeader.finish(&mut pHarness.fFrames,42);
+    // The actual loaded child's address space and descriptors still exist.
+    assert_eq!(pHarness.fPrograms.fRegistry.collect(&mut pHarness.fFrames,pRoot.pid,pLeader.pid),Err(-11));
+    releaseProcess(&mut pHarness.fFrames,pChild);
+    assert_eq!(pHarness.fFrames.used(),pScopedBaseline);
+    assert_eq!(pHarness.fPrograms.fRegistry.collect(&mut pHarness.fFrames,pRoot.pid,pLeader.pid),Ok(42));
+    releaseProcess(&mut pHarness.fFrames,pLeader);
+    assert_eq!(pHarness.fFrames.used(),pBaseline);
+    releaseProcess(&mut pHarness.fFrames,pRoot);
+    pHarness.finish();
+}
+
+#[test]
 fn forkPreservesUnmaterializedElfReservationsAndPrivateBssContents() {
     let mut pHarness = Harness::new(programImage());
     let pParent = pHarness.load().ok().unwrap();

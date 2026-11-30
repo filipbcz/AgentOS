@@ -120,7 +120,9 @@ fn extendedSpawnValidatesFlagsAndPathBeforeCopy() {
     assert_eq!(spawn_flags(SYS_SPAWN_FLAGS,128,0,128),Ok(0));
     assert_eq!(spawn_flags(SYS_SPAWN_FLAGS,128,SPAWN_STDIO_ONLY,128),Ok(1));
     assert_eq!(spawn_flags(SYS_SPAWN_FLAGS,129,0,128),Err(-36));
-    for flags in [2,3,usize::MAX] {
+    assert_eq!(spawn_flags(SYS_SPAWN_FLAGS,128,SPAWN_LIFETIME_SCOPE,128),Ok(2));
+    assert_eq!(spawn_flags(SYS_SPAWN_FLAGS,128,SPAWN_STDIO_ONLY|SPAWN_LIFETIME_SCOPE,128),Ok(3));
+    for flags in [4,5,6,7,usize::MAX] {
         assert_eq!(spawn_flags(SYS_SPAWN_FLAGS,5,flags,128),Err(-22));
     }
     assert_eq!(spawn_flags(SYS_SPAWN_FLAGS,0,0,128),Err(-22));

@@ -133,13 +133,20 @@ impl Queue {
     pub unsafe fn spawn_process(&mut self, frames: &mut Frames<'_>, programs: &Programs, name: &[u8],
                                 parent: usize, flags: usize) -> Result<usize, isize> {
         // Validate before allocating any frame or consuming a PID.
-        const SPAWN_STDIO_ONLY: usize = 1;
-        if flags & !SPAWN_STDIO_ONLY != 0 { return Err(-22); }
+        use crate::native_abi::{SPAWN_STDIO_ONLY, SPAWN_LIFETIME_SCOPE, SPAWN_ALLOWED_FLAGS};
+        if flags & !SPAWN_ALLOWED_FLAGS != 0 { return Err(-22); }
         if !self.fPrograms.is_null() && self.fPrograms != programs as *const Programs { return Err(-22); }
+        let pNewScope = flags & SPAWN_LIFETIME_SCOPE != 0;
+        if pNewScope { programs.fRegistry.validateNewScope(frames, parent)?; }
         let slot = self.tasks[..CAPACITY].iter().position(Option::is_none).ok_or(-11isize)?;
         let stack = KernelStack::allocate(frames).ok_or(-12isize)?;
         let credentials = self.process().map_or(crate::process::Credentials::BOOT_USER, |p| p.credentials);
-        let mut process = match programs.load(frames, name, parent, credentials) {
+        let pLoaded = if pNewScope {
+            programs.loadWithScope(frames, name, parent, credentials, true)
+        } else {
+            programs.load(frames, name, parent, credentials)
+        };
+        let mut process = match pLoaded {
             Ok(process) => process,
             Err(e) => { stack.release(frames); return Err(e); }
         };
@@ -611,8 +618,11 @@ mod timed_tests {
             pSelf
         }
         fn add(&mut self, aCpu: usize, aParent: usize) -> usize {
+            self.addScoped(aCpu,aParent,false)
+        }
+        fn addScoped(&mut self, aCpu: usize, aParent: usize, aNewScope: bool) -> usize {
             let pPid = self.fPrograms.allocate_pid().unwrap();
-            let pEntry = unsafe { self.fPrograms.fRegistry.register(&mut self.fFrames, pPid, aParent).unwrap() };
+            let pEntry = unsafe { self.fPrograms.fRegistry.registerWithScope(&mut self.fFrames, pPid, aParent, aNewScope).unwrap() };
             let pQueue = &mut self.fQueues[aCpu];
             pQueue.fPrograms = &*self.fPrograms;
             let pSlot = pQueue.tasks[..CAPACITY].iter().position(Option::is_none).unwrap();
@@ -726,6 +736,41 @@ mod timed_tests {
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames, 1, 2), Err(-10));
         p.select(1, 0, false);
         assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames), 1);
+    }
+
+    #[test]
+    fn scopedLeaderWaitIncludesRemoteMemberStackReclamation() {
+        let mut p = Harness::new(false);
+        assert_eq!(p.addScoped(0,1,true),2);
+        assert_eq!(p.add(1,2),3);
+        p.fQueues[1].active=true;
+        assert_eq!(p.select(1,200,false),3*4096);
+        assert_eq!(p.fQueues[0].kill_child(&mut p.fFrames,1,2),Ok(0));
+        assert_eq!(p.state(2).fStatus,Some(137));
+        assert!(p.state(3).fKillPending && p.state(3).fCollected);
+        assert!(!p.fQueues[0].has_exited_child(&mut p.fFrames,1));
+        assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Err(-11));
+        p.fQueues[0].block_child_exit(2);
+        assert_eq!(p.select(0,99,false),10);
+        p.fQueues[0].wake_io(&mut p.fFrames);
+        assert!(!p.fQueues[0].tasks[0].as_ref().unwrap().runnable);
+
+        assert!(p.fQueues[1].processPendingKills(&mut p.fFrames));
+        assert_eq!(p.state(3).fStatus,Some(137));
+        assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames),0);
+        assert_eq!(p.fQueues[1].select(0,false),200);
+        assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames),0);
+        p.fQueues[0].wake_io(&mut p.fFrames);
+        assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Err(-11));
+        assert!(!p.fQueues[0].tasks[0].as_ref().unwrap().runnable);
+        p.fQueues[1].completeSwitch();
+        assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames),1);
+        assert!(p.fQueues[0].has_exited_child(&mut p.fFrames,1));
+        p.fQueues[0].wake_io(&mut p.fFrames);
+        assert_eq!(p.select(0,11,false),99);
+        assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Ok(137));
+        assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Err(-10));
+        assert_eq!(p.fFrames.used(),1);
     }
 
     #[test]

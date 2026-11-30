@@ -90,7 +90,8 @@ mod vfs {
         pub fn file(&self, _: &[u8]) -> Result<&'static [u8], isize> { Err(-2) }
     }
 }
-mod native_abi { pub fn validate(_: &[u8]) -> bool { false } }
+#[path = "../../kernel/native_abi.rs"]
+mod native_abi;
 
 #[path = "../../kernel/lifecycle.rs"]
 mod lifecycle;

@@ -78,6 +78,14 @@ impl Programs {
     /// Programs must remain at a stable address while any returned Process
     /// lives. Production Programs is allocated once before CPU startup.
     pub unsafe fn load(&self, frames: &mut Frames<'_>, name: &[u8], parent: usize, credentials: Credentials) -> Result<Process, isize> {
+        self.loadWithScope(frames, name, parent, credentials, false)
+    }
+
+    /// The explicit lifetime policy belongs to the new process, not to
+    /// its ELF contents or its credentials.
+    pub unsafe fn loadWithScope(&self, frames: &mut Frames<'_>, name: &[u8], parent: usize,
+                                credentials: Credentials, aNewScope: bool) -> Result<Process, isize> {
+        if aNewScope { self.fRegistry.validateNewScope(frames, parent)?; }
         let elf = self.vfs.file(name)?;
         // Discriminate the native ABI before even allocating a private root.
         // Rejecting an invalid/unmarked note needs no page-table/data frames.
@@ -86,7 +94,7 @@ impl Programs {
         let result = load_elf(&space, elf).and_then(|entry| {
             let pid = self.allocate_pid()?;
             let files = crate::files::Descriptors::new(frames).ok_or(ENOMEM)?;
-            let lifecycle = match self.fRegistry.register(frames, pid, parent) {
+            let lifecycle = match self.fRegistry.registerWithScope(frames, pid, parent, aNewScope) {
                 Ok(pEntry) => pEntry,
                 Err(pError) => { files.release(frames); return Err(pError); }
             };

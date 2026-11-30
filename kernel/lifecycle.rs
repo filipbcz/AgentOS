@@ -11,6 +11,9 @@ pub struct Snapshot {
     pub fPid: usize,
     pub fParent: usize,
     pub fReaper: usize,
+    // Zero for ordinary processes; otherwise the never-reused PID of the
+    // lifetime-scoped leader. Adoption changes parent, never this identity.
+    pub fScope: usize,
     pub fStatus: Option<usize>,
     pub fKillPending: bool,
     pub fCollected: bool,
@@ -47,23 +50,51 @@ impl Registry {
         None
     }
 
+    fn spawnParent(&self, aParent: usize) -> Result<Snapshot, isize> {
+        let pParent = self.find(aParent).ok_or(-3isize)?;
+        let pState = unsafe { (*pParent).fState };
+        if pState.fStatus.is_some() || pState.fCollected || pState.fKillPending {
+            return Err(-3);
+        }
+        Ok(pState)
+    }
+
+    /// One flat lifetime scope per process. Only an unscoped live parent
+    /// can create a new scope; ordinary spawn/fork inside it inherits it.
+    /// Reject nested creation rather than permitting descendants to escape.
+    pub fn validateNewScope(&self, _aFrames: &mut Frames<'_>, aParent: usize)
+        -> Result<(), isize>
+    {
+        if aParent == 0 { return Err(-22); }
+        if self.spawnParent(aParent)?.fScope != 0 { return Err(-22); }
+        Ok(())
+    }
+
     /// Called only while Frames is exclusively held. The returned entry owns
     /// its allocation; a failed fork/load must release it before unlocking.
     /// The caller guarantees this Registry stays at its current address.
     pub unsafe fn register(&self, aFrames: &mut Frames<'_>, aPid: usize, aParent: usize)
         -> Result<Entry, isize>
     {
+        self.registerWithScope(aFrames, aPid, aParent, false)
+    }
+
+    /// The same allocation/rollback and shared gate as ordinary registration.
+    /// The root of an explicit scope has its own PID as the scope identity.
+    pub unsafe fn registerWithScope(&self, aFrames: &mut Frames<'_>,
+                                    aPid: usize, aParent: usize, aNewScope: bool)
+        -> Result<Entry, isize>
+    {
         if aPid == 0 || self.find(aPid).is_some() { return Err(-22); }
-        let pReaper = if aParent == 0 { aPid } else {
-            let pParent = self.find(aParent).ok_or(-3isize)?;
-            let pState = (*pParent).fState;
-            if pState.fStatus.is_some() || pState.fCollected || pState.fKillPending { return Err(-3); }
-            pState.fReaper
+        if aNewScope { self.validateNewScope(aFrames, aParent)?; }
+        let (pReaper, pScope) = if aParent == 0 { (aPid, 0) } else {
+            let pState = self.spawnParent(aParent)?;
+            (pState.fReaper, if aNewScope { aPid } else { pState.fScope })
         };
         let pAddress = aFrames.alloc().ok_or(-12isize)?.into_address();
         (pAddress as *mut Node).write(Node {
             fNext: *self.fHead.get(),
-            fState: Snapshot { fPid: aPid, fParent: aParent, fReaper: pReaper,
+            fState: Snapshot { fPid: aPid, fParent: aParent, fReaper: pReaper, fScope: pScope,
                 fStatus: None, fKillPending: false, fCollected: false },
         });
         *self.fHead.get() = pAddress;
@@ -86,12 +117,32 @@ impl Registry {
         pResult.ok_or(-10)
     }
 
+    // A scoped leader's status is retained until every other member has
+    // actually left the registry, including remotely retired stacks. The
+    // leader itself still follows the ordinary deferred owner reclamation.
+    fn scopeHasMembers(&self, aState: Snapshot) -> bool {
+        if aState.fScope != aState.fPid { return false; }
+        let mut pAddress = unsafe { *self.fHead.get() };
+        while pAddress != 0 {
+            let pNode = unsafe { &*(pAddress as *const Node) };
+            if pNode.fState.fScope == aState.fScope && pNode.fState.fPid != aState.fPid {
+                return true;
+            }
+            pAddress = pNode.fNext;
+        }
+        false
+    }
+
+    fn collectable(&self, aState: Snapshot) -> bool {
+        aState.fStatus.is_some() && !self.scopeHasMembers(aState)
+    }
+
     pub fn hasExitedChild(&self, _aFrames: &mut Frames<'_>, aParent: usize) -> bool {
         let mut pAddress = unsafe { *self.fHead.get() };
         while pAddress != 0 {
             let pNode = unsafe { &*(pAddress as *const Node) };
             if !pNode.fState.fCollected && pNode.fState.fParent == aParent &&
-               pNode.fState.fStatus.is_some() { return true; }
+               self.collectable(pNode.fState) { return true; }
             pAddress = pNode.fNext;
         }
         false
@@ -100,7 +151,7 @@ impl Registry {
     pub fn childRunning(&self, _aFrames: &mut Frames<'_>, aParent: usize, aPid: usize) -> bool {
         self.find(aPid).map_or(false, |pNode| unsafe {
             let pState = (*pNode).fState;
-            pState.fParent == aParent && !pState.fCollected && pState.fStatus.is_none()
+            pState.fParent == aParent && !pState.fCollected && !self.collectable(pState)
         })
     }
 
@@ -129,10 +180,11 @@ impl Registry {
     {
         let pNode = self.find(aPid).ok_or(-10isize)?;
         unsafe {
-            let pState = &mut (*pNode).fState;
+            let pState = (*pNode).fState;
             if pState.fParent != aParent || pState.fCollected { return Err(-10); }
             let pStatus = pState.fStatus.ok_or(-11isize)?;
-            pState.fCollected = true;
+            if self.scopeHasMembers(pState) { return Err(-11); }
+            (*pNode).fState.fCollected = true;
             Ok(pStatus)
         }
     }
@@ -145,11 +197,12 @@ impl Registry {
         if aPid == 0 || aPid == aParent { return Err(-22); }
         let pNode = self.find(aPid).ok_or(-3isize)?;
         unsafe {
-            let pState = &mut (*pNode).fState;
+            let pState = (*pNode).fState;
             if pState.fCollected { return Err(-3); }
             if pState.fParent != aParent { return Err(-1); }
             if pState.fStatus.is_some() { return Ok(1); }
-            pState.fKillPending = true;
+            (*pNode).fState.fKillPending = true;
+            if pState.fScope == pState.fPid { self.closeScope(pState.fScope); }
             Ok(0)
         }
     }
@@ -166,11 +219,32 @@ impl Registry {
         false
     }
 
+    /// End a lifetime scope while holding the same gate as spawn/fork.
+    /// Detach and arrange owner-side reclamation of all remaining members,
+    /// including adopted and already-collected children. No allocation or
+    /// cross-CPU stack access; never consume another scope's processes.
+    /// Mark every member before releasing the gate so no new child can
+    /// escape through a concurrent registration. Preserve published exits.
+    unsafe fn closeScope(&self, aScope: usize) {
+        let mut pAddress = *self.fHead.get();
+        while pAddress != 0 {
+            let pNode = &mut *(pAddress as *mut Node);
+            let pState = &mut pNode.fState;
+            if pState.fScope == aScope && pState.fPid != aScope {
+                pState.fParent = 0;
+                pState.fCollected = true;
+                pState.fKillPending = pState.fStatus.is_none();
+            }
+            pAddress = pNode.fNext;
+        }
+    }
+
     unsafe fn finish(&self, aAddress: usize, aStatus: usize) {
         let pState = (*(aAddress as *mut Node)).fState;
         if pState.fStatus.is_some() { return; }
         (*(aAddress as *mut Node)).fState.fStatus = Some(aStatus);
         (*(aAddress as *mut Node)).fState.fKillPending = false;
+        if pState.fScope == pState.fPid { self.closeScope(pState.fScope); }
         let pReaperAlive = pState.fPid != pState.fReaper && self.find(pState.fReaper)
             .map_or(false, |pRoot| {
                 let pRootState = (*pRoot).fState;

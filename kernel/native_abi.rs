@@ -6,6 +6,8 @@
 pub const SYS_SPAWN: usize = 0x10004;
 pub const SYS_SPAWN_FLAGS: usize = 0x1001d;
 pub const SPAWN_STDIO_ONLY: usize = 1;
+pub const SPAWN_LIFETIME_SCOPE: usize = 2;
+pub const SPAWN_ALLOWED_FLAGS: usize = SPAWN_STDIO_ONLY | SPAWN_LIFETIME_SCOPE;
 
 /// ABI v2 already exposes a two-argument spawn. Its RDX is unspecified and
 /// must never be interpreted as flags: assembly and older binaries can
@@ -18,7 +20,7 @@ pub fn spawn_flags(op: usize, length: usize, rdx: usize, path_max: usize) -> Res
             else { Ok(0) }
         }
         SYS_SPAWN_FLAGS => {
-            if length == 0 || rdx & !SPAWN_STDIO_ONLY != 0 { Err(-22) }
+            if length == 0 || rdx & !SPAWN_ALLOWED_FLAGS != 0 { Err(-22) }
             else if length > path_max { Err(-36) }
             else { Ok(rdx) }
         }

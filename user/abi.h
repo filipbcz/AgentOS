@@ -31,6 +31,7 @@
 #define SYS_WAIT_CHILD        0x1001c
 #define SYS_SPAWN_FLAGS       0x1001d
 #define SPAWN_STDIO_ONLY      1
+#define SPAWN_LIFETIME_SCOPE  2
 
 /* SYS_SPAWN(path, length): legacy ABI v2, 1..64 bytes, inherits all fd.
  * RDX is unspecified and ignored, including nonzero values. Invalid lengths
@@ -39,6 +40,22 @@
  * A non-NUL-terminated path of 1..128 bytes is accepted. Flags=0 preserves
  * inherited descriptors; SPAWN_STDIO_ONLY inherits exactly fd 0, 1, 2
  * (including closed descriptors), never unrelated private handles.
+ * SPAWN_LIFETIME_SCOPE (may be combined with SPAWN_STDIO_ONLY) creates a
+ * child whose fork/spawn descendants belong to its lifetime scope even
+ * after ordinary adoption. Only a live unscoped parent can create one;
+ * nested scopes are rejected with -22. Ordinary spawn/fork inherits scope,
+ * cannot escape it, and retains the normal parent and reaper relationships.
+ * Killing the scoped leader requests termination of every remaining member;
+ * natural/fault exit of the leader also ends the scope. New registrations
+ * cannot escape a closing scope. Remaining nonleader members are detached
+ * and reclaimed by their owning CPUs, including uncollected exits. Other
+ * scopes and ordinary processes are unaffected. KILL still only accepts
+ * an owned child and its return acknowledges a request, not completion.
+ * TRY_WAIT/WAIT_CHILD(_UNTIL) on the scoped leader return its actual exit
+ * status only after all other scope members' resources have been reclaimed
+ * by their owner CPUs. The leader's own stack remains subject to ordinary
+ * deferred reclamation. A timeout does not consume its status. Killing an
+ * individual nonleader child retains ordinary adoption semantics.
  * Credentials are always inherited. Unknown flags return -22; too long a
  * path returns -36. Both calls return the new PID or a negative kernel error.
  * SYS_WAIT_CHILD(pid, 0, 0) waits and collects an owned child's actual
