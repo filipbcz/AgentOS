@@ -69,6 +69,7 @@ def main():
                         help="Separate signed managed pipe service session (ordinary control or managed test)")
     parser.add_argument("--guest-oom",action="store_true",help="Explicit bounded 256 MiB HPET TCG signed pair only")
     parser.add_argument("--smp-soak",action="store_true",help="Explicit separate signed 60-second runtime test, only with --basic-smp-cpus")
+    parser.add_argument("--session-frames",action="store_true",help="Read-only external allocator proof at real PID1 session boundaries")
     parser.add_argument("--timeout", type=int, default=720)
     parser.add_argument("--ovmf-code", type=Path, required=True)
     parser.add_argument("--ovmf-vars", type=Path, required=True)
@@ -429,6 +430,9 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
 def boot(args):
     basic_smp=getattr(args,"basic_smp",False)
     smp_soak=getattr(args,"smp_soak",False)
+    observe_frames=getattr(args,"session_frames",False)
+    if observe_frames and (not basic_smp or smp_soak):
+        raise ValueError("External frame proof requires the ordinary signed 4/8 CPU profile")
     extended=getattr(args,"x2apic",False)
     managed_test=getattr(args,"managed_test",None)
     if managed_test not in (None,"control","test"):
@@ -549,6 +553,17 @@ def boot(args):
     if basic_smp:
         identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
                   else basic.verify_image(root,copied,commit,contract=basic_archive))
+    frame_config=frame_proof=frame_debugger=None
+    if observe_frames:
+        frames_observer=load("session_frames_evidence","session-frames-evidence.py")
+        tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],cwd=root,text=True).strip()
+        frame_config=frames_observer.prepare(root/"build",commit,tree,image_sha,args.cpus)
+        frame_socket=destination/"frames-gdb.sock"
+        frame_socket.unlink(missing_ok=True)
+        for name in ("frames-entry.json","frames-returned.json","frames-request.json","frames-gdb.log"):
+            (destination/name).unlink(missing_ok=True)
+        if len(os.fsencode(frame_socket))>=108:
+            raise RuntimeError("External frame observer socket path too long")
     vm_vars = destination / "OVMF_VARS.secboot.fd"
     if vm_vars.exists():
         vm_vars.unlink()
@@ -612,6 +627,8 @@ def boot(args):
         "-vga", "std", "-display", "none", *serial_options,
         "-nic", "none", "-boot", "order=c", "-no-reboot", "-no-shutdown",
     ]
+    if observe_frames:
+        qemu.extend(["-chardev",f"socket,id=framesgdb,path={frame_socket},server=on,wait=off","-gdb","chardev:framesgdb"])
     stdout = destination / "qemu-stderr.log"
     if serial.exists():
         serial.unlink()
@@ -639,7 +656,29 @@ def boot(args):
                     last_progress = time.monotonic()
                 if b"SMP FAILED:" in content or b"FATAL VECTOR" in content or b"SHELL FAILED" in content:
                     raise RuntimeError("Guest reported critical kernel failure; see COM1")
+                if observe_frames:
+                    if frame_debugger is not None and frame_debugger.poll() is not None:
+                        raise RuntimeError("External frame observer exited before session completion; see frames-gdb.log")
+                    # During the transition the current kernel still has its
+                    # mandatory idle window. Arm before PID1, never after READY.
+                    if frame_debugger is None and b"AGENTOS IDLE BEGIN" in content:
+                        bases=re.findall(rb"(?m)^\[INFO\] KERNEL IMAGE BASE=([0-9a-f]{16})\r?$",content)
+                        if len(bases)!=1 or b"AGENTOS MANAGER SESSION START" in content:
+                            raise RuntimeError("Missed real pre-session debugger boundary")
+                        frame_config["base"]=int(bases[0],16)
+                        request=destination/"frames-request.json"
+                        frames_observer.save(request,frame_config)
+                        script=root/"scripts/session-frames-evidence.py"
+                        expression="exec(compile(open("+repr(str(script))+").read(), 'session-frames-evidence.py', 'exec'), {'__name__':'__session_frames_gdb__'})"
+                        with (destination/"frames-gdb.log").open("wb") as debug_log:
+                            frame_debugger=subprocess.Popen(["gdb","-nx","-nh","-batch",
+                                "-ex","set pagination off","-ex","set confirm off","-ex","set non-stop off",
+                                "-ex","set architecture i386:x86-64","-ex",f"target remote {frame_socket}",
+                                "-ex","python "+expression],cwd=root,stdout=debug_log,stderr=subprocess.STDOUT,
+                                env=dict(os.environ,AGENTOS_FRAME_REQUEST=str(request)))
                 if b"AGENTOS SHELL READY\r\nagentos> " in content:
+                    if observe_frames and (frame_debugger is None or not (destination/"frames-entry.json").is_file()):
+                        raise RuntimeError("Missing pre-PID1 full allocator capture")
                     qmp = Qmp(qmp_socket)
                     actual_kvm=qmp.execute("query-kvm")
                     if bool(actual_kvm["enabled"]) != (args.accel=="kvm"):
@@ -652,6 +691,20 @@ def boot(args):
                     if args.session:
                         run_session(process, serial_capture, qmp, destination,
                                     getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test)
+                    if observe_frames:
+                        if frame_debugger.wait(timeout=15)!=0:
+                            raise RuntimeError("External frame observer failed; see frames-gdb.log")
+                        log=serial.read_bytes()
+                        bsp=re.findall(rb"(?m)^AGENTOS TASK BSP APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003\r?$",log)
+                        if len(bsp)!=1:
+                            raise RuntimeError("Missing unique actual BSP")
+                        before_path=destination/"frames-entry.json"
+                        after_path=destination/"frames-returned.json"
+                        frame_proof=frames_observer.verify_pair(frame_config,json.loads(before_path.read_text()),
+                            json.loads(after_path.read_text()),frame_config["base"],basic.qmp_ids(qmp_roster,args.cpus),int(bsp[0],16))
+                        frame_proof.update(request_sha256=evidence.sha256(destination/"frames-request.json"),
+                                           before_sha256=evidence.sha256(before_path),after_sha256=evidence.sha256(after_path))
+                        print("Actual external session frame evidence:",json.dumps(frame_proof,sort_keys=True),flush=True)
                     run_succeeded = True
                     break
                 if process.poll() is not None:
@@ -703,6 +756,13 @@ def boot(args):
                           file=sys.stderr, flush=True)
             raise
         finally:
+            if frame_debugger is not None and frame_debugger.poll() is None:
+                frame_debugger.terminate()
+                try:
+                    frame_debugger.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    frame_debugger.kill()
+                    frame_debugger.wait(timeout=5)
             if qmp is not None:
                 qmp.close()
             if serial_capture is not None:
@@ -812,6 +872,10 @@ def boot(args):
         "com1_sha256": evidence.sha256(serial),
         "firmware_vars_sha256_after_boot": evidence.sha256(vm_vars),
     }
+    if observe_frames:
+        if frame_proof is None:
+            raise RuntimeError("Missing external full-session frame proof")
+        receipt["session_frames"]=frame_proof
     if basic_smp:
         # Re-read the actual on-disk EFI after the completed guest, not merely
         # the copy made before boot. The same public certificate verifies it.

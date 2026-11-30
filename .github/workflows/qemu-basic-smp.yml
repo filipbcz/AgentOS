@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            binutils cpio gcc-13 gnu-efi rustc python3 openssl \
+            binutils cpio gcc-13 gnu-efi rustc python3 openssl gdb \
             sbsigntool efitools gdisk mtools qemu-system-x86 ovmf python3-virt-firmware
       - name: Build unchanged ordinary signed distribution once
         run: bash scripts/build.sh
@@ -41,7 +41,7 @@ jobs:
           test -f "$code"
           test -f "$vars"
           for cpus in 4 8; do
-            python3 scripts/qemu-smoke.py --basic-smp-cpus "$cpus" --session \
+            python3 scripts/qemu-smoke.py --basic-smp-cpus "$cpus" --session --session-frames \
               --ovmf-code "$code" --ovmf-vars "$vars" --timeout 720
           done
           python3 - <<'PY'
@@ -52,6 +52,10 @@ jobs:
               raise SystemExit("Missing distinct completed ordinary sessions")
           if a["basic_smp"]["identity"]!=b["basic_smp"]["identity"]:
               raise SystemExit("Ordinary sessions did not use the same signed distribution")
+          for r in (a,b):
+              f=r["session_frames"]
+              if f["contract"]!="external-session-frames-v1" or f["result"]!="pass" or len(f["apics"])!=r["cpus"] or f["signed_sha256"]!=r["signed_efi_sha256"]:
+                  raise SystemExit("Missing exact external session frame evidence")
           print("Actual ordinary signed SMP evidence:",json.dumps([r["basic_smp"] for r in (a,b)],sort_keys=True))
           PY
       - name: Preserve actual ESP, signatures, host and guest evidence even on failure
