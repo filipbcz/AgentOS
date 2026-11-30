@@ -21,6 +21,9 @@ HELP = ("help       List commands\r\npid        Show process ID\r\n"
         "idle       Measure timer wakeups over 5 seconds\r\n"
         "exit       Close the shell\r\n")
 
+NAMED_HELP = HELP.replace("service start|stop|restart core|flaky\r\n",
+                          "service start|stop|restart|status NAME\r\n", 1)
+
 
 def registry(aState, aCount):
     return ("core: running (attempts=1)\r\n" +
@@ -240,19 +243,35 @@ class SessionTests(unittest.TestCase):
         pMatch = re.search(r'pOk = writeText\(("help       List commands.*?"\s*)\);', pSource, re.S)
         self.assertIsNotNone(pMatch)
         pText = "".join(ast.literal_eval(pLiteral) for pLiteral in re.findall(r'"(?:\\.|[^"\\])*"', pMatch[1]))
-        self.assertEqual(pText, HELP)
-        self.assertIsNotNone(re.fullmatch(v.steps(9)[0]["pattern"], "help\r\n" + pText + "agentos> "))
+        # The current shell is a named CLI producer. The legacy HELP fixture
+        # remains independent evidence for explicitly historical sessions.
+        self.assertEqual(pText, NAMED_HELP)
+        current = v.steps(9, aServiceCli=v.SERVICE_CLI_NAMED)[0]["pattern"]
+        historical = v.steps(9, aServiceCli=v.SERVICE_CLI_HISTORICAL)[0]["pattern"]
+        self.assertIsNotNone(re.fullmatch(current, "help\r\n" + pText + "agentos> "))
+        self.assertIsNotNone(re.fullmatch(historical, "help\r\n" + HELP + "agentos> "))
+        self.assertIsNone(re.fullmatch(historical, "help\r\n" + pText + "agentos> "))
+        self.assertIsNone(re.fullmatch(current, "help\r\n" + HELP + "agentos> "))
 
     def test_json_plan_is_portable_and_declares_exact_kernel_event_contract(self):
-        pRun = subprocess.run([sys.executable, str(ROOT / "scripts/verify-stage3-session.py"),
-                               "--plan-pid", "9", "--keyboard"], check=True, capture_output=True)
-        pPlan = json.loads(pRun.stdout)
-        self.assertEqual(pPlan["kernel_event_pattern"], v.KERNEL_EVENT.pattern.decode())
-        self.assertEqual(pPlan["steps"], v.steps(9, True))
-        for pStep in pPlan["steps"]:
-            self.assertNotIn("\r", pStep["pattern"])
-            self.assertNotIn("\n", pStep["pattern"])
-            self.assertNotIn("\x08", pStep["pattern"])
+        for pContract, pExtra in (
+            (v.SERVICE_CLI_HISTORICAL, []),
+            (v.SERVICE_CLI_HISTORICAL, ["--service-cli", v.SERVICE_CLI_HISTORICAL]),
+            (v.SERVICE_CLI_NAMED, ["--service-cli", v.SERVICE_CLI_NAMED]),
+        ):
+            with self.subTest(contract=pContract, explicit=bool(pExtra)):
+                pRun = subprocess.run([sys.executable, str(ROOT / "scripts/verify-stage3-session.py"),
+                                       "--plan-pid", "9", "--keyboard", *pExtra],
+                                      check=True, capture_output=True)
+                pPlan = json.loads(pRun.stdout)
+                self.assertEqual(pPlan["kernel_event_pattern"], v.KERNEL_EVENT.pattern.decode())
+                self.assertEqual(pPlan["steps"], v.steps(9, True, aServiceCli=pContract))
+                pHelp = NAMED_HELP if pContract == v.SERVICE_CLI_NAMED else HELP
+                self.assertIsNotNone(re.fullmatch(pPlan["steps"][0]["pattern"], "help\r\n" + pHelp + "agentos> "))
+                for pStep in pPlan["steps"]:
+                    self.assertNotIn("\r", pStep["pattern"])
+                    self.assertNotIn("\n", pStep["pattern"])
+                    self.assertNotIn("\x08", pStep["pattern"])
 
 
 if __name__ == "__main__":
