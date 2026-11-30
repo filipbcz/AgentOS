@@ -20,6 +20,7 @@ static long gController, gParent;
 static long gWorkers[coverFirst+coverMax];
 static unsigned gCoverEnd;
 static long gCoverLimit;
+static int gAutonomous;
 static volatile unsigned long gCoverWork;
 
 static long deadline(unsigned delay) {
@@ -160,14 +161,38 @@ static int collectParent(long parent) {
            os_call(SYS_TRY_WAIT,parent,0,0)==-10 && closeFd(&gChannel[parentRole][0]) &&
            os_call(SYS_CHILD_AFTER,0,0,0)==-10;
 }
+/* A known adopted PID never becomes our child again and is not reused.
+ * Foreign KILL returns -EPERM until PID1 collects the exit; -ESRCH then
+ * proves disappearance. Neither error requests termination. The host must
+ * still verify the independent actual PID1 collection and original status. */
+static int waitCollected(unsigned step,long pid,long until) {
+    for (;;) {
+        long pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
+        if (pNow<0 || pNow>=until ||
+            os_call(SYS_TRY_WAIT,pid,0,0)!=-10) return 0;
+        long pResult=os_call(SYS_KILL,pid,0,0);
+        if (pResult==-3) return pairRecord("GONE",step,(unsigned long)pid);
+        if (pResult!=-1) return 0;
+        long pNext=until-pNow>10?pNow+10:until;
+        if (os_call(SYS_SLEEP_UNTIL,pNext,0,0)!=0) return 0;
+    }
+}
 static int gate(unsigned step,long pid) {
-    // Ordinary canonical TTY input is delivered only after Enter.
-    // Read the complete two-byte record, including its LF.
-    char pLine[3];
-    return pairRecord("WAIT",step,(unsigned long)pid) &&
-           os_call(SYS_READ,0,(long)pLine,sizeof(pLine))==2 &&
-           pLine[0]==(char)('A'+step-1) && pLine[1]=='\n' &&
-           pairRecord("GO",step,(unsigned long)pid);
+    if (!pairRecord("WAIT",step,(unsigned long)pid)) return 0;
+    if (gAutonomous) {
+        long pUntil=deadline(waitMs);
+        if (pUntil<0) return 0;
+        if (step==4) {
+            for (unsigned i=coverFirst;i<gCoverEnd;i++)
+                if (!waitCollected(step,gWorkers[i],pUntil)) return 0;
+        } else if (!waitCollected(step,pid,pUntil)) return 0;
+    } else {
+        // Ordinary canonical TTY input is delivered only after Enter.
+        char pLine[3];
+        if (os_call(SYS_READ,0,(long)pLine,sizeof(pLine))!=2 ||
+            pLine[0]!=(char)('A'+step-1) || pLine[1]!='\n') return 0;
+    }
+    return pairRecord("GO",step,(unsigned long)pid);
 }
 static int exchange(unsigned role,unsigned step) {
     struct Report r;
@@ -260,7 +285,12 @@ static int cover(unsigned cpus) {
 int runAdoption(void) {
     struct Report r;
     gController=os_call(SYS_GETPID,0,0,0);
-    if (gController<=1 || !sample(&r,4,0,token(4,0),0,-1) || !show(&r)) return 150;
+    long pInput=os_call(SYS_DUP2,0,0,0);
+    if (pInput!=0 && pInput!=-9) return 150;
+    gAutonomous=pInput==-9;
+    if (gController<=1 || os_call(SYS_CHILD_AFTER,0,0,0)!=-10 ||
+        !sample(&r,4,0,token(4,0),0,-1) ||
+        (gAutonomous && r.stats[7]<=1) || !show(&r)) return 150;
     unsigned cpus=(unsigned)r.stats[2];
     for(unsigned i=0;i<roleCount;i++) gChannel[i][0]=gChannel[i][1]=-1;
     for(unsigned i=0;i<shutdownRole;i++)
@@ -287,6 +317,14 @@ int runAdoption(void) {
         !exchange(liveRole,2) || !closeFd(&gChannel[liveRole][0])) return 172;
     if (!gate(3,gWorkers[liveRole])) return 173;
     if (!cover(cpus)) return 193;
+    // A natural scoped-service completion must not kill a live adoptee.
+    // The independent foreground shutdown case remains unchanged.
+    if (gAutonomous) {
+        if (os_call(SYS_CHILD_AFTER,0,0,0)!=-10 ||
+            os_call(SYS_DUP2,0,0,0)!=-9 ||
+            !pairRecord("DONE",0,(unsigned long)gController)) return 194;
+        return 0;
+    }
     if (os_call(SYS_IPC_PAIR,(long)gChannel[parentRole],0,0)!=0 ||
         os_call(SYS_IPC_PAIR,(long)gChannel[shutdownRole],0,0)!=0) return 179;
     parent=os_call(SYS_FORK,0,0,0);

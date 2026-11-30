@@ -475,8 +475,9 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None):
+           aManagedTest=None,aManagedAdoption=False):
     require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
+    require(not aManagedAdoption or aManagedTest=="test","Managed adoption requires explicit v6 test session")
     if aManagedTest is not None:
         require(aInput is not None and aKeyboard and aCpus in (1,2) and
                 aMigrationStaged and aFaultStaged and not aRuntimeProcess and
@@ -597,7 +598,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             else:
                 pConsumed,pManagedProof,pNewPids,pManagedInput=managed.verify_lifecycle(
                     pInteractive,pShell,pShellCr3,pPrior|pPrefixPids,
-                    bootCpuRoster(aLog,aCpus),pManagedRootCr3,suite=True)
+                    bootCpuRoster(aLog,aCpus),pManagedRootCr3,suite="adoption-v6" if aManagedAdoption else True)
                 pPrefixPids.update(pNewPids)
                 pManagedLog=pInteractive[:pConsumed]
                 pInteractive=pInteractive[pConsumed:]
@@ -712,7 +713,10 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             pInteractive=pInteractive[pConsumed:]
             require(all(aLog.count(marker)==pWorkloadLog.count(marker) for marker in pWorkloadMarkers),
                     "Test evidence outside its authenticated foreground interval")
-    require(aLog.count(REAP_MARKER)==(len(pAdoption["normal_collections"])+1 if pAdoption and not pAdoption["absent"] else 0),
+    pManagedReaps=sum(len(i["workloads"]["adopt"]["normal_collections"])
+                      for i in pManagedProof["invocations"]) if aManagedAdoption else 0
+    require(aLog.count(REAP_MARKER)==pManagedReaps+
+            (len(pAdoption["normal_collections"])+1 if pAdoption and not pAdoption["absent"] else 0),
             "Missing, duplicated or out-of-scenario unmanaged collection")
     pClean = without_kernel_events(pInteractive)
     pExpected = b"".join(
@@ -857,6 +861,7 @@ def main():
     pParser.add_argument("--plan-pid",type=int)
     pParser.add_argument("--runtime-process-regression",action="store_true")
     pParser.add_argument("--supervisor-image",choices=("control","test"))
+    pParser.add_argument("--managed-adoption",action="store_true",help="Explicit v6 managed adoption transcript")
     pParser.add_argument("--managed-test",choices=("control","test"),
                          help="Replay the separate signed managed pipe service session")
     pParser.add_argument("--migration-staged",action="store_true",help="Use the explicit foreground migration contract")
@@ -880,7 +885,8 @@ def main():
                          pArgs.keyboard,pArgs.cpus,aRuntimeProcess=pArgs.runtime_process_regression,
                          aSupervisorImage=pArgs.supervisor_image,aMigrationStaged=pArgs.migration_staged,
                          aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract,
-                         aServiceCli=pArgs.service_cli,aManagedTest=pArgs.managed_test)
+                         aServiceCli=pArgs.service_cli,aManagedTest=pArgs.managed_test,
+                         aManagedAdoption=pArgs.managed_adoption)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1

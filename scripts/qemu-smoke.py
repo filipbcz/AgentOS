@@ -274,8 +274,8 @@ def drive_managed_test(process,capture,serial,variant):
 
     def natural(offset):
         wait_session(process,capture,serial,
-            lambda data:managed.SUITE_EXIT.search(data[offset:]),
-            "actual managed native clients, migration and service exit",160)
+            lambda data:managed.adoption_finished(data[offset:]),
+            "actual managed native clients, PID1 adoption collections and service exit",195)
         for _ in range(managed.MAX_STATUS_QUERIES):
             reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
             if reply==managed.COMPLETE:
@@ -745,7 +745,7 @@ def boot(args):
                                         aBasicSmp=basic_smp,aSmpSoak=smp_soak,aAdoptionContract=session.ADOPTION_COVERAGE,
                                         aServiceCli=(session.managed_cli(managed_test) if managed_test is not None
                                                      else session.current_service_cli(supervisor_image)),
-                                        aManagedTest=managed_test)
+                                        aManagedTest=managed_test,aManagedAdoption=managed_test=="test")
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":
@@ -845,8 +845,8 @@ def boot(args):
         cow.verify_absent(outside)
         demand.verify_absent(outside)
         migration.verify_boot(outside)
-        if "AGENTOS IPC TEST " in outside:
-            raise RuntimeError("IPC workload outside verified managed interval")
+        if "AGENTOS IPC TEST " in outside or "AGENTOS ADOPTION TEST " in outside:
+            raise RuntimeError("IPC or adoption workload outside verified managed interval")
         receipt["managed_test_image"]=managed_test
         receipt["managed_test_identity_sha256"]=evidence.sha256(root/"build/supervisor-staging/managed-test-identity.json")
         receipt["esp_after_efi_sha256"]=evidence.sha256(after)

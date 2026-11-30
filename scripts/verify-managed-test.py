@@ -34,7 +34,7 @@ SUMMARY_EXIT=re.compile(
     rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
     rb") STATUS=0000000000000000\r\n")
 CLIENT_SUMMARY=re.compile(
-    rb"(?m)^AGENTOS TEST SERVICE (PIPE|COW|DEMAND|IPC|FAULT|SUP|MIG) PID=("+HEX+rb") CHILD=("+HEX+
+    rb"(?m)^AGENTOS TEST SERVICE (PIPE|COW|DEMAND|IPC|FAULT|SUP|MIG|ADOPT) PID=("+HEX+rb") CHILD=("+HEX+
     rb") PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000"
     rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n")
 SUITE_EXIT=re.compile(
@@ -43,6 +43,29 @@ SUITE_EXIT=re.compile(
     rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
     rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
     rb") STATUS=0000000000000000\r\n")
+# Explicit v6 native suite, preserving the old migration-only receipt.
+# PID1 can publish a collection log after the runner has observed ESRCH.
+REAP_LINE=rb"AGENTOS MANAGER REAP ROOT="+HEX+rb" PID="+HEX+rb" STATUS="+HEX+rb"\r\n"
+ADOPT_SUITE_EXIT=re.compile(
+    rb"(?m)^AGENTOS TEST SERVICE ADOPT PID=("+HEX+rb") CHILD=("+HEX+
+    rb") PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000"
+    rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
+    rb"((?:"+REAP_LINE+rb")*)"
+    rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
+    rb") STATUS=0000000000000000\r\n")
+TRAILING_REAPS=re.compile(rb"(?:"+REAP_LINE+rb")*")
+
+
+def adoption_finished(data):
+    # Driver waits only for existing records; never supplies adoption input.
+    match=ADOPT_SUITE_EXIT.search(data)
+    live=SCOPE_LIVE.search(data)
+    if not match or not live:
+        return False
+    cpus=int(live[5],16)
+    return cpus in (1,2) and len(re.findall(rb"(?m)^"+REAP_LINE,data))==3+(cpus+2 if cpus>1 else 0)
+
+
 PROMPT=b"agentos> "
 STATUS=b"service status test\r\n"
 COMPLETE=b"test: completed (attempts=1, last-result=0)\r\n"+PROMPT
@@ -208,13 +231,18 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     # Derive the live service identity from the independently logged actual
     # exit, then verify that the raw runner evidence belongs to that parent.
     # The summary and exit must immediately follow the consumed workload.
-    summaries=list((SUITE_EXIT if suite else SUMMARY_EXIT).finditer(data,offset))
+    require(suite in (False,True,"adoption-v6"),"Unknown native suite contract")
+    adoption=suite=="adoption-v6"
+    summaries=list((ADOPT_SUITE_EXIT if adoption else SUITE_EXIT if suite else SUMMARY_EXIT).finditer(data,offset))
     # Only the first invocation can belong to this prefix. Its exact
     # placement and identity are checked below; a later invocation remains
     # unconsumed for the outer session verifier.
     require(summaries,"Missing successful managed-service summary and actual exit")
     summary=summaries[0]
-    service,child,exited,service_cr3=(int(v,16) for v in summary.groups())
+    if adoption:
+        service,child,exited,service_cr3=(int(summary[i],16) for i in (1,2,4,5))
+    else:
+        service,child,exited,service_cr3=(int(v,16) for v in summary.groups())
     if scope_proof is not None:
         require(service==scope_proof["service_pid"] and child>max(seen) and
                 service_cr3 not in (scope_proof["child_cr3"],scope_proof["grandchild_cr3"]),
@@ -268,8 +296,21 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
             workloads[kind]=proof
             offset=item.end()
         last=CLIENT_SUMMARY.match(data,summary.start())
-        require(last is not None and child==workloads["mig"]["runner_pid"] and offset==last.end(),
-                "Final service exit does not belong to final migration result")
+        if adoption:
+            require(last is not None and last[1]==b"ADOPT" and int(last[3],16)==child,
+                    "Final service exit does not belong to adoption result")
+            tail=TRAILING_REAPS.match(data,summary.end())
+            verifier=load("verify-adoption.py")
+            proof,new=verifier.verify_managed(data[offset:summary.start()],service,service_cr3,
+                    seen|pids,set(apics),require,additional_live_cr3=live_roots,
+                    late_reaps=summary[3]+tail[0])
+            require(proof["runner_pid"]==child and child in new,
+                    "Foreign or incomplete managed adoption runner")
+            workloads["adopt"]=proof
+            pids.update(new)
+        else:
+            require(last is not None and child==workloads["mig"]["runner_pid"] and offset==last.end(),
+                    "Final service exit does not belong to final migration result")
         workload=workloads["pipe"]
     else:
         consumed,workload,pids=locality.verify(
@@ -279,7 +320,7 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
         require(offset+consumed==summary.start() and workload["runner_pid"]==child and
                 workload["service_pid"]==service and child in pids,
                 "Missing actual runner collection or foreign managed summary")
-    offset=summary.end()
+    offset=tail.end() if adoption else summary.end()
     # A published leader EXIT need not mean PID1 has collected its scope.
     # Only an actual authenticated registry result establishes COMPLETED.
     for query in range(1,MAX_STATUS_QUERIES+1):

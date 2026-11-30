@@ -289,3 +289,180 @@ def verify(data, root, shell, shell_cr3, prior, apics, require, *, contract=HIST
                       "witnesses":[snapshots[1,2][1]]}
         result["coverage"]=coverage
     return end+len(reply),result,set(pids)|coverage_pids
+
+# Explicit autonomous contract, independent of the foreground TTY/shutdown
+# protocol. PID1 logs can follow the observed collection on another CPU.
+GONE=re.compile(MARKER+rb"GONE STEP=("+HEX+rb") PID=("+HEX+rb")")
+MANAGED_CONTRACT="pid1-managed-adoption-v1"
+
+
+def verify_managed(data, service, service_cr3, prior, apics, require, *,
+                   additional_live_cr3=(), late_reaps=b""):
+    require(len(apics) in (1,2,4,8) and service>1,"Invalid managed adoption context")
+    require(data.endswith(b"\r\n") and (not late_reaps or late_reaps.endswith(b"\r\n")),
+            "Truncated managed adoption evidence")
+    require(all(REAP.fullmatch(line) for line in late_reaps.splitlines()),
+            "Non-collection event outside native adoption runner interval")
+    actions=[]
+    snaps={}
+    exits={}
+    reaps={}
+    roots={service_cr3,*additional_live_cr3}
+
+    def action(kind,step,pid,at):
+        actions.append(((kind,step),at,pid))
+
+    for at,line in enumerate((data+late_reaps)[:-2].split(b"\r\n")):
+        m=SNAP.fullmatch(line)
+        if m:
+            s=dict(zip(SNAP_FIELDS,values(m)))
+            key=s["role"],s["step"]
+            require(key not in snaps and s["pid"]>service and s["apic"] in apics and
+                    s["cpus"]==len(apics) and 0<=s["moves"]<=s["total"]<2**63 and
+                    (len(apics)>1 or s["total"]==0) and
+                    s["token"]==(1<<32 if key==(0,0) else token(*key)) and
+                    (key==(0,0) or s["aux"]==0),"Invalid authenticated adoption sample")
+            snaps[key]=(at,s)
+            actions.append((("snap",*key),at,s["pid"]))
+            continue
+        m=ACTION.fullmatch(line)
+        if m:
+            action(m[1].decode(),int(m[2],16),int(m[3],16),at)
+            continue
+        for kind,pattern in (("COVER_BEGIN",COVER_BEGIN),("COVER_PARENT",COVER_PARENT),("GONE",GONE)):
+            m=pattern.fullmatch(line)
+            if m:
+                if kind=="COVER_PARENT":
+                    action(kind,0,int(m[1],16),at)
+                else:
+                    step,pid=values(m)
+                    action(kind,step,pid,at)
+                break
+        if m:
+            continue
+        m=EXIT.fullmatch(line)
+        if m:
+            pid,cr3,status=values(m)
+            require(pid not in exits and cr3>0 and cr3%4096==0 and cr3 not in roots,
+                    "Duplicate or nonprivate managed adoption exit")
+            exits[pid]=(at,cr3,status)
+            continue
+        m=REAP.fullmatch(line)
+        if m:
+            owner,pid,status=values(m)
+            require(owner==1 and pid not in reaps,"Foreign or duplicate PID1 collection")
+            reaps[pid]=(at,status)
+            continue
+        require(False,"Unexpected managed adoption event: "+repr(line))
+    base=[("snap",4,0),("snap",0,0),("snap",1,0),("snap",2,0),("PARENT_REAP",0),
+          ("WAIT",1),("GONE",1),("GO",1),("snap",1,1),("snap",2,1),
+          ("WAIT",2),("GONE",2),("GO",2),("snap",1,2),("WAIT",3),("GONE",3),("GO",3)]
+    roles=range(COVER_FIRST,COVER_FIRST+len(apics)+2) if len(apics)>1 else range(0)
+    workers=len(roles)
+    coverage=[]
+    if workers:
+        coverage=[("COVER_BEGIN",workers)]+[("snap",role,0) for role in roles]+[("COVER_PARENT",0)]
+        coverage += [("snap",role,step) for step in range(1,COVER_ROUNDS+1) for role in roles]
+        coverage += [("WAIT",4)]+[("GONE",4)]*workers+[("GO",4)]
+    require([a[0] for a in actions]==base+coverage+[("DONE",0)],
+            "Missing, reordered or interactive managed adoption evidence")
+    # Exact action order establishes keys before indexing.
+    positions={key:(at,pid) for key,at,pid in actions if key!=("GONE",4)}
+    runner=snaps[4,0][1]["pid"]
+    parent=snaps[0,0][1]["pid"]
+    zombie=snaps[0,0][1]["aux"]
+    live,pulse=(snaps[r,0][1]["pid"] for r in (1,2))
+    pids=[runner,parent,zombie,live,pulse]
+    require(pids==sorted(set(pids)) and runner>max(set(prior)|{1,service}) and
+            snaps[4,0][1]["parent"]==service and snaps[0,0][1]["parent"]==runner,
+            "Foreign managed adoption controller or replayed child")
+    require(positions["PARENT_REAP",0][1]==parent and positions["DONE",0][1]==runner,
+            "Wrong collected parent or completion identity")
+
+    def progresses(previous,s):
+        return (0<=s["moves"]-previous["moves"]<=s["total"]-previous["total"] and
+                (s["apic"]==previous["apic"] or s["moves"]>previous["moves"]))
+
+    for role,pid,steps in ((1,live,3),(2,pulse,2)):
+        previous=None
+        for step in range(steps):
+            s=snaps[role,step][1]
+            require(s["pid"]==pid and s["parent"]==(parent if step==0 else 1),
+                    "Child lost identity or did not adopt to PID1")
+            if previous:
+                require(progresses(previous,s),"Inconsistent adoption migration")
+            previous=s
+    expected={runner:0,parent:0,zombie:57,pulse:58,live:59}
+    collected={zombie:57,pulse:58,live:59}
+    if workers:
+        cover_parent=positions["COVER_BEGIN",workers][1]
+        cover_pids=[snaps[role,0][1]["pid"] for role in roles]
+        require([cover_parent,*cover_pids]==sorted(set([cover_parent,*cover_pids])) and cover_parent>pulse,
+                "Foreign or reused coverage family")
+        pids += [cover_parent,*cover_pids]
+        expected.update({cover_parent:0,**{pid:60+i for i,pid in enumerate(cover_pids)}})
+        collected.update({pid:60+i for i,pid in enumerate(cover_pids)})
+    require(set(exits)==set(expected) and set(reaps)==set(collected) and
+            all(exits[pid][2]==status for pid,status in expected.items()) and
+            all(reaps[pid][1]==status and exits[pid][0]<reaps[pid][0]
+                for pid,status in collected.items()),"Missing actual natural exit or PID1 collection status")
+    require(len({exits[pid][1] for pid in (runner,parent,zombie,live,pulse)})==5,
+            "Aliased live adoption address spaces")
+    require(exits[zombie][0]<snaps[0,0][0] and
+            snaps[2,0][0]<exits[parent][0]<positions["PARENT_REAP",0][0] and
+            exits[parent][0]<reaps[zombie][0],
+            "Missing pre-adoption zombie and actual intermediate parent exit")
+    for step,pid in ((1,zombie),(2,pulse),(3,live)):
+        wait,wait_pid=positions["WAIT",step]
+        gone,gone_pid=positions["GONE",step]
+        go,go_pid=positions["GO",step]
+        require(wait_pid==gone_pid==go_pid==pid and wait<gone<go and
+                exits[pid][0]<gone,"Missing actual post-collection PID probe")
+    require(positions["GO",1][0]<exits[pulse][0] and
+            positions["GO",2][0]<exits[live][0] and
+            snaps[1,1][0]<positions["GONE",2][0]<snaps[1,2][0],
+            "Live adoptee did not survive distinct actual collections")
+    witnesses=[snaps[1,2][1]]
+    if workers:
+        require(positions["COVER_PARENT",0][1]==positions["WAIT",4][1]==
+                positions["GO",4][1]==cover_parent and
+                max(snaps[role,0][0] for role in roles)<exits[cover_parent][0]<
+                positions["COVER_PARENT",0][0] and
+                len({exits[pid][1] for pid in [runner,cover_parent,*cover_pids]})==workers+2,
+                "Coverage parent exit or live address-space alias")
+        probes=[(at,pid) for key,at,pid in actions if key==("GONE",4)]
+        require([pid for _,pid in probes]==cover_pids and
+                all(max(snaps[role,COVER_ROUNDS][0] for role in roles)<exits[pid][0]<at and
+                    positions["WAIT",4][0]<at<positions["GO",4][0] for at,pid in probes),
+                "Coverage collection not established after final real samples")
+        by_cpu={cpu:{} for cpu in apics}
+        for role,pid in zip(roles,cover_pids):
+            previous=None
+            for step in range(COVER_ROUNDS+1):
+                s=snaps[role,step][1]
+                require(s["pid"]==pid and s["parent"]==(cover_parent if step==0 else 1),
+                        "Invalid coverage adoption identity")
+                if previous:
+                    require(progresses(previous,s),"Invalid coverage migration")
+                    by_cpu[s["apic"]][pid]=s
+                previous=s
+        matched={}
+        def assign(cpu,seen):
+            for pid in sorted(by_cpu[cpu]):
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                if pid not in matched or assign(matched[pid],seen):
+                    matched[pid]=cpu
+                    return True
+            return False
+        require(all(assign(cpu,set()) for cpu in sorted(apics)),
+                "Missing distinct managed post-adoption CPU witnesses")
+        witnesses=[by_cpu[cpu][pid] for pid,cpu in sorted(matched.items(),key=lambda x:x[1])]
+    require(positions["DONE",0][0]<exits[runner][0] and
+            all(at<exits[runner][0] for pid,(at,_,_) in exits.items() if pid!=runner),
+            "Controller exited before adopted children completed naturally")
+    return {"contract":MANAGED_CONTRACT,"runner_pid":runner,"service_pid":service,
+            "runner_cr3":exits[runner][1],"covered_apics":sorted(apics),"witnesses":witnesses,
+            "natural_exits":[{"pid":pid,"cr3":exits[pid][1],"status":status} for pid,status in expected.items()],
+            "normal_collections":[{"pid":pid,"status":status} for pid,status in collected.items()]},set(pids)

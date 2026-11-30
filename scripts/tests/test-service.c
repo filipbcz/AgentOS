@@ -3,7 +3,7 @@
 #include "../../user/service_ready.h"
 #include "../../user/write_all.h"
 
-enum { clientBudgetMs=20000, cleanupBudgetMs=5000, scopeHoldMs=2500, scopeProbeMs=50 };
+enum { clientBudgetMs=20000, adoptionBudgetMs=35000, cleanupBudgetMs=5000, scopeHoldMs=2500, scopeProbeMs=50 };
 enum { testComplete=0, testPrecheck=1, testReady=2, testClose=3,
        testClock=4, testSpawn=5, testWait=6, testClient=7, testCleanup=8, testScope=9 };
 struct testResult {
@@ -241,6 +241,9 @@ int runTestService(void) {
     pRc=runClient(pResult.fPid,"SUP","/supervisor-runner",sizeof("/supervisor-runner")-1,
                   testDeadline(clientBudgetMs));
     if (pRc) return pRc;
-    return runClient(pResult.fPid,"MIG","/migration-runner",sizeof("/migration-runner")-1,
-                     testDeadline(clientBudgetMs));
+    pRc=runClient(pResult.fPid,"MIG","/migration-runner",sizeof("/migration-runner")-1,
+                  testDeadline(clientBudgetMs));
+    if (pRc) return pRc;
+    return runClient(pResult.fPid,"ADOPT","/adoption-runner",sizeof("/adoption-runner")-1,
+                     testDeadline(adoptionBudgetMs));
 }

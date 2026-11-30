@@ -267,7 +267,7 @@ if ((staging)); then
     cp test-service "$stage_out/"
     cp service.conf "$stage_out/managed-test.conf"
     touch -d @0 test-service service.conf
-    printf '%s\n' "${files[@]}" test-service service.conf data/transfer.bin pipe-runner pipe-receiver cow-runner demand-runner ipc-runner ipc-service fault-runner fault-probe supervisor-runner migration-runner | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
+    printf '%s\n' "${files[@]}" test-service service.conf data/transfer.bin pipe-runner pipe-receiver cow-runner demand-runner ipc-runner ipc-service fault-runner fault-probe supervisor-runner migration-runner adoption-runner | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
     cp initramfs.cpio "$stage_out/managed-test.cpio"
     gcc-13 -c "$root/boot/payload.S" -o payload.o
     ld -nostdlib --build-id=none -znocombreloc -T layout.ld -shared -Bsymbolic \

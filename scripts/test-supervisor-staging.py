@@ -315,7 +315,7 @@ class ImageTests(unittest.TestCase):
                 (images.IPC_RUNNER,self.ipc_runner),(images.IPC_SERVICE,self.ipc_service),
                 (images.FAULT_RUNNER,self.fault_runner),(images.FAULT_PROBE,self.fault_probe),
                 (images.RUNNER,self.runner),(images.MIGRATION_RUNNER,self.migration_runner)]
-        def check(entries,contract=images.MANAGED_TEST):
+        def check(entries,contract=images.MANAGED_MIGRATION):
             payload=archive(entries)
             return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
                 images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
@@ -323,8 +323,14 @@ class ImageTests(unittest.TestCase):
                 cow_runner=self.cow_runner,demand_runner=self.demand_runner,
                 ipc_runner=self.ipc_runner,ipc_service=self.ipc_service,
                 fault_runner=self.fault_runner,fault_probe=self.fault_probe,supervisor_runner=self.runner,
-                migration_runner=self.migration_runner)
+                migration_runner=self.migration_runner,
+                adoption_runner=self.adoption_runner if contract==images.MANAGED_TEST else None)
         self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
+        self.assertEqual(set(check([*ordinary,*extras,(images.ADOPTION_RUNNER,self.adoption_runner)],
+                                   images.MANAGED_TEST)),{n for n,_ in ordinary})
+        for changed in (extras,[*extras,(images.ADOPTION_RUNNER,b"wrong")]):
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*changed],images.MANAGED_TEST)
         for changed in (extras[:-1], [*extras[:-1],(images.MIGRATION_RUNNER,b"wrong")],
                         [*extras,(images.ADOPTION_RUNNER,self.adoption_runner)]):
             with self.assertRaises(images.VerificationError):
@@ -699,7 +705,7 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
     return ("\r\n".join(records)+"\r\nagentos> ").encode("ascii")
 
 
-def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
+def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False,autonomous=False):
     """Synthetic rejection fixture only; the guest must provide real records."""
     parent,zombie,live,pulse,shutdown_parent,shutdown=range(runner+1,runner+7)
     if coverage and len(apics)>1:
@@ -707,7 +713,7 @@ def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
         cover_pids=list(range(cover_parent+1,cover_parent+1+len(apics)+2))
         shutdown_parent=cover_pids[-1]+1
         shutdown=shutdown_parent+1
-    records=[session.ADOPTION_COMMAND]
+    records=[] if autonomous else [session.ADOPTION_COMMAND]
     def fields(prefix,**kv):
         records.append(prefix+"".join(f" {k.upper()}={v:016x}" for k,v in kv.items()))
     def snap(role,step,pid,owner,aux=0):
@@ -729,20 +735,29 @@ def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
     action("PARENT_REAP",0,parent)
     action("WAIT",1,zombie)
     reap(zombie,57)
-    records.append("A")
+    if autonomous:
+        action("GONE",1,zombie)
+    else:
+        records.append("A")
     action("GO",1,zombie)
     snap(1,1,live,1)
     snap(2,1,pulse,1)
     exit_line(pulse,58)
     action("WAIT",2,pulse)
     reap(pulse,58)
-    records.append("B")
+    if autonomous:
+        action("GONE",2,pulse)
+    else:
+        records.append("B")
     action("GO",2,pulse)
     snap(1,2,live,1)
     exit_line(live,59)
     action("WAIT",3,live)
     reap(live,59)
-    records.append("C")
+    if autonomous:
+        action("GONE",3,live)
+    else:
+        records.append("C")
     action("GO",3,live)
     if coverage and len(apics)>1:
         action("COVER_BEGIN",len(cover_pids),cover_parent)
@@ -757,8 +772,16 @@ def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
             exit_line(pid,60+i)
             reap(pid,60+i)
         action("WAIT",4,cover_parent)
-        records.append("D")
+        if autonomous:
+            for pid in cover_pids:
+                action("GONE",4,pid)
+        else:
+            records.append("D")
         action("GO",4,cover_parent)
+    if autonomous:
+        action("DONE",0,runner)
+        exit_line(runner,0)
+        return ("\r\n".join(records)+"\r\n").encode("ascii")
     snap(0,4,shutdown_parent,runner)
     snap(3,0,shutdown,shutdown_parent)
     exit_line(shutdown_parent,0)
@@ -826,6 +849,14 @@ class RuntimeTests(unittest.TestCase):
                   " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
                   " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
                   " RESULT=PASS\r\n").encode()
+            if suite=="adoption-v6":
+                current=runner+150
+                raw+=adoption_transcript(shell=service,runner=current,apics=apics,
+                                         coverage=True,autonomous=True)
+                raw+=(f"AGENTOS TEST SERVICE ADOPT PID={service:016x} CHILD={current:016x}"
+                      " PHASE=00 STATUS=0000000000000000 COLLECTED=1"
+                      " REAP=0000000000000000 DIRECT_EMPTY=1 CLEANUP=0000000000000000"
+                      " RESULT=PASS\r\n").encode()
             summary=exit_line
         status=(b"service status test\r\n"
                 b"test: running (attempts=1, last-result=none)\r\nagentos> ")*polls
@@ -955,16 +986,51 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(managed.VerificationError):
                 managed.verify_absent(bad)
 
+    def test_managed_adoption_natural_requires_actual_pid1_collection(self):
+        for apics in ((7,),(7,13)):
+            raw=self.managed_fixture(service=19,runner=22,apics=apics,scope=True,suite="adoption-v6")
+            def verify(data):
+                return managed.verify_natural(data,9,0x300000,{1,2,9},apics,
+                    manager_cr3=0x400000,scope=True,suite="adoption-v6")
+            end,proof,pids=verify(raw)
+            self.assertEqual(end,len(raw))
+            adopted=proof["workloads"]["adopt"]
+            self.assertEqual(adopted["covered_apics"],list(apics))
+            self.assertEqual(len(adopted["normal_collections"]),3+(len(apics)+2 if len(apics)>1 else 0))
+            self.assertIn(adopted["runner_pid"],pids)
+            self.assertTrue(managed.adoption_finished(raw))
+            reaps=re.findall(rb"(?m)^AGENTOS MANAGER REAP [^\r\n]+\r\n",raw)
+            # Real collection can precede its diagnostic on another CPU.
+            # Both positions remain independently checked against EXIT.
+            late=raw.replace(reaps[-1],b"",1)
+            status=late.index(b"service status test\r\n",late.index(b"AGENTOS TEST SERVICE ADOPT "))
+            late=late[:status]+reaps[-1]+late[status:]
+            self.assertTrue(managed.adoption_finished(late))
+            self.assertEqual(verify(late)[0],len(late))
+            missing=raw.replace(reaps[0],b"",1)
+            self.assertFalse(managed.adoption_finished(missing))
+            first_probe=re.search(rb"(?m)^AGENTOS ADOPTION TEST GONE [^\r\n]+\r\n",raw)[0]
+            for bad in (missing,
+                        raw.replace(reaps[0],reaps[0]+reaps[0],1),
+                        raw.replace(first_probe,first_probe.replace(b"GONE",b"FAKE"),1),
+                        raw.replace(first_probe,first_probe.replace(b"PID="+first_probe.split(b"PID=")[1][:16],
+                                                                    b"PID=0000000000000001"),1),
+                        raw.replace(reaps[0],reaps[0].replace(b"ROOT=0000000000000001",b"ROOT=0000000000000002"),1),
+                        raw.replace(reaps[0],reaps[0].replace(b"STATUS=0000000000000039",b"STATUS=0000000000000000"),1)):
+                with self.assertRaises(managed.VerificationError):
+                    verify(bad)
+
     def test_managed_full_session_requires_raw_input_and_frame_cleanup(self):
         fixture=load("test-verify-stage3-session.py")
-        for apics in ((7,),(7,13)):
-            first=self.managed_fixture(service=19,runner=22,apics=apics,polls=1,scope=True,suite=True)
+        for apics,adoption in ((a,v) for a in ((7,),(7,13)) for v in (False,True)):
+            suite="adoption-v6" if adoption else True
+            first=self.managed_fixture(service=19,runner=22,apics=apics,polls=1,scope=True,suite=suite)
             second=self.managed_fixture(service=200,runner=203,apics=apics,
-                       initially_completed=True,command="restart",polls=0,scope=True,suite=True)
+                       initially_completed=True,command="restart",polls=0,scope=True,suite=suite)
             stop=self.cancelled_fixture(400,apics,"stop",after_stop=False)
             restart=self.cancelled_fixture(500,apics,"restart",after_stop=True)
             third=self.managed_fixture(service=600,runner=603,apics=apics,polls=0,
-                       initially_completed=True,command="restart",scope=True,already_started=True,suite=True)
+                       initially_completed=True,command="restart",scope=True,already_started=True,suite=suite)
             prefix=first+second+stop+restart+third
             base=fixture.transcript(True).replace(fixture.HELP.encode(),fixture.NAMED_HELP.encode(),1)
             cut=base.index(b"services\r\ncore: running")
@@ -997,14 +1063,16 @@ class RuntimeTests(unittest.TestCase):
                   b"".join(cmd.encode()+b"\r" for cmd,_ in replies))
             def verify(raw,actual):
                 return session.verify(raw,actual,True,len(apics),aMigrationStaged=True,
-                         aFaultStaged=True,aServiceCli=session.SERVICE_CLI_MANAGED,aManagedTest="test")
+                         aFaultStaged=True,aServiceCli=session.SERVICE_CLI_MANAGED,aManagedTest="test",
+                         aManagedAdoption=adoption)
             proof=verify(log,sent)["managed_test"]
             self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,200,600])
             self.assertEqual([(i["service_pid"],i["action"]) for i in proof["cancellations"]],
                              [(400,"stop"),(500,"restart")])
             self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],602)
             for inv in proof["invocations"]:
-                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc","fault","sup","mig"})
+                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc","fault","sup","mig"}|
+                                 ({"adopt"} if adoption else set()))
                 mig=inv["workloads"]["mig"]
                 self.assertEqual(mig["stdio_mask"],6)
                 self.assertEqual(mig["workers"],4)
