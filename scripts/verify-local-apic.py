@@ -6,13 +6,14 @@ BOOT = re.compile(rb"(?m)^AGENTOS LAPIC APIC=("+HEX+rb") BASE=("+HEX+rb")\r\n")
 IRQ = re.compile(rb"(?m)^AGENTOS LAPIC IRQ APIC=("+HEX+rb") SELF=("+HEX+rb") REMOTE=("+HEX+rb") HANDLED=("+HEX+rb") TIMERS=("+HEX+rb")\r\n")
 TASK = re.compile(rb"(?m)^AGENTOS TASK (BSP|AP) APIC=("+HEX+rb") TIMER-WAKES=0000000000000003\r\n")
 STOP = re.compile(rb"(?m)^AGENTOS MANAGER SESSION STOP PID="+HEX+rb" STATUS=0000000000000000 FRAMES=OK\r\n")
+STOP_EXTERNAL = re.compile(rb"(?m)^AGENTOS MANAGER SESSION STOP PID="+HEX+rb" STATUS=0000000000000000\r\n")
 FINISH = b"[INFO] INTERACTIVE SHELL STOPPED\r\n"
 
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
 
-def verify(log, apics, session=False, extended=None):
+def verify(log, apics, session=False, extended=None, *, external_frames=False):
     apics=set(apics)
     tasks=list(TASK.finditer(log))
     roles={int(m[2],16):m[1] for m in tasks}
@@ -38,8 +39,8 @@ def verify(log, apics, session=False, extended=None):
     if not session:
         require(not irqs,"Unexpected IRQ shutdown accounting")
         return list(states.values())
-    stops=list(STOP.finditer(log))
-    require(len(stops)==1 and len(irqs)==len(apics),"Incomplete LAPIC shutdown accounting")
+    stops=list((STOP_EXTERNAL if external_frames else STOP).finditer(log))
+    require(len(stops)==1 and log.count(b"AGENTOS MANAGER SESSION STOP")==1 and len(irqs)==len(apics),"Incomplete LAPIC shutdown accounting")
     end=stops[0].end()
     require(log[end:]==b"".join(m[0] for m in irqs)+FINISH or log[end:]==b"".join(m[0] for m in irqs),
             "Unexpected data after manager stop")

@@ -118,6 +118,8 @@ jobs:
             build/check/qemu-cpu${{ matrix.cpus }}-session/smoke.json
             build/check/qemu-cpu${{ matrix.cpus }}-session/com1.log
             build/check/qemu-cpu${{ matrix.cpus }}-session/com1-input.bin
+            build/check/qemu-cpu${{ matrix.cpus }}-session/frames-*.json
+            build/check/qemu-cpu${{ matrix.cpus }}-session/frames-gdb.log
             build/check/qemu-cpu${{ matrix.cpus }}-session/esp-bootx64.efi
             build/check/qemu-cpu${{ matrix.cpus }}-session/esp.raw
             build/check/qemu-cpu${{ matrix.cpus }}-no-acpi-timers-session/*.json

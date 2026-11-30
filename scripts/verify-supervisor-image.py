@@ -667,6 +667,10 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
     require(boot_contract==("root-orphan-v1" if contract not in PID1_CONTRACTS else "pid1-start-v2") or
             (boot_contract=="pid1-direct-v3" and contract==SYSTEM_IDENTITY),
             "Invalid build boot-process contract")
+    frame_contract=build.get("session_frame_contract")
+    require(frame_contract in (None,"external-session-frames-v1"),"Unknown explicit frame contract")
+    external_frames=frame_contract=="external-session-frames-v1"
+    require(not external_frames or boot_contract=="pid1-direct-v3","External frames require direct PID1")
     oom_layout=identity["oom_layout"] if guest_oom else None
     session=load(root,"verify-stage3-session.py")
     processes=load(root,"verify-processes.py")
@@ -700,12 +704,20 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
         sent=(folder/"com1-input.bin").read_bytes()
         require(digest(log)==receipt.get("com1_sha256") and digest(sent)==receipt.get("com1_input_sha256"),
                 "Actual UART evidence differs from receipt: "+variant)
+        if external_frames:
+            unsigned=(root/"build/agentos.unsigned.efi" if variant=="control"
+                      else root/"build/supervisor-staging/test.unsigned.efi")
+            frames=load(root,"session-frames-evidence.py")
+            observed=frames.replay(root,folder,identity["source_commit"],expected,cpus,"tcg",
+                                   folder/"esp-bootx64.efi",unsigned)
+            require(receipt.get("session_frame_contract")==frame_contract and receipt.get("session_frames")==observed,
+                    "Missing independently verified complete allocator restoration: "+variant)
         text=log.decode("ascii",errors="replace")
         try:
             boot_roots=processes.verify(text,session.bootCpuRoster(log,cpus),ipc_staged=True,
                                         allow_ipc_workload=variant=="test",root_orphan_v1=contract not in PID1_CONTRACTS,
                                         pid1_start_v2=boot_contract=="pid1-start-v2",
-                                        pid1_direct_v3=boot_contract=="pid1-direct-v3",require_shutdown=True)
+                                        pid1_direct_v3=boot_contract=="pid1-direct-v3",require_shutdown=True,external_frames=external_frames)
             if contract in PID1_CONTRACTS:
                 orphans.verify_absent(text)
             else:
@@ -720,7 +732,7 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
         selected_cli=(session.SERVICE_CLI_STAGED if variant=="test" else session.SERVICE_CLI_ABSENT) if contract in OPTIONAL_CONTRACTS else service_cli
         result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,aAdoptionContract=adoption_contract,aServiceCli=selected_cli,
                               aStagedRuntimeFixtures=contract in RUNTIME_FIXTURE_CONTRACTS,
-                              aSystemIdentity=contract==SYSTEM_IDENTITY,aDirectPid1=boot_contract=="pid1-direct-v3")
+                              aSystemIdentity=contract==SYSTEM_IDENTITY,aDirectPid1=boot_contract=="pid1-direct-v3",aExternalFrames=external_frames)
         require(receipt.get("migration_contract")=="foreground-v1" and receipt.get("migration")==result["runtime_migration"],
                 "Missing explicitly verified migration contract: "+variant)
         require(receipt.get("fault_contract")=="staged-v1" and receipt.get("fault")==result["runtime_fault"],

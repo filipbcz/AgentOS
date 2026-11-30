@@ -78,11 +78,12 @@ jobs:
           for field in ("source_commit","signed_efi_sha256","esp_boot_efi_sha256","ovmf_code_sha256","cpus"):
               if normal[field]!=separate[field]:
                   raise SystemExit("Different production image or platform: "+field)
-          frames=normal["session_frames"]
-          if (frames["contract"]!="external-session-frames-v1" or frames["result"]!="pass" or
-              len(frames["apics"])!=int(cpu) or frames["signed_sha256"]!=normal["signed_efi_sha256"] or
-              frames["source_commit"]!=normal["source_commit"]):
-              raise SystemExit("Missing exact external session frame evidence")
+          for record in (normal,separate):
+              frames=record["session_frames"]
+              if (frames["contract"]!="external-session-frames-v1" or frames["result"]!="pass" or
+                  len(frames["apics"])!=int(cpu) or frames["signed_sha256"]!=record["signed_efi_sha256"] or
+                  frames["source_commit"]!=record["source_commit"]):
+                  raise SystemExit("Missing exact external session frame evidence")
           expected=[{"command":cmd,"absent":True} for cmd in ("run /svc_ok","run /svc_fail","run /fault")]
           if separate["runtime_session"]["runtime_process_regression"]!=expected:
               raise SystemExit("Missing actual ENOENT results in the ordinary distribution")
@@ -131,6 +132,9 @@ jobs:
               raise SystemExit("No actual PM timer fallback")
           if b["runtime_session"]["idle"]["milliseconds"] < 5000:
               raise SystemExit("Missing real timed wait across a PM24 wrap interval")
+          f=b["session_frames"]
+          if f["contract"]!="external-session-frames-v1" or f["result"]!="pass" or f["signed_sha256"]!=b["signed_efi_sha256"] or f["source_commit"]!=b["source_commit"]:
+              raise SystemExit("Missing exact external no-HPET frame evidence")
           print("Actual no-HPET interactive boot:", b["system_clock"], b["runtime_session"]["idle"])
           PY
       - name: Preserve boot evidence even if the guest fails
@@ -180,6 +184,8 @@ jobs:
             build/check/qemu-cpu${{ matrix.cpus }}-session/com1-input.bin
             build/check/qemu-cpu${{ matrix.cpus }}-session/frames-*.json
             build/check/qemu-cpu${{ matrix.cpus }}-session/frames-gdb.log
+            build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/frames-*.json
+            build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/frames-gdb.log
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/com1.log
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/qemu-stderr.log
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/smoke.json
@@ -371,7 +377,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            binutils cpio gcc-13 gnu-efi rustc python3 openssl \
+            binutils cpio gcc-13 gnu-efi rustc python3 openssl gdb \
             sbsigntool efitools gdisk mtools qemu-system-x86 ovmf python3-virt-firmware
       - name: Build ordinary distribution and separately signed runner image
         run: bash scripts/build.sh --supervisor-staging

@@ -110,6 +110,14 @@ class DirectPid1Tests(unittest.TestCase):
                     with self.assertRaises(processes.VerificationError):
                         verify(bad)
                 if complete:
+                    external=current.replace(" FRAMES=OK","")
+                    self.assertTrue(processes.verify(external,cpus,ipc_staged=True,pid1_direct_v3=True,
+                        require_shutdown=True,external_frames=True)["shutdown_verified"])
+                    with self.assertRaises(processes.VerificationError):
+                        processes.verify(current,cpus,ipc_staged=True,pid1_direct_v3=True,
+                            require_shutdown=True,external_frames=True)
+                    with self.assertRaises(processes.VerificationError):
+                        verify(external)
                     with self.assertRaises(processes.VerificationError):
                         verify(current.replace("AGENTOS USER EXIT PID=0000000000000001 CR3=0000000000300000",
                                                "AGENTOS USER EXIT PID=0000000000000001 CR3=0000000000400000"))

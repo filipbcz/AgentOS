@@ -23,6 +23,15 @@ class LocalApicTests(unittest.TestCase):
         r=lapic.verify(transcript(),[7,19],session=True,extended=True)
         self.assertEqual([x["remote_received_lower_bound"] for x in r],[3,7])
         self.assertEqual([x["mode"] for x in r],["x2apic","x2apic"])
+    def test_external_shutdown_is_explicit(self):
+        old=transcript()
+        current=old.replace(b" FRAMES=OK",b"")
+        self.assertEqual(len(lapic.verify(current,[7,19],session=True,extended=True,external_frames=True)),2)
+        with self.assertRaises(ValueError):
+            lapic.verify(old,[7,19],session=True,extended=True,external_frames=True)
+        with self.assertRaises(ValueError):
+            lapic.verify(current,[7,19],session=True,extended=True)
+
     def test_reject_incomplete_or_wrong_transport(self):
         t=transcript()
         for old,new in [(b"fee00c00",b"fee00800"),(b"fee00c00",b"fee00d00"),

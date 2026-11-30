@@ -139,6 +139,21 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(v.VerificationError):
                 v.verify(current,sent,keyboard)
 
+    def test_external_frames_lifecycle_does_not_accept_historical_marker(self):
+        for keyboard in (False,True):
+            created=b"AGENTOS USER START PID=0000000000000001 CR3=0000000000400000\r\n"
+            old=created+transcript(keyboard)
+            current=old.replace(b" FRAMES=OK",b"")
+            sent=v.transmitted_input(9,keyboard)
+            self.assertEqual(v.verify(current,sent,keyboard,aDirectPid1=True,aExternalFrames=True)["root_pid"],1)
+            for bad in (old,current.replace(b"STATUS=0000000000000000\r\n[INFO] INTERACTIVE",b"STATUS=0000000000000001\r\n[INFO] INTERACTIVE")):
+                with self.assertRaises(v.VerificationError):
+                    v.verify(bad,sent,keyboard,aDirectPid1=True,aExternalFrames=True)
+            with self.assertRaises(v.VerificationError):
+                v.verify(current,sent,keyboard,aDirectPid1=True)
+            with self.assertRaises(v.VerificationError):
+                v.verify(current,sent,keyboard,aExternalFrames=True)
+
     def test_named_cli_contract_is_explicit_and_checks_results(self):
         old=transcript()
         new=old.replace(b"service start|stop|restart core|flaky\r\n",

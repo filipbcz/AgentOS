@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            binutils cpio gcc-13 gnu-efi rustc python3 openssl \
+            binutils cpio gcc-13 gnu-efi rustc python3 openssl gdb \
             sbsigntool efitools gdisk mtools qemu-system-x86 ovmf python3-virt-firmware
       - name: Build unchanged ordinary signed distribution once
         run: bash scripts/build.sh
@@ -55,6 +55,9 @@ jobs:
           if a["basic_smp"]["identity"]!=b["basic_smp"]["identity"]:
               raise SystemExit("Soak sessions did not use the same signed test image")
           for r in (a,b):
+              f=r["session_frames"]
+              if f["contract"]!="external-session-frames-v1" or f["result"]!="pass" or len(f["apics"])!=r["cpus"] or f["signed_sha256"]!=r["signed_efi_sha256"] or f["source_commit"]!=r["source_commit"]:
+                  raise SystemExit("Missing exact external sustained session frame evidence")
               s=r["smp_soak"]
               if s["duration_ms"]!=60000 or len(s["windows"])!=6 or s["samples"]!=30*(r["cpus"]+2):
                   raise SystemExit("Incomplete sustained SMP proof")

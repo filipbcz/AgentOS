@@ -136,7 +136,7 @@ def elf_sites(elf):
                 roster=list(roster), count=list(count), runtime=list(runtime))
 
 
-def prepare(build, commit, tree, signed_sha, cpus):
+def prepare(build, commit, tree, signed_sha, cpus, *, signed_image=None, unsigned_image=None, ram=256*1024*1024):
     build = Path(build)
     spec = importlib.util.spec_from_file_location("kernel_debug", Path(__file__).with_name("kernel-debug.py"))
     debug = importlib.util.module_from_spec(spec); spec.loader.exec_module(debug)
@@ -146,15 +146,28 @@ def prepare(build, commit, tree, signed_sha, cpus):
             receipt["kernel_link"]=="canonical-dwarf-split-v1" and receipt["kernel_link_sha256"]==sha(proof_path.read_bytes()),
             "Stale or wrong canonical link")
     proof = debug.verify_signed(build)
-    require(proof==json.loads(proof_path.read_text()) and proof["signed_sha256"]==signed_sha,"Wrong signed kernel/debug identity")
+    require(proof==json.loads(proof_path.read_text()),"Wrong canonical kernel/debug identity")
     elf=build/"kernel.elf"
+    require((signed_image is None)==(unsigned_image is None),"Incomplete actual signed image pair")
+    if signed_image is None:
+        require(proof["signed_sha256"]==signed_sha,"Wrong ordinary signed image")
+    else:
+        # The staged archive may differ; the executable kernel may not.
+        # Existing image verifiers independently check the certificate and
+        # archive contract. Here bind the observed code to the actual ESP.
+        signed=Path(signed_image).read_bytes()
+        require(sha(signed)==signed_sha,"Wrong actual signed image hash")
+        images=debug.load_script("verify-supervisor-image")
+        sections=images.signed_payload(Path(unsigned_image).read_bytes(),signed)
+        require(sections[".kernel"][1]==elf.read_bytes(),"Staged image uses a different kernel")
+    require(cpus in (1,2,4,8) and ram in (256*1024*1024,512*1024*1024),"Unsupported observer configuration")
     full=build/"debug/kernel.full.elf"
     layout=layout_from_dwarf(subprocess.check_output(["readelf","--debug-dump=info",str(full)],text=True,env=dict(os.environ,LC_ALL="C")))
     sites=elf_sites(elf)
     rx=[p for p in proof["segments"] if p["kind"]==1 and p["flags"]==5]
     require(len(rx)==1 and all(rx[0]["va"] <= sites[key] < rx[0]["va"]+rx[0]["filesz"] for key in ("entry","call","returned")),"Invalid executable session range")
     return dict(contract=CONTRACT,commit=commit,tree=tree,signed_sha256=signed_sha,cpus=cpus,
-                kernel_sha256=proof["distribution_sha256"],layout=layout,sites=sites,rx=rx[0],ram=256*1024*1024)
+                kernel_sha256=proof["distribution_sha256"],layout=layout,sites=sites,rx=rx[0],ram=ram)
 
 
 def field(raw, layout, name, width=8):
@@ -222,6 +235,102 @@ def verify_pair(config, before, after, base, apics, bsp):
             before["bitmap"]==after["bitmap"] and before["refs"]==after["refs"],"Physical frame/reference leak or unexpected free across session")
     return dict(contract=CONTRACT,result="pass",source_commit=config["commit"],source_tree=config["tree"],signed_sha256=config["signed_sha256"],
                 apics=a["apics"],bsp=bsp,available=a["geometry"]["available"],bitmap_sha256=a["bitmap_sha256"],refs_sha256=a["refs_sha256"])
+
+
+def read_proof(destination, config, roster, cpu_ids, bsp):
+    destination=Path(destination)
+    files={key:destination/name for key,name in (
+        ("request_sha256","frames-request.json"),("before_sha256","frames-entry.json"),
+        ("after_sha256","frames-returned.json"),("roster_sha256","frames-qmp.json"))}
+    require(json.loads(files["request_sha256"].read_text())==config and
+            json.loads(files["roster_sha256"].read_text())==roster,"Mismatched capture identity")
+    proof=verify_pair(config,json.loads(files["before_sha256"].read_text()),
+                      json.loads(files["after_sha256"].read_text()),config["base"],cpu_ids,bsp)
+    proof.update({key:sha(path.read_bytes()) for key,path in files.items()})
+    return proof
+
+
+def session_bsp(log):
+    values=re.findall(rb"(?m)^AGENTOS TASK BSP APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003\r?$",log)
+    require(len(values)==1,"Missing unique actual BSP")
+    return int(values[0],16)
+
+
+def replay(root, destination, commit, signed_sha, cpus, accel, signed_image, unsigned_image, *, ram=256*1024*1024):
+    root=Path(root); destination=Path(destination)
+    spec=importlib.util.spec_from_file_location("frame_cpu_evidence",Path(__file__).with_name("verify-basic-smp.py"))
+    cpu=importlib.util.module_from_spec(spec); spec.loader.exec_module(cpu)
+    tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],cwd=root,text=True).strip()
+    config=prepare(root/"build",commit,tree,signed_sha,cpus,signed_image=signed_image,unsigned_image=unsigned_image,ram=ram)
+    log=(destination/"com1.log").read_bytes()
+    boundaries=log.split(b"AGENTOS USER START PID=")
+    require(len(boundaries)==2,"Missing unique real PID1 boundary")
+    config["base"]=pre_session_base(boundaries[0])
+    require(config["base"] is not None,"Missing runtime relocation diagnostic")
+    roster=json.loads((destination/"frames-qmp.json").read_text())
+    return read_proof(destination,config,roster,cpu.qmp_session_ids(roster,cpus,accel),session_bsp(log))
+
+
+class SessionObserver:
+    """One read-only host observer, shared by all interactive QEMU drivers."""
+    def __init__(self,root,destination,commit,signed_sha,cpus,accel,signed_image,unsigned_image,*,ram=256*1024*1024,socket_name="frames-gdb.sock"):
+        self.root=Path(root); self.destination=Path(destination); self.cpus=cpus; self.accel=accel
+        tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],cwd=self.root,text=True).strip()
+        self.config=prepare(self.root/"build",commit,tree,signed_sha,cpus,signed_image=signed_image,unsigned_image=unsigned_image,ram=ram)
+        self.socket=self.destination/socket_name
+        require(len(os.fsencode(self.socket))<108,"External frame observer socket path too long")
+        self.socket.unlink(missing_ok=True)
+        for name in ("frames-entry.json","frames-returned.json","frames-request.json","frames-gdb.log","frames-qmp.json"):
+            (self.destination/name).unlink(missing_ok=True)
+        self.process=None
+        spec=importlib.util.spec_from_file_location("frame_cpu_evidence",Path(__file__).with_name("verify-basic-smp.py"))
+        self.cpu=importlib.util.module_from_spec(spec); spec.loader.exec_module(self.cpu)
+        self.roster=None
+
+    def qemu_options(self):
+        return ["-chardev",f"socket,id=framesgdb,path={self.socket},server=on,wait=off","-gdb","chardev:framesgdb"]
+
+    def poll(self,log):
+        if self.process is not None:
+            require(self.process.poll() is None,"External frame observer exited before session completion; see frames-gdb.log")
+            return
+        base=pre_session_base(log)
+        if base is None:
+            return
+        self.config["base"]=base
+        request=self.destination/"frames-request.json"
+        save(request,self.config)
+        script=self.root/"scripts/session-frames-evidence.py"
+        expression="exec(compile(open("+repr(str(script))+").read(), 'session-frames-evidence.py', 'exec'), {'__name__':'__session_frames_gdb__'})"
+        with (self.destination/"frames-gdb.log").open("wb") as debug_log:
+            self.process=subprocess.Popen(["gdb","-nx","-nh","-batch",
+                "-ex","set pagination off","-ex","set confirm off","-ex","set non-stop off",
+                "-ex","set architecture i386:x86-64","-ex",f"target remote {self.socket}",
+                "-ex","python "+expression],cwd=self.root,stdout=debug_log,stderr=subprocess.STDOUT,
+                env=dict(os.environ,AGENTOS_FRAME_REQUEST=str(request)))
+
+    def ready(self,qmp):
+        require(self.process is not None and self.process.poll() is None and
+                (self.destination/"frames-entry.json").is_file(),"Missing pre-PID1 full allocator capture")
+        self.roster=self.cpu.capture_session_cpus(qmp,self.cpus,qmp.execute("query-kvm"),self.accel)
+        save(self.destination/"frames-qmp.json",self.roster)
+
+    def finish(self,log):
+        require(self.process is not None and self.process.wait(timeout=15)==0,"External frame observer failed; see frames-gdb.log")
+        require(self.roster is not None,"Missing actual CPU roster")
+        proof=read_proof(self.destination,self.config,self.roster,
+                         self.cpu.qmp_session_ids(self.roster,self.cpus,self.accel),session_bsp(log))
+        print("Actual external session frame evidence:",json.dumps(proof,sort_keys=True),flush=True)
+        return proof
+
+    def close(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
 
 
 def capture_gdb():

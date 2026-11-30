@@ -410,7 +410,8 @@ def prepare_fixture(dest, signed_hash, args, image_path):
 def scenario(args):
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
     image=smoke.evidence.verify_build(ROOT,commit)
-    require(image.get("boot_process_contract")=="pid1-direct-v3","Missing direct PID1 build contract")
+    require(image.get("boot_process_contract")=="pid1-direct-v3" and
+            image.get("session_frame_contract")=="external-session-frames-v1","Missing direct PID1/external frame build contract")
     require(image.get("profile","default")=="default","Only the ordinary signed EFI is permitted")
     digest=image["artifacts"]["agentos.efi"]
     image_path=ROOT/"build/agentos.efi"
@@ -452,7 +453,7 @@ def scenario(args):
     if variant is not None:
         receipt["supervisor_image"]=variant
     start=time.monotonic()
-    process=capture=qmp=None
+    process=capture=qmp=frame_observer=None
     try:
         receipt["physical_oom"]=smoke.physical_oom.run(ROOT,dest,commit)
         receipt["qemu_version"]=subprocess.check_output(["qemu-system-x86_64","--version"],text=True).splitlines()[0]
@@ -475,6 +476,9 @@ def scenario(args):
         raw,vars_file,fixture_hash=prepare_fixture(dest,digest,args,image_path)
         receipt["fixture_efi_sha256"]=fixture_hash
         receipt["esp_agentos_efi_sha256"]=smoke.evidence.sha256(dest/"esp-agentos.efi")
+        frames=smoke.load("clock_session_frames","session-frames-evidence.py")
+        frame_observer=frames.SessionObserver(ROOT,dest,commit,digest,args.cpus,accel,
+            dest/"esp-agentos.efi",image_path.with_suffix(".unsigned.efi"),socket_name="ebs-gdb.sock")
         receipt["ovmf_code_sha256"]=smoke.evidence.sha256(args.ovmf_code)
         require(receipt["ovmf_code_sha256"]==baseline["ovmf_code_sha256"],
                 "Ordinary and fault-platform firmware code differs")
@@ -495,11 +499,9 @@ def scenario(args):
               "-serial","chardev:uart","-debugcon",f"file:{dest/'fixture-debug.log'}",
               "-global","isa-debugcon.iobase=0xe9","-vga","std","-display","none",
               "-nic","none","-boot","order=c","-no-reboot","-no-shutdown"]
-        if args.profile=="deferred":
-            # UNIX socket inside the private run directory. QEMU is not
-            # listening for external debug connections on a network port.
-            qemu.extend(["-chardev",f"socket,id=ebsdbg,path={dest/'ebs-gdb.sock'},server=on,wait=off",
-                         "-gdb","chardev:ebsdbg"])
+        # The deferred firmware observer detaches before the allocator
+        # observer attaches to this same private debugger endpoint.
+        qemu.extend(frame_observer.qemu_options())
         write_json(dest/"qemu-command.json",qemu)
         serial=dest/"com1.log"
         with (dest/"qemu-stderr.log").open("wb") as diagnostics:
@@ -542,11 +544,14 @@ def scenario(args):
                         raise RuntimeError(f"UART capture stopped: {capture.error}")
                     if re.search(rb"SMP FAILED|FATAL VECTOR|SHELL FAILED|AGENTOS KERNEL PANIC",data):
                         raise RuntimeError("Guest reported kernel failure")
+                    frame_observer.poll(data)
                     if b"AGENTOS SHELL READY\r\nagentos> " in data:
                         qmp=smoke.Qmp(qmp_socket)
+                        frame_observer.ready(qmp)
                         qmp.screenshot(dest/"shell-screen.ppm")
                         smoke.console.verify(dest/"shell-screen.ppm",aLevel="info",aOutput="both")
-                        smoke.run_session(process,capture,qmp,dest,variant is not None,variant)
+                        smoke.run_session(process,capture,qmp,dest,variant is not None,variant,external_frames=True)
+                        receipt["session_frames"]=frame_observer.finish(serial.read_bytes())
                         break
                     if process.poll() is not None:
                         raise RuntimeError(f"QEMU exited before shell: {process.returncode}")
@@ -555,7 +560,7 @@ def scenario(args):
                         last_progress=time.monotonic()
                     if time.monotonic()-last_progress>90:
                         raise TimeoutError("No guest COM1 progress for 90 seconds")
-                    time.sleep(0.1)
+                    time.sleep(0.025 if frame_observer.process is None else 0.1)
                 else:
                     raise TimeoutError("Guest did not reach a complete interactive session")
                 # Full standard session except for its explicit watchdog
@@ -588,8 +593,9 @@ def scenario(args):
                             "Inconsistent TSC fleet diagnostics")
                     receipt["qualified_tsc_cpus"]=qualified
                 receipt["boot_roots"]=smoke.processes.verify(text,apics,ipc_staged=True,
-                    allow_ipc_workload=variant=="test",pid1_direct_v3=True,require_shutdown=True)
+                    allow_ipc_workload=variant=="test",pid1_direct_v3=True,require_shutdown=True,external_frames=True)
                 receipt["boot_process_contract"]="pid1-direct-v3"
+                receipt["session_frame_contract"]="external-session-frames-v1"
                 if variant!="test":
                     smoke.supervisor.verify_absent(text)
                 # Staged proof is mandatory in the full runtime session below.
@@ -604,7 +610,7 @@ def scenario(args):
                     True,args.cpus,aClockMaintenanceMs=1000,aRuntimeProcess=variant is not None,
                     aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aAdoptionContract=smoke.session.ADOPTION_COVERAGE,
                     aServiceCli=smoke.session.current_service_cli(variant),aStagedRuntimeFixtures=variant is not None,
-                    aSystemIdentity=True,aDirectPid1=True)
+                    aSystemIdentity=True,aDirectPid1=True,aExternalFrames=True)
                 receipt["migration_contract"]="foreground-v1"
                 receipt["migration"]=receipt["runtime_session"].get("runtime_migration",{"absent":True})
                 receipt["fault_contract"]="staged-v1"
@@ -639,6 +645,8 @@ def scenario(args):
         receipt["failure"]=str(exc)
         print("No-ACPI-timers scenario:",exc,file=sys.stderr,flush=True)
     finally:
+        if frame_observer is not None:
+            frame_observer.close()
         if qmp is not None:
             qmp.close()
         if capture is not None:

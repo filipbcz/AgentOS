@@ -15,6 +15,7 @@ CHECK = re.compile(rf"AGENTOS PROCESS OK APIC=({HEX}) PARENT=({HEX})")
 MANAGER = re.compile(rf"AGENTOS MANAGER SESSION START PID=({HEX})")
 MANAGER_BEGIN = re.compile(rf"AGENTOS MANAGER BEGIN ROOT=({HEX}) COUNT=00000003")
 STOP = re.compile(rf"AGENTOS MANAGER SESSION STOP PID=({HEX}) STATUS=0000000000000000 FRAMES=OK")
+STOP_EXTERNAL = re.compile(rf"AGENTOS MANAGER SESSION STOP PID=({HEX}) STATUS=0000000000000000")
 SHELL = re.compile(rf"AGENTOS SHELL START PID=({HEX})")
 USER_PID = re.compile(rf"AGENTOS USER (?:EXIT|FAULT|KILL) PID=({HEX})(?: |$)")
 
@@ -145,11 +146,13 @@ def verify(text, apic_ids, require, *, require_shutdown=False):
             "shutdown_verified":bool(stops)}
 
 
-def verify_pid1(text, apic_ids, require, *, require_shutdown=False, direct=False):
+def verify_pid1(text, apic_ids, require, *, require_shutdown=False, direct=False, external_frames=False):
     """One genuine PID1, with an explicitly selected initial-creation contract.
     Preserve the historical park/resume evidence only for historical replays.
-    Correlate the private CR3, actual CPU roster and frame-clean shutdown.
+    Correlate the private CR3, actual CPU roster and orderly shutdown.
+    The external contract proves allocator restoration separately from COM1.
     """
+    require(not external_frames or direct,"External frames require direct PID1")
     lines=text.splitlines()
     expected=set(apic_ids)
     require(expected and len(expected)==len(apic_ids),"Invalid expected CPU roster")
@@ -195,8 +198,8 @@ def verify_pid1(text, apic_ids, require, *, require_shutdown=False, direct=False
     stops=[]
     for i,line in enumerate(lines[start+1:],start+1):
         if line.startswith("AGENTOS MANAGER SESSION STOP"):
-            match=STOP.fullmatch(line)
-            require(match is not None and int(match[1],16)==1,"Wrong manager stop or frame restoration")
+            match=(STOP_EXTERNAL if external_frames else STOP).fullmatch(line)
+            require(match is not None and int(match[1],16)==1,"Wrong manager stop or shutdown contract")
             stops.append(i)
         if line.startswith(("AGENTOS USER EXIT ","AGENTOS USER FAULT ","AGENTOS USER KILL ")):
             match=USER_PID.match(line)

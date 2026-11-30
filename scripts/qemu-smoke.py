@@ -309,7 +309,7 @@ def drive_managed_test(process,capture,serial,variant):
 
 
 def run_session(process, capture, qmp, destination, runtime_process_regression=False,
-                supervisor_image=None, guest_oom=False, smp_soak=False, managed_test=None):
+                supervisor_image=None, guest_oom=False, smp_soak=False, managed_test=None, *, external_frames=False):
     serial = destination / "com1.log"
     children = list(session.SHELL_START.finditer(serial.read_bytes()))
     if len(children) != 1:
@@ -419,8 +419,9 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
             qmp.screenshot(destination / "keyboard-after.ppm")
             console.verify(destination / "keyboard-after.ppm", destination / "keyboard-before.ppm",
                            "ps2-ok", "info", "both")
-    wait_session(process, capture, serial, lambda data: session.SESSION_STOP.search(data),
-                 "frame-clean manager shutdown")
+    stop=session.SESSION_STOP_EXTERNAL if external_frames else session.SESSION_STOP
+    wait_session(process, capture, serial, lambda data: stop.search(data),
+                 "orderly manager shutdown")
     # BOOT.LOG is enabled for QEMU. Wait for the final real write rather than
     # closing the UART immediately after the preceding native stop record.
     wait_session(process, capture, serial, lambda data: data.endswith(b"[INFO] INTERACTIVE SHELL STOPPED\r\n"),
@@ -430,13 +431,11 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
 def boot(args):
     basic_smp=getattr(args,"basic_smp",False)
     smp_soak=getattr(args,"smp_soak",False)
-    observe_frames=getattr(args,"session_frames",False)
-    if observe_frames and (not args.session or smp_soak or args.memory_mib!=256 or args.no_hpet or
-                           args.accel!="tcg" or getattr(args,"x2apic",False) or
-                           getattr(args,"runtime_process_regression",False) or
-                           getattr(args,"supervisor_image",None) is not None or
-                           getattr(args,"managed_test",None) is not None or getattr(args,"guest_oom",False)):
-        raise ValueError("External frame proof requires an ordinary signed HPET TCG 1/2/4/8 CPU session")
+    # Every real interactive session must now have independent allocator proof.
+    # Retain the old option for the existing invocation scripts.
+    if getattr(args,"session_frames",False) and not args.session:
+        raise ValueError("External frame proof requires an interactive session")
+    observe_frames=args.session
     extended=getattr(args,"x2apic",False)
     managed_test=getattr(args,"managed_test",None)
     if managed_test not in (None,"control","test"):
@@ -465,8 +464,8 @@ def boot(args):
     commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"],
                                      cwd=root, text=True).strip()
     image = evidence.verify_build(root, commit)
-    if image.get("boot_process_contract")!="pid1-direct-v3":
-        raise RuntimeError("Missing direct PID1 build contract")
+    if image.get("boot_process_contract")!="pid1-direct-v3" or image.get("session_frame_contract")!="external-session-frames-v1":
+        raise RuntimeError("Missing direct PID1/external frame build contract")
     image_path = "build/agentos.efi"
     image_sha = image["artifacts"]["agentos.efi"]
     supervisor_image = getattr(args, "supervisor_image", None)
@@ -557,18 +556,11 @@ def boot(args):
     if basic_smp:
         identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
                   else basic.verify_image(root,copied,commit,contract=basic_archive))
-    frame_config=frame_proof=frame_debugger=None
+    frame_observer=frame_proof=None
     if observe_frames:
-        frames_observer=load("session_frames_evidence","session-frames-evidence.py")
-        frame_basic=basic if basic_smp else load("session_frame_cpu_evidence","verify-basic-smp.py")
-        tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],cwd=root,text=True).strip()
-        frame_config=frames_observer.prepare(root/"build",commit,tree,image_sha,args.cpus)
-        frame_socket=destination/"frames-gdb.sock"
-        frame_socket.unlink(missing_ok=True)
-        for name in ("frames-entry.json","frames-returned.json","frames-request.json","frames-gdb.log","frames-qmp.json"):
-            (destination/name).unlink(missing_ok=True)
-        if len(os.fsencode(frame_socket))>=108:
-            raise RuntimeError("External frame observer socket path too long")
+        frames=load("session_frames_evidence","session-frames-evidence.py")
+        frame_observer=frames.SessionObserver(root,destination,commit,image_sha,args.cpus,args.accel,
+            copied,(root/image_path).with_suffix(".unsigned.efi"),ram=args.memory_mib*1024*1024)
     vm_vars = destination / "OVMF_VARS.secboot.fd"
     if vm_vars.exists():
         vm_vars.unlink()
@@ -633,7 +625,7 @@ def boot(args):
         "-nic", "none", "-boot", "order=c", "-no-reboot", "-no-shutdown",
     ]
     if observe_frames:
-        qemu.extend(["-chardev",f"socket,id=framesgdb,path={frame_socket},server=on,wait=off","-gdb","chardev:framesgdb"])
+        qemu.extend(frame_observer.qemu_options())
     stdout = destination / "qemu-stderr.log"
     if serial.exists():
         serial.unlink()
@@ -662,26 +654,8 @@ def boot(args):
                 if b"SMP FAILED:" in content or b"FATAL VECTOR" in content or b"SHELL FAILED" in content:
                     raise RuntimeError("Guest reported critical kernel failure; see COM1")
                 if observe_frames:
-                    if frame_debugger is not None and frame_debugger.poll() is not None:
-                        raise RuntimeError("External frame observer exited before session completion; see frames-gdb.log")
-                    # The normal relocation diagnostic precedes the CPU bring-up,
-                    # independent of any boot idle test. Fail if PID1 ran first.
-                    base=frames_observer.pre_session_base(content) if frame_debugger is None else None
-                    if base is not None:
-                        frame_config["base"]=base
-                        request=destination/"frames-request.json"
-                        frames_observer.save(request,frame_config)
-                        script=root/"scripts/session-frames-evidence.py"
-                        expression="exec(compile(open("+repr(str(script))+").read(), 'session-frames-evidence.py', 'exec'), {'__name__':'__session_frames_gdb__'})"
-                        with (destination/"frames-gdb.log").open("wb") as debug_log:
-                            frame_debugger=subprocess.Popen(["gdb","-nx","-nh","-batch",
-                                "-ex","set pagination off","-ex","set confirm off","-ex","set non-stop off",
-                                "-ex","set architecture i386:x86-64","-ex",f"target remote {frame_socket}",
-                                "-ex","python "+expression],cwd=root,stdout=debug_log,stderr=subprocess.STDOUT,
-                                env=dict(os.environ,AGENTOS_FRAME_REQUEST=str(request)))
+                    frame_observer.poll(content)
                 if b"AGENTOS SHELL READY\r\nagentos> " in content:
-                    if observe_frames and (frame_debugger is None or not (destination/"frames-entry.json").is_file()):
-                        raise RuntimeError("Missing pre-PID1 full allocator capture")
                     qmp = Qmp(qmp_socket)
                     actual_kvm=qmp.execute("query-kvm")
                     if bool(actual_kvm["enabled"]) != (args.accel=="kvm"):
@@ -690,28 +664,14 @@ def boot(args):
                         qmp_roster=basic.capture_cpus(qmp,args.cpus,actual_kvm)
                         (destination/"qmp-basic-smp.json").write_text(json.dumps(qmp_roster,indent=2,sort_keys=True)+"\n")
                     if observe_frames:
-                        frame_roster=qmp_roster if basic_smp else frame_basic.capture_session_cpus(qmp,args.cpus,actual_kvm)
-                        frames_observer.save(destination/"frames-qmp.json",frame_roster)
+                        frame_observer.ready(qmp)
                     qmp.screenshot(destination / "shell-screen.ppm")
                     console.verify(destination / "shell-screen.ppm", aLevel="info", aOutput="both")
                     if args.session:
                         run_session(process, serial_capture, qmp, destination,
-                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test)
+                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test,external_frames=True)
                     if observe_frames:
-                        if frame_debugger.wait(timeout=15)!=0:
-                            raise RuntimeError("External frame observer failed; see frames-gdb.log")
-                        log=serial.read_bytes()
-                        bsp=re.findall(rb"(?m)^AGENTOS TASK BSP APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003\r?$",log)
-                        if len(bsp)!=1:
-                            raise RuntimeError("Missing unique actual BSP")
-                        before_path=destination/"frames-entry.json"
-                        after_path=destination/"frames-returned.json"
-                        frame_proof=frames_observer.verify_pair(frame_config,json.loads(before_path.read_text()),
-                            json.loads(after_path.read_text()),frame_config["base"],frame_basic.qmp_session_ids(frame_roster,args.cpus),int(bsp[0],16))
-                        frame_proof.update(request_sha256=evidence.sha256(destination/"frames-request.json"),
-                                           before_sha256=evidence.sha256(before_path),after_sha256=evidence.sha256(after_path),
-                                           roster_sha256=evidence.sha256(destination/"frames-qmp.json"))
-                        print("Actual external session frame evidence:",json.dumps(frame_proof,sort_keys=True),flush=True)
+                        frame_proof=frame_observer.finish(serial.read_bytes())
                     run_succeeded = True
                     break
                 if process.poll() is not None:
@@ -721,7 +681,7 @@ def boot(args):
                     raise TimeoutError(
                         "Guest COM1 stopped making progress for 180 seconds "
                         f"(last {len(content)} bytes); inspect firmware/guest screenshot")
-                time.sleep(0.025 if observe_frames and frame_debugger is None else 0.25)
+                time.sleep(0.025 if observe_frames and frame_observer.process is None else 0.25)
             if not run_succeeded:
                 raise TimeoutError(f"Guest did not reach shell in {args.timeout} host seconds")
         except Exception as error:
@@ -763,13 +723,8 @@ def boot(args):
                           file=sys.stderr, flush=True)
             raise
         finally:
-            if frame_debugger is not None and frame_debugger.poll() is None:
-                frame_debugger.terminate()
-                try:
-                    frame_debugger.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    frame_debugger.kill()
-                    frame_debugger.wait(timeout=5)
+            if frame_observer is not None:
+                frame_observer.close()
             if qmp is not None:
                 qmp.close()
             if serial_capture is not None:
@@ -794,7 +749,7 @@ def boot(args):
     if len(apics) != args.cpus or len(set(apics)) != args.cpus:
         raise RuntimeError(f"Missing per-CPU APIC timer evidence: {apics}")
     boot_roots=processes.verify(text, apics, ipc_staged=True, allow_ipc_workload=supervisor_image=="test" or managed_test=="test",
-                                pid1_direct_v3=True, require_shutdown=args.session)
+                                pid1_direct_v3=True, require_shutdown=args.session,external_frames=True)
     if supervisor_image!="test" and not smp_soak and managed_test!="test":
         supervisor.verify_absent(text)
     # The test image must pass the full authenticated runtime session below.
@@ -821,7 +776,7 @@ def boot(args):
                                                      else session.current_service_cli(supervisor_image)),
                                         aManagedTest=managed_test,aManagedAdoption=managed_test=="test",
                                         aManagedOomLayout=managed_oom_layout,
-                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True,aDirectPid1=True)
+                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True,aDirectPid1=True,aExternalFrames=True)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":
@@ -835,7 +790,7 @@ def boot(args):
             supervisor.verify_absent((raw_log[:lo]+raw_log[hi:]).decode("ascii"))
             soak_interval=raw_log[lo:hi].decode("ascii").replace("\r\n","\n")
     lapic=load("local_apic_evidence","verify-local-apic.py")
-    lapic_result=lapic.verify(serial.read_bytes(),apics,session=args.session,extended=extended)
+    lapic_result=lapic.verify(serial.read_bytes(),apics,session=args.session,extended=extended,external_frames=True)
     bases = re.findall(r"(?m)^\[INFO\] KERNEL IMAGE BASE=([0-9a-f]{16})\r?$", text)
     if len(bases) != 1:
         raise RuntimeError(f"Expected one actual runtime kernel image address: {bases}")
@@ -865,6 +820,7 @@ def boot(args):
         "ps2_keyboard_session": args.session,
         "runtime_session": session_result,
         "boot_process_contract": "pid1-direct-v3",
+        "session_frame_contract": "external-session-frames-v1",
         "boot_roots": boot_roots,
         "migration_contract": "managed-v1" if managed_test=="test" else "foreground-v1",
         "migration": migration_result,
@@ -894,7 +850,7 @@ def boot(args):
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
         progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-direct-v3",
-                                       physical_oom_dir=destination,source_commit=commit)
+                                       physical_oom_dir=destination,source_commit=commit,external_frames=True)
         if progress["boot_roots"]!=boot_roots:
             raise RuntimeError("Basic SMP boot root replay differs")
         receipt["basic_smp"]={"contract":"staged-smp-soak-adoption-v2" if smp_soak else "ordinary-smp-v1","host":host,"qmp":qmp_roster,

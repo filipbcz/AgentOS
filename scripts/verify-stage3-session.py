@@ -18,6 +18,8 @@ ROOT_CREATED = re.compile(rb"(?m)^AGENTOS USER START PID=("+HEX+rb") CR3=("+HEX+
 SHELL_START = re.compile(rb"(?m)^AGENTOS SHELL START PID=("+HEX+rb")\r\n")
 SESSION_STOP = re.compile(rb"(?m)^AGENTOS MANAGER SESSION STOP PID=("+HEX+rb") "
                           rb"STATUS=0000000000000000 FRAMES=OK\r\n")
+SESSION_STOP_EXTERNAL = re.compile(rb"(?m)^AGENTOS MANAGER SESSION STOP PID=("+HEX+rb") "
+                                   rb"STATUS=0000000000000000\r\n")
 EXIT = re.compile(rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+rb") STATUS=("+HEX+rb")\r\n")
 KILL = re.compile(rb"AGENTOS USER KILL PID=("+HEX+rb") PARENT=("+HEX+rb") STATUS=0000000000000089\r\n")
 KERNEL_EVENT = re.compile(rb"AGENTOS USER (?:EXIT PID="+HEX+rb" CR3="+HEX+rb" STATUS="+HEX+
@@ -484,7 +486,8 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False,aDirectPid1=False):
+           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False,aDirectPid1=False,aExternalFrames=False):
+    require(not aExternalFrames or aDirectPid1,"External frames require direct PID1")
     require(not aSystemIdentity or aInput is not None,"System identity evidence requires actual transmitted bytes")
     require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
     require(not aManagedAdoption or aManagedTest=="test","Managed adoption requires explicit test session")
@@ -551,10 +554,11 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                              (marker==ADOPTION_MARKER and aAdoptionContract==ADOPTION_COVERAGE)))),
                 "Acceptance workload ran in the ordinary distribution")
     pTimerCpus = timerCpuCount(aLog,aCpus,aMigrationStaged=aMigrationStaged,aBasicSmp=aBasicSmp)
+    pStopPattern=SESSION_STOP_EXTERNAL if aExternalFrames else SESSION_STOP
     pRoots,pChildren,pEnds = (list(pPattern.finditer(aLog)) for pPattern in
-                              (ROOT_START,SHELL_START,SESSION_STOP))
-    require(len(pRoots)==len(pChildren)==len(pEnds)==1,
-            "Expected one PID1 session, one shell and one frame-clean shutdown")
+                              (ROOT_START,SHELL_START,pStopPattern))
+    require(len(pRoots)==len(pChildren)==len(pEnds)==1 and aLog.count(b"AGENTOS MANAGER SESSION STOP")==1,
+            "Expected one PID1 session, one shell and one orderly shutdown")
     pRoot,pShell = int(pRoots[0][1],16),int(pChildren[0][1],16)
     require(pRoot==1 and pShell>pRoot and int(pEnds[0][1],16)==pRoot and
             pRoots[0].end()<pChildren[0].start()<pEnds[0].start(),
@@ -849,7 +853,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         verifier=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
         try:
-            verifier.verify(aLog,bootCpuRoster(aLog,aCpus,aBasicSmp=aBasicSmp),session=True)
+            verifier.verify(aLog,bootCpuRoster(aLog,aCpus,aBasicSmp=aBasicSmp),session=True,external_frames=aExternalFrames)
         except ValueError as error:
             raise VerificationError(str(error)) from error
     else:

@@ -52,7 +52,7 @@ def require(condition, message):
 
 
 def verify(text, apic_ids, *, ipc_staged=False, allow_ipc_workload=False,
-           root_orphan_v1=False, require_shutdown=False, pid1_start_v2=False, pid1_direct_v3=False):
+           root_orphan_v1=False, require_shutdown=False, pid1_start_v2=False, pid1_direct_v3=False, external_frames=False):
     """Reject incomplete, malformed, contradictory or repeated process evidence."""
     expected_cpus = set(apic_ids)
     require(expected_cpus and len(expected_cpus) == len(apic_ids),
@@ -74,13 +74,14 @@ def verify(text, apic_ids, *, ipc_staged=False, allow_ipc_workload=False,
     require(selected<=1,"Conflicting explicit boot contracts")
     require(not selected or ipc_staged,"Explicit boot contract requires staged IPC")
     require(not require_shutdown or selected,"Shutdown correlation requires explicit boot contract")
+    require(not external_frames or pid1_direct_v3,"External frames require direct PID1")
     if selected:
         spec=importlib.util.spec_from_file_location(
             "bootRootEvidence",Path(__file__).with_name("verify-boot-roots.py"))
         module=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         if pid1_start_v2 or pid1_direct_v3:
-            return module.verify_pid1(text,apic_ids,require,require_shutdown=require_shutdown,direct=pid1_direct_v3)
+            return module.verify_pid1(text,apic_ids,require,require_shutdown=require_shutdown,direct=pid1_direct_v3,external_frames=external_frames)
         return module.verify(text,apic_ids,require,require_shutdown=require_shutdown)
     order=RELOCATED_ORDER if ipc_staged else ORDER
     events = []

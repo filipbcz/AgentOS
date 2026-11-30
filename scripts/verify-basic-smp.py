@@ -59,9 +59,9 @@ def host_capacity():
             "cgroup_v2_path":v2[0],"cpu_quotas":quotas,"effective_cpu_capacity":capacity,
             "lscpu":subprocess.check_output(["lscpu"],text=True)}
 
-def qmp_session_ids(record,cpus):
-    require(cpus in (1,2,4,8),"Invalid ordinary session CPU count")
-    require(record["kvm"]["enabled"] is False and record["accelerator"]=="tcg",
+def qmp_session_ids(record,cpus,accel="tcg"):
+    require(cpus in (1,2,4,8),"Invalid session CPU count")
+    require(accel in ("tcg","kvm") and record["kvm"]["enabled"] is (accel=="kvm") and record["accelerator"]==accel,
             "Unexpected actual accelerator")
     actual=record["cpus"]
     require(len(actual)==cpus and all(type(c["cpu-index"]) is int and
@@ -79,14 +79,14 @@ def qmp_ids(record,cpus):
     require(cpus in (4,8),"Invalid basic SMP CPU count")
     return qmp_session_ids(record,cpus)
 
-def capture_session_cpus(qmp,cpus,kvm):
+def capture_session_cpus(qmp,cpus,kvm,accel="tcg"):
     actual=qmp.execute("query-cpus-fast")
     for cpu in actual:
         # Read the actual CPU object's APIC property, not an APIC computed
         # from -smp, cpu-index or a topology assumption.
         cpu["apic-id"]=qmp.execute("qom-get",{"path":cpu["qom-path"],"property":"apic-id"})
-    result={"accelerator":"tcg","kvm":kvm,"cpus":actual}
-    qmp_session_ids(result,cpus)
+    result={"accelerator":accel,"kvm":kvm,"cpus":actual}
+    qmp_session_ids(result,cpus,accel)
     return result
 
 def capture_cpus(qmp,cpus,kvm):
@@ -122,7 +122,7 @@ def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
             "kernel_sha256":hashlib.sha256(kernel).hexdigest(),"initramfs_sha256":build["initramfs_sha256"],
             "db_cer_sha256":build["artifacts"]["db.cer"],"entries":sorted(entries),"signature_verified":True}
 
-def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1"):
+def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1",external_frames=False):
     require(boot_contract in ("root-orphan-v1","pid1-start-v2","pid1-direct-v3"),"Unknown explicit boot contract")
     expected=qmp_ids(qmp,cpus)
     lines=text.splitlines()
@@ -216,7 +216,7 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
     current=boot_contract!="root-orphan-v1"
     roots=processes.verify(text,sorted(expected),ipc_staged=True,root_orphan_v1=not current,
                            pid1_start_v2=boot_contract=="pid1-start-v2",
-                           pid1_direct_v3=boot_contract=="pid1-direct-v3",require_shutdown=True)
+                           pid1_direct_v3=boot_contract=="pid1-direct-v3",require_shutdown=True,external_frames=external_frames)
     if current:
         orphans.verify_absent(text)
         require(roots["shutdown_verified"] and roots["manager_pid"]==1 and

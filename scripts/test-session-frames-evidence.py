@@ -67,6 +67,26 @@ class SessionFramesTests(unittest.TestCase):
             with self.subTest(bad=bad),self.assertRaises(ValueError):
                 frames.pre_session_base(bad)
 
+    def test_persisted_capture_replay(self):
+        import json
+        import tempfile
+        c,b,a,base,apics,bsp=fixture(4)
+        c["base"]=base
+        roster={"cpus":apics}
+        with tempfile.TemporaryDirectory() as directory:
+            dest=Path(directory)
+            for name,value in (("frames-request.json",c),("frames-entry.json",b),
+                               ("frames-returned.json",a),("frames-qmp.json",roster)):
+                frames.save(dest/name,value)
+            proof=frames.read_proof(dest,c,roster,apics,bsp)
+            self.assertEqual(proof["result"],"pass")
+            self.assertEqual(proof["before_sha256"],frames.sha((dest/"frames-entry.json").read_bytes()))
+            with self.assertRaises(ValueError):
+                frames.read_proof(dest,c,{"cpus":[0]},apics,bsp)
+            frames.save(dest/"frames-returned.json",dict(a,refs="00"))
+            with self.assertRaises(ValueError):
+                frames.read_proof(dest,c,roster,apics,bsp)
+
     def test_complete_pair(self):
         for cpus in (1,2,4,8):
             with self.subTest(cpus=cpus):

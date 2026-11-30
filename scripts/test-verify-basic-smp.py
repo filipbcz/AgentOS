@@ -60,6 +60,10 @@ class BasicSmpTests(unittest.TestCase):
             broken["kvm"]["enabled"]=True
             with self.assertRaises(ValueError):
                 basic.qmp_session_ids(broken,cpus)
+            broken["accelerator"]="kvm"
+            self.assertEqual(basic.qmp_session_ids(broken,cpus,"kvm"),{7+2*i for i in range(cpus)})
+            with self.assertRaises(ValueError):
+                basic.qmp_session_ids(broken,cpus,"tcg")
 
     def test_real_evidence_contract_shape(self):
         for cpus in (4,8):

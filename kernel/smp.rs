@@ -1506,9 +1506,7 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
 pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), Error> {
     let cpu = current_cpu();
     if cpu.descriptors.is_some() { return Err(b"init must start on BSP"); }
-    let baseline = cpu.shared_frames.with(|f| f.snapshot()).ok_or(b"PID1 snapshot" as Error)?;
     let Some(storage) = cpu.shared_frames.with(|f| f.alloc()) else {
-        cpu.shared_frames.with(|f| baseline.release(f));
         return Err(b"TTY allocation");
     };
     let terminal = storage.address() as *mut crate::tty::Terminal;
@@ -1585,20 +1583,17 @@ pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), E
     let mut pCleanupQueue = cpu.lockQueue();
     let result = cpu.shared_frames.with(|f| {
         let q = &mut *pCleanupQueue;
-        let status = started;
         q.reap(f);
         if let Some(range)=display_storage.take() {f.release_range(range);}
         f.release(storage);
-        let matched = baseline.matches(f);
-        baseline.release(f);
-        if matched && f.probe() { status } else { Err(b"manager session frame leak" as Error) }
+        started
     });
     drop(pCleanupQueue);
     let pid = result?;
     let _ = crate::logger::LOGGER.record(timestamp(), cpu.expected_id,
         crate::log_policy::Level::Info, b"service manager session stopped");
     serial(b"AGENTOS MANAGER SESSION STOP PID="); hex(pid as u64);
-    serial(b" STATUS=0000000000000000 FRAMES=OK\r\n");
+    serial(b" STATUS=0000000000000000\r\n");
     for pCpu in registeredCpus() {
         let slot=pCpu.slot.index();
         // Observe completed ISRs before local dispatch count: handled-self
