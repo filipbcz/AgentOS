@@ -157,6 +157,11 @@ printf 'Testing actual managed service worker timer readiness, IPC handshake and
     "$pRoot/scripts/tests/service-worker-host.c" -o "$pOut/service-worker-tests"
 "$pOut/service-worker-tests"
 
+printf 'Testing standalone managed test client, manifest and bounded direct-child collection with %s\n' "$pCc"
+"$pCc" -std=c11 -O2 -Wall -Wextra -Werror -fno-stack-protector \
+    "$pRoot/scripts/tests/test-service-host.c" -o "$pOut/test-service-tests"
+"$pOut/test-service-tests" "$pRoot/scripts/tests/test-service.conf"
+
 printf 'Testing actual SVC2 client registry rendering, peer and wire validation with %s\n' "$pCc"
 "$pCc" -std=c11 -O2 -Wall -Wextra -Werror -fno-stack-protector \
     "$pRoot/scripts/tests/service-client-host.c" -o "$pOut/service-client-tests"
@@ -288,6 +293,14 @@ done
 "$pLd" --no-undefined --build-id=none -z noexecstack -s -T "$pRoot/user/user.ld" \
     -o "$pOut/svc_flaky" "$pOut/flaky-entry.o" "$pOut/flaky-service.o"
 "$pPython" "$pRoot/scripts/verify-user-abi.py" "$pOut/svc_flaky"
+# Separately link the managed test client; this is not a distribution entry.
+"$pCc" -c "$pRoot/scripts/tests/test-service.S" -o "$pOut/test-service-entry.o"
+"$pCc" -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
+    -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
+    -c "$pRoot/scripts/tests/test-service.c" -o "$pOut/test-service.o"
+"$pLd" --no-undefined --build-id=none -z noexecstack -s -T "$pRoot/user/user.ld" \
+    -o "$pOut/test-service" "$pOut/test-service-entry.o" "$pOut/test-service.o"
+"$pPython" "$pRoot/scripts/verify-user-abi.py" "$pOut/test-service"
 "$pCc" -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie \
     -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large \
     -c "$pRoot/scripts/tests/supervisor-workload.c" -o "$pOut/supervisor.o"
