@@ -9,7 +9,7 @@ static void close_unrelated(void) {
 }
 int runServiceWorker(void) {
 #ifdef AGENTOS_FLAKY
-    const unsigned id=SVC_FLAKY;
+    const unsigned id=SVC_OPTIONAL;
 #else
     const unsigned id=SVC_CORE;
 #endif
@@ -25,17 +25,16 @@ int runServiceWorker(void) {
     if (os_call(SYS_SLEEP_UNTIL,checked_at+20,0,0)!=0) return 127;
     long after_check=os_call(SYS_MONOTONIC_MS,0,0,0);
     if (after_check<checked_at+20) return 128;
-    struct svc_request ready={SVC_MAGIC,SVC_VERSION,SVC_OP_READY,
-                              (unsigned short)id,0};
+    struct svc_request ready;
+    if (!svcMakeRequest(&ready,SVC_OP_READY,0)) return 121;
     if (os_call(SYS_IPC_SEND,SVC_CHANNEL_FD,(long)&ready,sizeof(ready))!=
         sizeof(ready)) return 121;
     struct svc_received_response reply;
     if (os_call(SYS_IPC_RECV,SVC_CHANNEL_FD,(long)&reply,
                 sizeof(reply.data))!=sizeof(reply.data) ||
         reply.peer.pid==0 || reply.peer.uid!=1000 || reply.peer.gid!=1000 ||
-        reply.data.magic!=SVC_MAGIC || reply.data.version!=SVC_VERSION ||
-        reply.data.result!=SVC_OK || reply.data.reserved ||
-        reply.data.states[id]!=SVC_RUNNING) return 122;
+        !svcResponseValid(&reply.data) || reply.data.result!=SVC_OK ||
+        reply.data.ready_slot!=id || reply.data.states[id]!=SVC_RUNNING) return 122;
 #ifdef AGENTOS_FLAKY
     if (os_call(SYS_CLOSE,SVC_CHANNEL_FD,0,0)!=0) return 123;
 #endif

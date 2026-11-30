@@ -21,10 +21,9 @@ static int write_number(unsigned value) {
     return writeAll(digits+pos,sizeof(digits)-pos);
 }
 
-static int exchange(unsigned op,unsigned service,struct svc_response *out) {
-    struct svc_request request={
-        SVC_MAGIC,SVC_VERSION,(unsigned short)op,(unsigned short)service,0
-    };
+static int exchange(unsigned op,const char *aName,struct svc_response *out) {
+    struct svc_request request;
+    if (!svcMakeRequest(&request,op,aName)) return 0;
     if (os_call(SYS_IPC_SEND,SVC_CHANNEL_FD,(long)&request,
                 sizeof(request))!=sizeof(request)) return 0;
     struct svc_received_response reply;
@@ -32,8 +31,9 @@ static int exchange(unsigned op,unsigned service,struct svc_response *out) {
                 sizeof(reply.data))!=sizeof(reply.data) ||
         reply.peer.pid==0 || reply.peer.uid!=1000 || reply.peer.gid!=1000 ||
         (supervisor_pid && reply.peer.pid!=supervisor_pid) ||
-        reply.data.magic!=SVC_MAGIC || reply.data.version!=SVC_VERSION ||
-        reply.data.reserved) return 0;
+        !svcResponseValid(&reply.data) ||
+        (op==SVC_OP_READY ? reply.data.ready_slot!=SVC_SHELL :
+                            reply.data.ready_slot!=SVC_NO_SLOT)) return 0;
     supervisor_pid=reply.peer.pid;
     *out=reply.data;
     return 1;
@@ -43,18 +43,17 @@ int manager_connect(void) {
     for(long fd=3;fd<32;fd++)
         if(fd!=SVC_CHANNEL_FD) (void)os_call(SYS_CLOSE,fd,0,0);
     struct svc_response result;
-    return exchange(SVC_OP_READY,SVC_SHELL,&result) &&
+    return exchange(SVC_OP_READY,0,&result) &&
            result.result==SVC_OK &&
            result.states[SVC_SHELL]==SVC_RUNNING;
 }
 
-int manager_command(unsigned op,unsigned service) {
-    static const char *names[SVC_COUNT]={"core","flaky","shell"};
+int manager_command(unsigned op,const char *aName) {
     static const char *states[]={
-        "down","starting","running","backoff","failed","stopped"
+        "down","starting","running","backoff","failed","stopped","unavailable","completed"
     };
     struct svc_response response;
-    if (!exchange(op,service,&response))
+    if (!exchange(op,aName,&response))
         return write_text("service: manager IPC failed\r\n");
     if (response.result!=SVC_OK) {
         const char *message="service: invalid request\r\n";
@@ -64,11 +63,13 @@ int manager_command(unsigned op,unsigned service) {
             message="service: already running\r\n";
         else if(response.result==SVC_INTERNAL_ERROR)
             message="service: kernel operation failed\r\n";
+        else if(response.result==SVC_NOT_AVAILABLE)
+            message="service: unavailable\r\n";
         return write_text(message);
     }
     for(unsigned i=0;i<SVC_COUNT;i++) {
-        if(response.states[i]>SVC_STOPPED ||
-           !write_text(names[i]) || !write_text(": ") ||
+        if (!(response.states[i]==SVC_UNAVAILABLE ? write_text("optional") :
+              writeAll(response.names[i],response.name_lengths[i])) || !write_text(": ") ||
            !write_text(states[response.states[i]]) ||
            !write_text(" (attempts=") ||
            !write_number(response.attempts[i]) ||

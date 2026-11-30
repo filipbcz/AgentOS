@@ -2,7 +2,7 @@
 #include "service_protocol.h"
 #include "write_all.h"
 int manager_connect(void);
-int manager_command(unsigned op,unsigned service);
+int manager_command(unsigned op,const char *aName);
 
 enum { commandCapacity = 256 };
 
@@ -129,7 +129,7 @@ static int executeLine(char *aLine) {
         if (!*pArgs || *pRest) return writeText("usage: run PATH\r\n") ? 1 : -1;
         return runProgram(pArgs);
     } else if (equals(pCommand, "services") && !*pArgs) {
-        pOk = manager_command(SVC_OP_STATUS,0xffff);
+        pOk = manager_command(SVC_OP_STATUS,0);
     } else if (equals(pCommand, "idle") && !*pArgs) {
         pOk = measureIdle();
     } else if (equals(pCommand, "service")) {
@@ -142,13 +142,13 @@ static int executeLine(char *aLine) {
         if (*pArgs) *pArgs++ = 0;
         pArgs = skipSpaces(pArgs);
         unsigned pService=equals(pName,"core")?SVC_CORE:
-            equals(pName,"flaky")?SVC_FLAKY:SVC_COUNT;
+            equals(pName,"flaky")?SVC_OPTIONAL:SVC_COUNT;
         unsigned pOperation=equals(pVerb,"start")?SVC_OP_START:
             equals(pVerb,"stop")?SVC_OP_STOP:
             equals(pVerb,"restart")?SVC_OP_RESTART:0;
         pOk = pService>=SVC_SHELL || !pOperation || *pArgs ?
             writeText("usage: service start|stop|restart core|flaky\r\n") :
-            manager_command(pOperation,pService);
+            manager_command(pOperation,pName);
     } else if (equals(pCommand, "help") && !*pArgs) {
         pOk = writeText("help       List commands\r\npid        Show process ID\r\n"
                        "echo TEXT  Print text\r\ncat PATH   Read an initramfs file\r\n"

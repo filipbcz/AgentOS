@@ -157,6 +157,11 @@ printf 'Testing actual managed service worker timer readiness, IPC handshake and
     "$pRoot/scripts/tests/service-worker-host.c" -o "$pOut/service-worker-tests"
 "$pOut/service-worker-tests"
 
+printf 'Testing actual SVC2 client registry rendering, peer and wire validation with %s\n' "$pCc"
+"$pCc" -std=c11 -O2 -Wall -Wextra -Werror -fno-stack-protector \
+    "$pRoot/scripts/tests/service-client-host.c" -o "$pOut/service-client-tests"
+"$pOut/service-client-tests"
+
 "$pCc" -std=c11 -O2 -Wall -Wextra -Werror \
     "$pRoot/scripts/tests/migration-host.c" -o "$pOut/migration-tests"
 "$pOut/migration-tests"

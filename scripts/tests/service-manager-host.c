@@ -68,13 +68,13 @@ static void reset(void) {
     owner_pid=0;shell_active=shutdown_requested=fatal_error=online_announced=0;
     registry[SVC_CORE]=(struct record){
         "core","svc_alive",4,9,SVC_COUNT,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1,0};
-    registry[SVC_FLAKY]=(struct record){
+        0,-1,0,0,0,-1,0,0};
+    registry[SVC_OPTIONAL]=(struct record){
         "flaky","svc_flaky",5,9,SVC_CORE,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1,1};
+        0,-1,0,0,0,-1,1,0};
     registry[SVC_SHELL]=(struct record){
         "shell","shell",5,5,SVC_CORE,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1,0};
+        0,-1,0,0,0,-1,0,0};
 }
 static struct worker *from_pid(long pid) {
     for(unsigned i=0;i<count;i++) if(workers[i].pid==pid) return &workers[i];
@@ -89,6 +89,13 @@ static struct control *next_control(void) {
     for (unsigned i=0;i<control_count;i++)
         if (!controls[i].answered) return &controls[i];
     return NULL;
+}
+static struct svc_request hostRequest(unsigned aOperation,unsigned aSlot) {
+    struct svc_request pRequest;
+    const char *pName=0;
+    if (aOperation>=SVC_OP_START) pName=aSlot<SVC_COUNT?registry[aSlot].name:"missing";
+    assert(svcMakeRequest(&pRequest,aOperation,pName));
+    return pRequest;
 }
 static void add_control(unsigned operation,unsigned service,long at) {
     assert(control_count<8);
@@ -128,13 +135,13 @@ static long mock_call(long op,long a,long b,long c) {
             assert(count<MAX_CHILDREN && openfds[SVC_CHANNEL_FD]);
             int kind=-1;
             if(b==9 && !memcmp((const void *)a,"svc_alive",9))kind=SVC_CORE;
-            if(b==9 && !memcmp((const void *)a,"svc_flaky",9))kind=SVC_FLAKY;
+            if(b==9 && !memcmp((const void *)a,"svc_flaky",9))kind=SVC_OPTIONAL;
             if(b==5 && !memcmp((const void *)a,"shell",5))kind=SVC_SHELL;
             assert(kind>=0);
-            if(failure_mode==1 || (failure_mode==2 && kind==SVC_FLAKY)) return -12;
-            if(kind==SVC_FLAKY) {
+            if(failure_mode==1 || (failure_mode==2 && kind==SVC_OPTIONAL)) return -12;
+            if(kind==SVC_OPTIONAL) {
                 assert(registry[SVC_CORE].state==SVC_RUNNING);
-                unsigned attempt=registry[SVC_FLAKY].attempts-1;
+                unsigned attempt=registry[SVC_OPTIONAL].attempts-1;
                 assert(attempt<3);
                 if(attempt>0) {
                     long previous=times[attempt-1];
@@ -163,8 +170,7 @@ static long mock_call(long op,long a,long b,long c) {
                 command->sent=1;
                 memset(packet,0,sizeof(*packet));
                 packet->peer=(struct ipc_peer){(unsigned long)w->pid,1000,1000};
-                packet->data=(struct svc_request){SVC_MAGIC,SVC_VERSION,
-                    (unsigned short)command->operation,(unsigned short)command->service,0};
+                packet->data=hostRequest(command->operation,command->service);
                 return oversized_control?IPC_MAX_MESSAGE:sizeof(packet->data);
             }
             if(w->ready_sent && w->kind==SVC_SHELL &&
@@ -172,16 +178,14 @@ static long mock_call(long op,long a,long b,long c) {
                 spoof_control_sent=1;
                 memset(packet,0,sizeof(*packet));
                 packet->peer=(struct ipc_peer){(unsigned long)w->pid+1,1000,1000};
-                packet->data=(struct svc_request){SVC_MAGIC,SVC_VERSION,
-                    SVC_OP_STOP,SVC_CORE,0};
+                packet->data=hostRequest(SVC_OP_STOP,SVC_CORE);
                 return sizeof(packet->data);
             }
             if(w->ready_sent || never_ready || ticks<w->start+20)return -11;
             memset(packet,0,sizeof(*packet));
             packet->peer=(struct ipc_peer){(unsigned long)w->pid,1000,1000};
             if(spoof_ready && w->kind==SVC_CORE)packet->peer.pid++;
-            packet->data=(struct svc_request){SVC_MAGIC,SVC_VERSION,SVC_OP_READY,
-                                              (unsigned short)w->kind,0};
+            packet->data=hostRequest(SVC_OP_READY,(unsigned)w->kind);
             w->ready_sent=1;
             return sizeof(packet->data);
         }
@@ -190,7 +194,15 @@ static long mock_call(long op,long a,long b,long c) {
             struct worker *w=from_channel(fdchannel[a]);
             assert(w && w->ready_sent);
             const struct svc_response *response=(const struct svc_response *)b;
+            assert(svcResponseValid(response));
+            for (unsigned pId=0;pId<SVC_COUNT;pId++) {
+                assert(svcNameEqual(response->names[pId],response->name_lengths[pId],
+                    registry[pId].name,registry[pId].name_length));
+                assert(response->last_result_valid[pId]==registry[pId].statusKnown);
+                if (registry[pId].statusKnown) assert(response->last_results[pId]==registry[pId].last_status);
+            }
             if (w->ack) {
+                assert(response->ready_slot==SVC_NO_SLOT);
                 struct control *command=next_control();
                 assert(w->kind==SVC_SHELL && command && command->sent);
                 command->answered=1;
@@ -203,7 +215,7 @@ static long mock_call(long op,long a,long b,long c) {
             }
             assert(response->magic==SVC_MAGIC && response->version==SVC_VERSION &&
                    response->result==SVC_OK &&
-                   response->states[w->kind]==SVC_RUNNING);
+                   response->states[w->kind]==SVC_RUNNING && response->ready_slot==(unsigned)w->kind);
             w->ack=1;
             return c;
         }
@@ -233,7 +245,7 @@ static long mock_call(long op,long a,long b,long c) {
                 w->reaped=1;total_exits++;
                 return 73;
             }
-            if(w->kind==SVC_FLAKY && w->ack && ticks>=w->start+100) {
+            if(w->kind==SVC_OPTIONAL && w->ack && ticks>=w->start+100) {
                 w->reaped=1;total_exits++;return 42;
             }
             if(w->kind==SVC_SHELL && w->ack && ticks>=shell_exit_at) {
@@ -291,7 +303,7 @@ static long mock_call(long op,long a,long b,long c) {
                 if(w->reaped || w->killed)continue;
                 long candidate=0;
                 if(!w->ready_sent && !never_ready)candidate=w->start+20;
-                else if(w->ack && w->kind==SVC_FLAKY)candidate=w->start+100;
+                else if(w->ack && w->kind==SVC_OPTIONAL)candidate=w->start+100;
                 else if(w->ack && w->kind==SVC_SHELL)candidate=shell_exit_at;
                 if(candidate>ticks && candidate<next)next=candidate;
                 if(w->ack && w->kind==SVC_CORE && core_crash_at>ticks &&
@@ -322,7 +334,7 @@ static long mock_call(long op,long a,long b,long c) {
             for(unsigned i=0;i<count;i++) {
                 const struct worker *w=&workers[i];
                 if(w->reaped || w->killed || !w->ack)continue;
-                if((w->kind==SVC_FLAKY && ticks>=w->start+100) ||
+                if((w->kind==SVC_OPTIONAL && ticks>=w->start+100) ||
                    (w->kind==SVC_SHELL && ticks>=shell_exit_at) ||
                    (w->kind==SVC_CORE && core_crash_at>0 && ticks>=core_crash_at))
                     events|=1UL<<32;
@@ -372,17 +384,17 @@ static void fragmentedManagerOutput(void) {
  * protocol or the existing fixed services' boot policy. */
 static void registryIdentityAndDiagnostics(void) {
     reset();
-    struct record *pService=&registry[SVC_FLAKY];
+    struct record *pService=&registry[SVC_OPTIONAL];
     char pLong[serviceNameMax+1];
     memset(pLong,'a',serviceNameMax);pLong[serviceNameMax]=0;
     owner_pid=100;pService->pid=101;pService->attempts=1;
     pService->name="x";pService->name_length=1;
-    assert(registry_valid() && manager_event("READY",SVC_FLAKY));
+    assert(registry_valid() && manager_event("READY",SVC_OPTIONAL));
     assert(!strcmp(log_text,"AGENTOS MANAGER READY ROOT=0000000000000064 SERVICE=x     PID=0000000000000065 ATTEMPT=00000001\r\n"));
     pService->name=pLong;pService->name_length=serviceNameMax;
     gWriteChunk=7;
     unsigned pBefore=chars;
-    assert(registry_valid() && manager_event("START",SVC_FLAKY));
+    assert(registry_valid() && manager_event("START",SVC_OPTIONAL));
     char pExpected[256];
     int pLength=snprintf(pExpected,sizeof(pExpected),
         "AGENTOS MANAGER START ROOT=0000000000000064 SERVICE=%s PID=0000000000000065 ATTEMPT=00000001\r\n",pLong);
@@ -390,7 +402,7 @@ static void registryIdentityAndDiagnostics(void) {
     assert(chars-pBefore==(unsigned)pLength && !strcmp(log_text+pBefore,pExpected));
 
     pBefore=chars;pService->name_length=serviceNameMax+1;
-    assert(!registry_valid() && !manager_event("READY",SVC_FLAKY) && chars==pBefore);
+    assert(!registry_valid() && !manager_event("READY",SVC_OPTIONAL) && chars==pBefore);
     pService->name="";pService->name_length=0;
     assert(!registry_valid());
     pService->name="a";pService->name_length=2;
@@ -400,7 +412,7 @@ static void registryIdentityAndDiagnostics(void) {
     pService->name=NULL;pService->name_length=1;
     assert(!registry_valid());
     pService->name="a\nb";pService->name_length=3;
-    assert(!registry_valid() && !manager_event("READY",SVC_FLAKY) && chars==pBefore);
+    assert(!registry_valid() && !manager_event("READY",SVC_OPTIONAL) && chars==pBefore);
     pService->name="a b";pService->name_length=3;
     assert(!registry_valid());
     pService->name="core";pService->name_length=4;
@@ -438,13 +450,42 @@ static void readinessChannelPolicy(void) {
 
     reset();owner_pid=100;
     registry[SVC_CORE].state=SVC_RUNNING;
-    registry[SVC_FLAKY].releaseAfterReady=0;
-    assert(registry_valid() && start_entry(SVC_FLAKY,0)==1);
-    pFd=registry[SVC_FLAKY].fd;
+    registry[SVC_OPTIONAL].releaseAfterReady=0;
+    assert(registry_valid() && start_entry(SVC_OPTIONAL,0)==1);
+    pFd=registry[SVC_OPTIONAL].fd;
     ticks=20;
-    assert(finish_start(SVC_FLAKY,ticks)==1 && workers[0].ack);
-    assert(registry[SVC_FLAKY].fd==pFd && openfds[pFd]);
-    assert(kill_and_reap(&registry[SVC_FLAKY]) && !openfds[pFd]);
+    assert(finish_start(SVC_OPTIONAL,ticks)==1 && workers[0].ack);
+    assert(registry[SVC_OPTIONAL].fd==pFd && openfds[pFd]);
+    assert(kill_and_reap(&registry[SVC_OPTIONAL]) && !openfds[pFd]);
+}
+
+static void namedControlAndWireValidation(void) {
+    reset();owner_pid=100;
+    struct record *pService=&registry[SVC_OPTIONAL];
+    pService->name="telemetry";pService->name_length=9;
+    registry[SVC_CORE].state=SVC_RUNNING;
+    pService->desired=0;pService->state=SVC_STOPPED;
+    struct svc_request pRequest;
+    assert(svcMakeRequest(&pRequest,SVC_OP_START,"flaky"));
+    assert(apply_command(&pRequest,0)==SVC_NOT_AVAILABLE && !count);
+    assert(svcMakeRequest(&pRequest,SVC_OP_START,"telemetry"));
+    pRequest.name[9]='x'; // noncanonical tail
+    assert(apply_command(&pRequest,0)==SVC_BAD_REQUEST && !count);
+    pRequest.name[9]=0;pRequest.version=1;
+    assert(apply_command(&pRequest,0)==SVC_BAD_REQUEST && !count);
+    pRequest.version=SVC_VERSION;pRequest.reserved=1;
+    assert(apply_command(&pRequest,0)==SVC_BAD_REQUEST && !count);
+    pRequest.reserved=0;pRequest.name_length=65;
+    assert(apply_command(&pRequest,0)==SVC_BAD_REQUEST && !count);
+    assert(svcMakeRequest(&pRequest,SVC_OP_START,"telemetry"));
+    assert(apply_command(&pRequest,0)==SVC_OK && count==1);
+    ticks=20;
+    assert(finish_start(SVC_OPTIONAL,ticks)==1 && workers[0].ack);
+    assert(kill_and_reap(pService) && pService->statusKnown && pService->last_status==137);
+    assert(!svcMakeRequest(&pRequest,SVC_OP_STATUS,"telemetry"));
+    assert(!svcMakeRequest(&pRequest,SVC_OP_READY,"telemetry"));
+    assert(!svcMakeRequest(&pRequest,SVC_OP_START,""));
+    assert(!svcMakeRequest(&pRequest,SVC_OP_START,"bad name"));
 }
 
 static void normal_session(void) {
@@ -453,9 +494,9 @@ static void normal_session(void) {
     assert(count==5 && total_exits==5 && total_kills==1);
     assert(ticks>=1000 && sleeps>0 && sleeps<50);
     assert(registry[SVC_CORE].state==SVC_STOPPED &&
-           registry[SVC_FLAKY].state==SVC_STOPPED &&
+           registry[SVC_OPTIONAL].state==SVC_STOPPED &&
            registry[SVC_SHELL].state==SVC_STOPPED);
-    assert(registry[SVC_CORE].attempts==1 && registry[SVC_FLAKY].attempts==3 &&
+    assert(registry[SVC_CORE].attempts==1 && registry[SVC_OPTIONAL].attempts==3 &&
            registry[SVC_SHELL].attempts==1);
     assert(strstr(log_text,"AGENTOS MANAGER BEGIN ROOT=0000000000000064"));
     assert(strstr(log_text,"AGENTOS MANAGER ONLIN ROOT=0000000000000064"));
@@ -497,12 +538,12 @@ static void dependency_failure_and_restart_window(void) {
     for (unsigned i=0;i<count;i++) {
         if (workers[i].kind==SVC_CORE) core_starts++;
         if (workers[i].kind==SVC_SHELL) shell_starts++;
-        if (workers[i].kind==SVC_FLAKY) flaky_starts++;
+        if (workers[i].kind==SVC_OPTIONAL) flaky_starts++;
     }
     assert(core_crashes==1 && core_starts==2 && shell_starts==2);
     assert(flaky_starts==3 && total_exits==count && total_kills==2);
     assert(registry[SVC_CORE].state==SVC_STOPPED &&
-           registry[SVC_FLAKY].attempts==3 &&
+           registry[SVC_OPTIONAL].attempts==3 &&
            registry[SVC_SHELL].state==SVC_STOPPED);
 
     /* Long healthy uptime replenishes the bounded restart budget, whereas
@@ -511,26 +552,26 @@ static void dependency_failure_and_restart_window(void) {
     reset();
     owner_pid=100;
     registry[SVC_CORE].state=SVC_RUNNING;
-    struct record *flaky=&registry[SVC_FLAKY];
+    struct record *flaky=&registry[SVC_OPTIONAL];
     flaky->state=SVC_RUNNING;
     flaky->attempts=3;
     flaky->ready_since=10;
-    assert(failed(SVC_FLAKY,RESTART_WINDOW_MS+10,42)==0);
+    assert(failed(SVC_OPTIONAL,RESTART_WINDOW_MS+10,42)==0);
     assert(flaky->attempts==0 && flaky->state==SVC_BACKOFF &&
            flaky->retry_at==RESTART_WINDOW_MS+10+RESTART_BASE_MS);
     ticks=flaky->retry_at;
-    assert(start_entry(SVC_FLAKY,ticks)==1);
+    assert(start_entry(SVC_OPTIONAL,ticks)==1);
     assert(flaky->attempts==1 && flaky->ready_since<0);
     assert(flaky->pid>0);
     assert(kill_and_reap(flaky));
     reset();
     owner_pid=100;
     registry[SVC_CORE].state=SVC_RUNNING;
-    flaky=&registry[SVC_FLAKY];
+    flaky=&registry[SVC_OPTIONAL];
     flaky->state=SVC_RUNNING;
     flaky->attempts=3;
     flaky->ready_since=10;
-    assert(failed(SVC_FLAKY,RESTART_WINDOW_MS+9,42)==0);
+    assert(failed(SVC_OPTIONAL,RESTART_WINDOW_MS+9,42)==0);
     assert(flaky->state==SVC_FAILED && flaky->attempts==3);
 }
 
@@ -563,48 +604,48 @@ static void adopted_orphan_reaping(void) {
 static void dependency_graph_and_leaf_first_shutdown(void) {
     reset();
     assert(registry_valid());
-    registry[SVC_CORE].dependency=SVC_FLAKY;
+    registry[SVC_CORE].dependency=SVC_OPTIONAL;
     assert(!registry_valid()); // cycle core -> flaky -> core
     registry[SVC_CORE].dependency=SVC_COUNT;
-    registry[SVC_FLAKY].dependency=SVC_COUNT+1;
+    registry[SVC_OPTIONAL].dependency=SVC_COUNT+1;
     assert(!registry_valid()); // invalid index, not an arbitrary pointer
-    registry[SVC_FLAKY].dependency=SVC_SHELL;
+    registry[SVC_OPTIONAL].dependency=SVC_SHELL;
     assert(registry_valid()); // nested core -> shell -> flaky
-    assert(reaches(SVC_FLAKY,SVC_CORE)==1);
-    assert(reaches(SVC_CORE,SVC_FLAKY)==0);
+    assert(reaches(SVC_OPTIONAL,SVC_CORE)==1);
+    assert(reaches(SVC_CORE,SVC_OPTIONAL)==0);
     owner_pid=100;
     workers[0]=(struct worker){101,0,SVC_SHELL,0,1,1,0,0};
-    workers[1]=(struct worker){102,0,SVC_FLAKY,0,1,1,0,0};
+    workers[1]=(struct worker){102,0,SVC_OPTIONAL,0,1,1,0,0};
     count=2;
     registry[SVC_CORE].state=SVC_RUNNING;
     registry[SVC_SHELL].state=SVC_RUNNING;
     registry[SVC_SHELL].pid=101;
-    registry[SVC_FLAKY].state=SVC_RUNNING;
-    registry[SVC_FLAKY].pid=102;
+    registry[SVC_OPTIONAL].state=SVC_RUNNING;
+    registry[SVC_OPTIONAL].pid=102;
     shell_active=1;
     assert(suspend_dependents(SVC_CORE));
     assert(total_kills==2 && kill_order[0]==102 && kill_order[1]==101);
     assert(shell_active==0 && registry[SVC_SHELL].state==SVC_DOWN &&
-           registry[SVC_FLAKY].state==SVC_DOWN);
+           registry[SVC_OPTIONAL].state==SVC_DOWN);
     assert(workers[0].reaped && workers[1].reaped);
     reset();
-    registry[SVC_FLAKY].dependency=SVC_SHELL;
+    registry[SVC_OPTIONAL].dependency=SVC_SHELL;
     registry[SVC_CORE].state=SVC_RUNNING;
     registry[SVC_SHELL].desired=0;
-    registry[SVC_FLAKY].desired=1;
-    struct svc_request req={SVC_MAGIC,SVC_VERSION,SVC_OP_STOP,SVC_CORE,0};
+    registry[SVC_OPTIONAL].desired=1;
+    struct svc_request req=hostRequest(SVC_OP_STOP,SVC_CORE);
     assert(apply_command(&req,100)==SVC_BAD_DEPENDENCY);
     reset();
-    registry[SVC_FLAKY].dependency=SVC_SHELL;
+    registry[SVC_OPTIONAL].dependency=SVC_SHELL;
     owner_pid=100;
     workers[0]=(struct worker){201,0,SVC_CORE,0,1,1,0,0};
     workers[1]=(struct worker){202,0,SVC_SHELL,0,1,1,0,0};
-    workers[2]=(struct worker){203,0,SVC_FLAKY,0,1,1,0,0};
+    workers[2]=(struct worker){203,0,SVC_OPTIONAL,0,1,1,0,0};
     workers[3]=(struct worker){204,0,99,0,0,0,0,0};
     count=4;
     registry[SVC_CORE].pid=201;
     registry[SVC_SHELL].pid=202;
-    registry[SVC_FLAKY].pid=203;
+    registry[SVC_OPTIONAL].pid=203;
     assert(stop_all());
     assert(total_kills==4 && kill_order[0]==203 && kill_order[1]==202 &&
            kill_order[2]==201 && kill_order[3]==204);
@@ -613,23 +654,21 @@ static void dependency_graph_and_leaf_first_shutdown(void) {
 }
 static void command_authorization_and_dependency(void) {
     reset();
-    struct svc_request request={SVC_MAGIC,SVC_VERSION,SVC_OP_STOP,SVC_CORE,0};
+    struct svc_request request=hostRequest(SVC_OP_STOP,SVC_CORE);
     registry[SVC_CORE].state=SVC_RUNNING;
     registry[SVC_SHELL].pid=999;
-    registry[SVC_FLAKY].desired=1;
+    registry[SVC_OPTIONAL].desired=1;
     assert(apply_command(&request,20)==SVC_BAD_DEPENDENCY);
-    request.operation=SVC_OP_START;
-    request.service=SVC_FLAKY;
+    request=hostRequest(SVC_OP_START,SVC_OPTIONAL);
     registry[SVC_CORE].state=SVC_FAILED;
-    registry[SVC_FLAKY].desired=0;
-    registry[SVC_FLAKY].state=SVC_STOPPED;
+    registry[SVC_OPTIONAL].desired=0;
+    registry[SVC_OPTIONAL].state=SVC_STOPPED;
     assert(apply_command(&request,20)==SVC_BAD_DEPENDENCY);
-    request.service=SVC_COUNT;
-    assert(apply_command(&request,20)==SVC_BAD_REQUEST);
-    request.operation=SVC_OP_STATUS;
+    request=hostRequest(SVC_OP_START,SVC_COUNT);
+    assert(apply_command(&request,20)==SVC_NOT_AVAILABLE);
+    request=hostRequest(SVC_OP_STATUS,SVC_COUNT);
     assert(apply_command(&request,20)==SVC_OK);
-    request.operation=SVC_OP_RESTART;
-    request.service=SVC_SHELL;
+    request=hostRequest(SVC_OP_RESTART,SVC_SHELL);
     assert(apply_command(&request,20)==SVC_BAD_REQUEST);
     request.magic=0;
     assert(apply_command(&request,20)==SVC_BAD_REQUEST);
@@ -638,26 +677,26 @@ static void command_authorization_and_dependency(void) {
     // START or RESTART resets its entire bounded failure budget.
     reset();
     registry[SVC_CORE].state=SVC_RUNNING;
-    registry[SVC_FLAKY].state=SVC_FAILED;
-    registry[SVC_FLAKY].attempts=3;
-    request=(struct svc_request){SVC_MAGIC,SVC_VERSION,SVC_OP_STOP,SVC_FLAKY,0};
+    registry[SVC_OPTIONAL].state=SVC_FAILED;
+    registry[SVC_OPTIONAL].attempts=3;
+    request=hostRequest(SVC_OP_STOP,SVC_OPTIONAL);
     assert(apply_command(&request,500)==SVC_OK &&
-           registry[SVC_FLAKY].state==SVC_STOPPED &&
-           registry[SVC_FLAKY].desired==0);
+           registry[SVC_OPTIONAL].state==SVC_STOPPED &&
+           registry[SVC_OPTIONAL].desired==0);
     request.operation=SVC_OP_START;
     ticks=520;
     assert(apply_command(&request,520)==SVC_OK &&
-           registry[SVC_FLAKY].state==SVC_STARTING &&
-           registry[SVC_FLAKY].desired==1 &&
-           registry[SVC_FLAKY].attempts==1 && registry[SVC_FLAKY].pid>0);
-    long first_pid=registry[SVC_FLAKY].pid;
+           registry[SVC_OPTIONAL].state==SVC_STARTING &&
+           registry[SVC_OPTIONAL].desired==1 &&
+           registry[SVC_OPTIONAL].attempts==1 && registry[SVC_OPTIONAL].pid>0);
+    long first_pid=registry[SVC_OPTIONAL].pid;
     request.operation=SVC_OP_RESTART;
     ticks=540;
     assert(apply_command(&request,540)==SVC_OK &&
-           registry[SVC_FLAKY].state==SVC_STARTING &&
-           registry[SVC_FLAKY].attempts==1 && registry[SVC_FLAKY].pid!=first_pid);
+           registry[SVC_OPTIONAL].state==SVC_STARTING &&
+           registry[SVC_OPTIONAL].attempts==1 && registry[SVC_OPTIONAL].pid!=first_pid);
     assert(from_pid(first_pid)->reaped);
-    assert(kill_and_reap(&registry[SVC_FLAKY]));
+    assert(kill_and_reap(&registry[SVC_OPTIONAL]));
 }
 
 static unsigned starts_of(unsigned kind) {
@@ -676,28 +715,28 @@ static void full_loop_command_lifecycle(void) {
      * which an extra status query would accidentally conceal. */
     for (unsigned operation=SVC_OP_START;operation<=SVC_OP_RESTART;operation+=2) {
         reset();shell_exit_at=1800;
-        add_control(operation,SVC_FLAKY,600);
+        add_control(operation,SVC_OPTIONAL,600);
         assert(runServiceManager()==0);
         const struct control *command=&controls[0];
         assert(command->answered && command->answered_at==600 &&
                command->result==SVC_OK && command->state==SVC_STARTING &&
                command->attempts==1);
-        assert(starts_of(SVC_FLAKY)==6);
+        assert(starts_of(SVC_OPTIONAL)==6);
         unsigned starts_at_command=0;
         for (unsigned i=0;i<count;i++)
-            if (workers[i].kind==SVC_FLAKY && workers[i].start==600) starts_at_command++;
+            if (workers[i].kind==SVC_OPTIONAL && workers[i].start==600) starts_at_command++;
         assert(starts_at_command==1);
         no_leaked_children_or_channels();
     }
     /* Ordinary STOP is persistent intent. Later core recovery must restore
      * the terminal without reviving the deliberately stopped optional child. */
     reset();shell_exit_at=1200;core_crash_at=700;
-    add_control(SVC_OP_STOP,SVC_FLAKY,600);
+    add_control(SVC_OP_STOP,SVC_OPTIONAL,600);
     assert(runServiceManager()==0 && core_crashes==1);
     assert(controls[0].answered && controls[0].state==SVC_STOPPED &&
            controls[0].attempts==0 && controls[0].result==SVC_OK);
     assert(starts_of(SVC_CORE)==2 && starts_of(SVC_SHELL)==2 &&
-           starts_of(SVC_FLAKY)==3);
+           starts_of(SVC_OPTIONAL)==3);
     no_leaked_children_or_channels();
 
     // A dependent whose backoff elapsed while core is still starting cannot
@@ -706,20 +745,20 @@ static void full_loop_command_lifecycle(void) {
     registry[SVC_CORE].state=SVC_STARTING;
     registry[SVC_CORE].pid=101;
     registry[SVC_CORE].ready_deadline=750;
-    registry[SVC_FLAKY].state=SVC_BACKOFF;
-    registry[SVC_FLAKY].retry_at=100;
+    registry[SVC_OPTIONAL].state=SVC_BACKOFF;
+    registry[SVC_OPTIONAL].retry_at=100;
     assert(event_deadline(200)==750);
 }
 static void bounded_control_failures(void) {
     reset();oversized_control=1;
-    add_control(SVC_OP_STATUS,SVC_FLAKY,600);
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,600);
     assert(runServiceManager()==0 && controls[0].answered &&
            controls[0].result==SVC_BAD_REQUEST && starts_of(SVC_SHELL)==1);
     no_leaked_children_or_channels();
     const long failures[]={-11,-32};
     for (unsigned i=0;i<sizeof(failures)/sizeof(failures[0]);i++) {
         reset();response_failure=failures[i];
-        add_control(SVC_OP_STATUS,SVC_FLAKY,600);
+        add_control(SVC_OP_STATUS,SVC_OPTIONAL,600);
         assert(runServiceManager()==0 && starts_of(SVC_CORE)==1 &&
                starts_of(SVC_SHELL)==2 && registry[SVC_SHELL].attempts==2);
         no_leaked_children_or_channels();
@@ -728,7 +767,7 @@ static void bounded_control_failures(void) {
     // closes both channel ends, and leaves the diagnostic shell usable.
     reset();failure_mode=2;
     assert(runServiceManager()==0 && starts_of(SVC_CORE)==1 &&
-           starts_of(SVC_FLAKY)==0 && registry[SVC_FLAKY].attempts==3 &&
+           starts_of(SVC_OPTIONAL)==0 && registry[SVC_OPTIONAL].attempts==3 &&
            starts_of(SVC_SHELL)==1);
     no_leaked_children_or_channels();
 }
@@ -850,9 +889,9 @@ static void shellExitBetweenStatusProbeAndEofShutsDown(void) {
 }
 static void restartAndRecoveryUseTimeAfterRemoteStop(void) {
     reset();
-    struct record *pService=startManagedChildForTest(SVC_FLAKY);
+    struct record *pService=startManagedChildForTest(SVC_OPTIONAL);
     long pOldPid=pService->pid;
-    struct svc_request pRequest={SVC_MAGIC,SVC_VERSION,SVC_OP_RESTART,SVC_FLAKY,0};
+    struct svc_request pRequest=hostRequest(SVC_OP_RESTART,SVC_OPTIONAL);
     gKillDelayMs=800;
     assert(apply_command(&pRequest,ticks)==SVC_OK);
     assert(ticks==900 && from_pid(pOldPid)->reaped && pService->pid!=pOldPid &&
@@ -906,8 +945,8 @@ static void readinessFailureKeepsTheCollectedNaturalStatus(void) {
 int main(void){
     reset();
     registry[SVC_CORE].state=SVC_RUNNING;registry[SVC_CORE].pid=101;
-    registry[SVC_FLAKY].state=SVC_RUNNING;registry[SVC_FLAKY].pid=102;
-    registry[SVC_FLAKY].ready_since=100;
+    registry[SVC_OPTIONAL].state=SVC_RUNNING;registry[SVC_OPTIONAL].pid=102;
+    registry[SVC_OPTIONAL].ready_since=100;
     assert(!can_start(SVC_SHELL,100));
     assert(event_deadline(100)==100+RESTART_WINDOW_MS);
     assert(can_start(SVC_SHELL,100+RESTART_WINDOW_MS));
@@ -921,6 +960,7 @@ int main(void){
     fragmentedManagerOutput();
     registryIdentityAndDiagnostics();
     readinessChannelPolicy();
+    namedControlAndWireValidation();
     puts("Persistent manager fragmented output, registry identity and readiness channel policy passed");
     normal_session();
     failure_injection();

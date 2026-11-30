@@ -12,8 +12,8 @@
  * That boot policy never prevents recovery of an established shell session.
  */
 #define MAX_MS 0x7fffffffffffffffUL
-enum { QUIET_WAKE_MS=60000, READY_TIMEOUT_MS=5000, RESTART_BASE_MS=40, RESTART_WINDOW_MS=5000, MAX_ATTEMPTS=3 };
-enum { stopWaitMs=5000, serviceNameMax=64, legacySpawnPathMax=64 };
+enum { QUIET_WAKE_MS=60000, READY_TIMEOUT_MS=5000, RESTART_BASE_MS=40, RESTART_WINDOW_MS=5000, MAX_ATTEMPTS=SVC_RESTART_MAX };
+enum { stopWaitMs=5000, serviceNameMax=SVC_NAME_MAX, legacySpawnPathMax=64 };
 struct record {
     const char *name, *elf;
     unsigned name_length, elf_length, dependency;
@@ -21,13 +21,13 @@ struct record {
     long pid, fd, ready_deadline, retry_at, last_status, ready_since;
     /* The readiness channel may be released after the authenticated ACK,
      * or kept for lifetime/control. This is service policy, not identity. */
-    unsigned char releaseAfterReady;
+    unsigned char releaseAfterReady, statusKnown;
 };
 
 static struct record registry[SVC_COUNT] = {
-    { "core", "svc_alive", 4, 9, SVC_COUNT, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0 },
-    { "flaky", "svc_flaky", 5, 9, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 1 },
-    { "shell", "shell", 5, 5, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0 }
+    { "core", "svc_alive", 4, 9, SVC_COUNT, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0 },
+    { "flaky", "svc_flaky", 5, 9, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 1, 0 },
+    { "shell", "shell", 5, 5, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0 }
 };
 static long owner_pid;
 static int shell_active, shutdown_requested, fatal_error, online_announced;
@@ -55,14 +55,8 @@ static int validRegistryText(const char *aText, unsigned aLength, unsigned aMax)
 }
 
 static int validServiceName(const struct record *aService) {
-    if (!validRegistryText(aService->name,aService->name_length,serviceNameMax)) return 0;
-    /* Keep diagnostic fields single ASCII tokens, not embedded line breaks
-     * or whitespace. This is an internal registry bound, not a wire ABI. */
-    for (unsigned pIndex=0;pIndex<aService->name_length;pIndex++) {
-        unsigned char pByte=(unsigned char)aService->name[pIndex];
-        if (pByte<33 || pByte>126) return 0;
-    }
-    return 1;
+    return validRegistryText(aService->name,aService->name_length,serviceNameMax) &&
+           svcNameValid(aService->name,aService->name_length);
 }
 
 static int put(const char *value, unsigned count) {
@@ -185,6 +179,7 @@ static int kill_and_reap(struct record *service) {
     long status=waitForChildExit(service->pid);
     if (status<0) return 0;
     service->last_status=status;
+    service->statusKnown=1;
     service->pid=0;
     finish_endpoint(service);
     return 1;
@@ -232,14 +227,22 @@ static int start_entry(unsigned id,long now) {
     return 1;
 }
 
-static int send_response(long fd,unsigned result) {
-    struct svc_response answer={
-        SVC_MAGIC, SVC_VERSION, (unsigned short)result, {0}, {0}, 0
-    };
+static int send_response(long fd,unsigned result,unsigned aReadySlot) {
+    struct svc_response answer={0};
+    answer.magic=SVC_MAGIC;answer.version=SVC_VERSION;
+    answer.result=(unsigned short)result;answer.ready_slot=(unsigned short)aReadySlot;
     for (unsigned i=0;i<SVC_COUNT;i++) {
-        answer.states[i]=registry[i].state;
-        answer.attempts[i]=registry[i].attempts;
+        const struct record *pService=&registry[i];
+        answer.states[i]=pService->state;
+        if (pService->state==SVC_UNAVAILABLE) continue;
+        if (!validServiceName(pService)) return 0;
+        answer.attempts[i]=pService->attempts;
+        answer.name_lengths[i]=(unsigned char)pService->name_length;
+        for (unsigned j=0;j<pService->name_length;j++) answer.names[i][j]=pService->name[j];
+        answer.last_result_valid[i]=pService->statusKnown;
+        if (pService->statusKnown) answer.last_results[i]=pService->last_status;
     }
+    if (!svcResponseValid(&answer)) return 0;
     // A stalled peer must not block the entire supervisor inside SEND.
     // One unanswered reply violates this synchronous control protocol; the
     // caller isolates that session using the normal bounded restart policy.
@@ -252,9 +255,8 @@ static int finish_start(unsigned id, long now) {
     long n=os_call(SYS_IPC_TRY_RECV,service->fd,(long)&received,sizeof(received.data.bytes));
     if (n==-11) return 0;
     if (n!=sizeof(received.data.request) || !valid_peer(&received.peer,service->pid) ||
-        received.data.request.magic!=SVC_MAGIC || received.data.request.version!=SVC_VERSION ||
-        received.data.request.operation!=SVC_OP_READY || received.data.request.service!=id ||
-        received.data.request.reserved!=0) return -1;
+        !svcRequestValid(&received.data.request) ||
+        received.data.request.operation!=SVC_OP_READY) return -1;
     service->state=SVC_RUNNING;
     service->ready_since=now;
     service->ready_once=1;
@@ -267,7 +269,7 @@ static int finish_start(unsigned id, long now) {
         if (!put(line,sizeof(line)-1)) return -1;
         shell_active=1;
     } else if (!manager_event("READY",id)) return -1;
-    if (!send_response(service->fd,SVC_OK)) return -1;
+    if (!send_response(service->fd,SVC_OK,id)) return -1;
     // Some services retain a lifetime/control channel after READY; others
     // need only the authenticated handshake. The per-entry policy decides.
     if (service->releaseAfterReady) finish_endpoint(service);
@@ -305,6 +307,7 @@ static int failed(unsigned id,long now,long status) {
     service->pid=0;
     finish_endpoint(service);
     service->last_status=status;
+    service->statusKnown=1;
     if (id==SVC_SHELL) shell_active=0;
     if (service->state==SVC_RUNNING && service->ready_since>=0 &&
         now-service->ready_since>=RESTART_WINDOW_MS) {
@@ -331,26 +334,34 @@ static int failed(unsigned id,long now,long status) {
 }
 
 static int apply_command(const struct svc_request *req,long now) {
-    if (req->reserved || req->magic!=SVC_MAGIC || req->version!=SVC_VERSION)
-        return SVC_BAD_REQUEST;
+    if (!svcRequestValid(req)) return SVC_BAD_REQUEST;
     if (req->operation==SVC_OP_STATUS) return SVC_OK;
-    if (req->operation<SVC_OP_START || req->operation>SVC_OP_RESTART ||
-        req->service>=SVC_SHELL) return SVC_BAD_REQUEST;
-    struct record *service=&registry[req->service];
+    if (req->operation<SVC_OP_START || req->operation>SVC_OP_RESTART)
+        return SVC_BAD_REQUEST;
+    unsigned pSlot=SVC_COUNT;
+    for (unsigned i=0;i<SVC_COUNT;i++) {
+        if (registry[i].state!=SVC_UNAVAILABLE &&
+            svcNameEqual(req->name,req->name_length,registry[i].name,registry[i].name_length)) {
+            pSlot=i;break;
+        }
+    }
+    if (pSlot==SVC_COUNT) return SVC_NOT_AVAILABLE;
+    if (pSlot==SVC_SHELL) return SVC_BAD_REQUEST;
+    struct record *service=&registry[pSlot];
     if (req->operation==SVC_OP_START) {
         if (service->desired && service->state!=SVC_FAILED &&
             service->state!=SVC_STOPPED) return SVC_ALREADY_RUNNING;
-        if (!has_dependency(req->service)) return SVC_BAD_DEPENDENCY;
+        if (!has_dependency(pSlot)) return SVC_BAD_DEPENDENCY;
         service->desired=1;service->attempts=0;service->ready_since=-1;service->retry_at=now;
         service->state=SVC_DOWN;
     } else {
         // Never kill the authenticated caller's prerequisite before it
         // receives a reply; enforce this rule transitively for any DAG.
         for (unsigned id=0;id<SVC_COUNT;id++)
-            if (id!=req->service && reaches(id,req->service)>0 &&
+            if (id!=pSlot && reaches(id,pSlot)>0 &&
                 (registry[id].desired || registry[id].pid>0))
                 return SVC_BAD_DEPENDENCY;
-        if (req->operation==SVC_OP_RESTART && !has_dependency(req->service))
+        if (req->operation==SVC_OP_RESTART && !has_dependency(pSlot))
             return SVC_BAD_DEPENDENCY;
         long pStoppedPid=service->pid;
         if (!kill_and_reap(service)) return SVC_INTERNAL_ERROR;
@@ -363,7 +374,7 @@ static int apply_command(const struct svc_request *req,long now) {
     }
     // An acknowledged START/RESTART means a real child has been created.
     // READY is deliberately separate and is reported by subsequent STATUS.
-    if (service->desired && start_entry(req->service,now)!=1)
+    if (service->desired && start_entry(pSlot,now)!=1)
         return SVC_INTERNAL_ERROR;
     return SVC_OK;
 }
@@ -373,6 +384,7 @@ static void finishShellExit(void) {
     pShell->pid=0;
     finish_endpoint(pShell);
     pShell->last_status=0;
+    pShell->statusKnown=1;
     pShell->state=SVC_STOPPED;
     shell_active=0;
     shutdown_requested=1;
@@ -408,16 +420,16 @@ static int check_control(long now) {
     if (!valid_peer(&packet.peer,shell->pid)) return 0;
     unsigned code=n==sizeof(packet.data.request)?
         apply_command(&packet.data.request,now):SVC_BAD_REQUEST;
-    return send_response(shell->fd,code)?0:recover_shell(now);
+    return send_response(shell->fd,code,SVC_NO_SLOT)?0:recover_shell(now);
 }
 
 static int can_start(unsigned id,long now) {
     if (!has_dependency(id)) return 0;
     return id!=SVC_SHELL || online_announced ||
-        !registry[SVC_FLAKY].desired || registry[SVC_FLAKY].state==SVC_FAILED ||
-        reaches(SVC_FLAKY,SVC_SHELL)>0 ||
-        (registry[SVC_FLAKY].state==SVC_RUNNING &&
-         now-registry[SVC_FLAKY].ready_since>=RESTART_WINDOW_MS);
+        !registry[SVC_OPTIONAL].desired || registry[SVC_OPTIONAL].state==SVC_FAILED ||
+        reaches(SVC_OPTIONAL,SVC_SHELL)>0 ||
+        (registry[SVC_OPTIONAL].state==SVC_RUNNING &&
+         now-registry[SVC_OPTIONAL].ready_since>=RESTART_WINDOW_MS);
 }
 
 static int advance_registry(long now) {
@@ -473,9 +485,9 @@ static int advance_registry(long now) {
 static long event_deadline(long now) {
     long next=deadline(now,QUIET_WAKE_MS);
     if (next<0) return -1;
-    if (!online_announced && registry[SVC_FLAKY].state==SVC_RUNNING &&
+    if (!online_announced && registry[SVC_OPTIONAL].state==SVC_RUNNING &&
         registry[SVC_SHELL].desired && has_dependency(SVC_SHELL)) {
-        long probation=deadline(registry[SVC_FLAKY].ready_since,RESTART_WINDOW_MS);
+        long probation=deadline(registry[SVC_OPTIONAL].ready_since,RESTART_WINDOW_MS);
         if (probation<0) return -1;
         if (probation>now && probation<next) next=probation;
     }

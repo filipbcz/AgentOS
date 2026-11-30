@@ -14,7 +14,7 @@ static long mockCall(long aOp, long aFirst, long aSecond, long aThird);
  * manager protocol is exercised separately by service-manager integration
  * tests and real QEMU guest boots. */
 int manager_connect(void) { return 1; }
-int manager_command(unsigned op, unsigned service) {
+int manager_command(unsigned op, const char *service) {
     (void)op;(void)service;
     return 1;
 }
