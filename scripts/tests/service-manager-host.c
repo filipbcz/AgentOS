@@ -39,7 +39,7 @@ struct control {
 };
 static struct control controls[8];
 static unsigned control_count;
-static long shell_exit_at, response_failure;
+static long shell_exit_at, response_failure, gOptionalExitStatus;
 static int oversized_control;
 /* A remote SYS_KILL accepts a stop request before its owner CPU publishes
  * the zombie. These controls model that interleaving separately from reap. */
@@ -61,6 +61,7 @@ static void reset(void) {
     spoof_control=spoof_control_sent=shell_disconnect=0;
     core_crash_at=0;core_crashes=0;
     control_count=0;response_failure=0;oversized_control=0;shell_exit_at=1000;
+    gOptionalExitStatus=42;
     gKillDelayMs=gWaitChildError=0;gWaitNaturalStatus=-1;
     gChildWaitCalls=gPendingKillProbes=0;gShellExitOnProbe=0;
     memset(gKillAcknowledgeAt,0,sizeof(gKillAcknowledgeAt));
@@ -68,13 +69,13 @@ static void reset(void) {
     owner_pid=0;shell_active=shutdown_requested=fatal_error=online_announced=0;
     registry[SVC_CORE]=(struct record){
         "core","svc_alive",4,9,SVC_COUNT,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1,0,0};
+        0,-1,0,0,0,-1,0,0,serviceResident};
     registry[SVC_OPTIONAL]=(struct record){
         "flaky","svc_flaky",5,9,SVC_CORE,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1,1,0};
+        0,-1,0,0,0,-1,1,0,serviceResident};
     registry[SVC_SHELL]=(struct record){
         "shell","shell",5,5,SVC_CORE,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1,0,0};
+        0,-1,0,0,0,-1,0,0,serviceResident};
 }
 static struct worker *from_pid(long pid) {
     for(unsigned i=0;i<count;i++) if(workers[i].pid==pid) return &workers[i];
@@ -246,7 +247,7 @@ static long mock_call(long op,long a,long b,long c) {
                 return 73;
             }
             if(w->kind==SVC_OPTIONAL && w->ack && ticks>=w->start+100) {
-                w->reaped=1;total_exits++;return 42;
+                w->reaped=1;total_exits++;return gOptionalExitStatus;
             }
             if(w->kind==SVC_SHELL && w->ack && ticks>=shell_exit_at) {
                 w->reaped=1;total_exits++;return 0;
@@ -942,6 +943,142 @@ static void readinessFailureKeepsTheCollectedNaturalStatus(void) {
         }
     }
 }
+/* Configure a generic one-shot policy in the actual registry, not in the
+ * production boot configuration. All transitions below use the manager's
+ * real native command, READY, wait, endpoint and dependency paths. */
+static struct record *prepareOneshot(void) {
+    struct record *pService=&registry[SVC_OPTIONAL];
+    pService->name="maintenance";pService->name_length=11;
+    pService->mode=serviceOneshot;pService->limit=1;
+    pService->desired=0;pService->state=SVC_STOPPED;
+    assert(registry_valid());
+    return pService;
+}
+
+static struct record *startOneshot(void) {
+    struct record *pService=prepareOneshot();
+    owner_pid=100;ticks=100;
+    registry[SVC_CORE].state=SVC_RUNNING;
+    /* These direct lifecycle tests exercise apply_command after the command
+     * has been authenticated; the full loop below also exercises IPC. */
+    shell_active=1;online_announced=1;
+    registry[SVC_SHELL].state=SVC_RUNNING;
+    struct svc_request pRequest=hostRequest(SVC_OP_START,SVC_OPTIONAL);
+    assert(apply_command(&pRequest,ticks)==SVC_OK && pService->pid>0 &&
+           pService->state==SVC_STARTING && pService->attempts==1 &&
+           !pService->statusKnown);
+    return pService;
+}
+
+static void oneshotCommandAndExitLifecycle(void) {
+    /* Real full manager loop: no optional autostart, two explicitly
+     * requested executions, each READY/ACK and independently collected. */
+    reset();prepareOneshot();gOptionalExitStatus=0;shell_exit_at=1400;
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,200);
+    add_control(SVC_OP_START,SVC_OPTIONAL,300);
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,350);
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,450);
+    add_control(SVC_OP_START,SVC_OPTIONAL,600);
+    add_control(SVC_OP_STATUS,SVC_OPTIONAL,750);
+    assert(runServiceManager()==0);
+    const unsigned pStates[]={SVC_STOPPED,SVC_STARTING,SVC_RUNNING,
+                             SVC_COMPLETED,SVC_STARTING,SVC_COMPLETED};
+    for(unsigned i=0;i<sizeof(pStates)/sizeof(pStates[0]);i++)
+        assert(controls[i].answered && controls[i].result==SVC_OK &&
+               controls[i].state==pStates[i] && controls[i].attempts==(i?1:0));
+    assert(starts_of(SVC_CORE)==1 && starts_of(SVC_SHELL)==1 &&
+           starts_of(SVC_OPTIONAL)==2 && registry[SVC_OPTIONAL].statusKnown &&
+           registry[SVC_OPTIONAL].last_status==0);
+    long pFirst=0,pSecond=0;
+    for(unsigned i=0;i<count;i++) if(workers[i].kind==SVC_OPTIONAL) {
+        assert(workers[i].ack && workers[i].reaped);
+        if(workers[i].start==300)pFirst=workers[i].pid;
+        if(workers[i].start==600)pSecond=workers[i].pid;
+    }
+    assert(pFirst>0 && pSecond>0 && pFirst!=pSecond);
+    no_leaked_children_or_channels();
+
+    /* A real zero before READY is failure. Nonzero or a fault after READY
+     * is terminal too, including an invocation beyond the stable window. */
+    const long pStatuses[]={0,42,270};
+    for(unsigned i=0;i<sizeof(pStatuses)/sizeof(pStatuses[0]);i++) {
+        reset();struct record *pService=startOneshot();
+        long pPid=pService->pid,pFd=pService->fd;
+        if(i) {
+            ticks=120;
+            assert(finish_start(SVC_OPTIONAL,ticks)==1 && from_pid(pPid)->ack);
+            ticks=120+RESTART_WINDOW_MS;
+        }
+        gNaturalStatus[from_pid(pPid)-workers]=pStatuses[i];
+        assert(advance_registry(ticks)==0 && from_pid(pPid)->reaped);
+        assert(pService->state==SVC_FAILED && !pService->desired &&
+               pService->attempts==1 && pService->statusKnown &&
+               pService->last_status==pStatuses[i] && !pService->pid &&
+               pService->fd==-1 && !openfds[pFd]);
+        ticks+=RESTART_WINDOW_MS;
+        assert(advance_registry(ticks)==0 && count==1);
+    }
+
+    /* Successful prior run is not evidence for the next invocation.
+     * Explicit restart must create a distinct child and STOP collects it. */
+    reset();struct record *pService=startOneshot();
+    long pFirstPid=pService->pid;
+    ticks=120;assert(finish_start(SVC_OPTIONAL,ticks)==1);
+    gNaturalStatus[from_pid(pFirstPid)-workers]=0;
+    assert(advance_registry(ticks)==0 && pService->state==SVC_COMPLETED &&
+           pService->statusKnown && pService->last_status==0 && !pService->desired);
+    struct svc_request pRequest=hostRequest(SVC_OP_RESTART,SVC_OPTIONAL);
+    ticks=140;assert(apply_command(&pRequest,ticks)==SVC_OK &&
+        pService->state==SVC_STARTING && pService->pid!=pFirstPid && !pService->statusKnown);
+    pRequest=hostRequest(SVC_OP_STOP,SVC_OPTIONAL);
+    assert(apply_command(&pRequest,ticks)==SVC_OK && pService->state==SVC_STOPPED &&
+           !pService->desired && pService->statusKnown && pService->last_status==137);
+    ticks+=RESTART_WINDOW_MS;assert(advance_registry(ticks)==0 && count==2);
+    no_leaked_children_or_channels();
+}
+
+static void oneshotReadinessAndDependencyFailures(void) {
+    /* No automatic retry after a start failure. No successful result from
+     * a zero that raced a readiness timeout or prerequisite cancellation. */
+    reset();struct record *pService=prepareOneshot();
+    owner_pid=100;ticks=100;
+    registry[SVC_CORE].state=SVC_RUNNING;
+    registry[SVC_SHELL].state=SVC_RUNNING;shell_active=online_announced=1;
+    failure_mode=2;
+    struct svc_request pRequest=hostRequest(SVC_OP_START,SVC_OPTIONAL);
+    assert(apply_command(&pRequest,ticks)==SVC_INTERNAL_ERROR &&
+           pService->state==SVC_FAILED && !pService->desired &&
+           pService->attempts==1 && pService->statusKnown && pService->last_status==-12);
+    ticks+=RESTART_WINDOW_MS;assert(advance_registry(ticks)==0 && !count);
+    no_leaked_children_or_channels();
+
+    reset();pService=startOneshot();never_ready=1;
+    ticks=pService->ready_deadline;gKillDelayMs=25;gWaitNaturalStatus=0;
+    assert(advance_registry(ticks)==0 && pService->state==SVC_FAILED &&
+           !pService->desired && pService->statusKnown && pService->last_status==0 &&
+           !pService->pid && pService->fd==-1);
+    ticks+=RESTART_WINDOW_MS;assert(advance_registry(ticks)==0 && count==1);
+    no_leaked_children_or_channels();
+
+    reset();pService=startOneshot();ticks=120;
+    assert(finish_start(SVC_OPTIONAL,ticks)==1);
+    gKillDelayMs=25;gWaitNaturalStatus=0;
+    assert(suspend_dependents(SVC_CORE) && pService->state==SVC_FAILED &&
+           !pService->desired && pService->attempts==1 && pService->statusKnown &&
+           pService->last_status==0 && !pService->pid && pService->fd==-1);
+    ticks+=RESTART_WINDOW_MS;assert(advance_registry(ticks)==0 && count==1);
+    no_leaked_children_or_channels();
+
+    reset();pService=prepareOneshot();pService->limit=2;assert(!registry_valid());
+    pService->limit=1;pService->mode=2;assert(!registry_valid());
+    pService->mode=serviceOneshot;
+    registry[SVC_SHELL].dependency=SVC_OPTIONAL;assert(!registry_valid());
+    registry[SVC_SHELL].dependency=SVC_CORE;
+    pService->state=SVC_DOWN;pService->desired=1;
+    registry[SVC_CORE].state=SVC_RUNNING;
+    assert(!can_start(SVC_OPTIONAL,100) && can_start(SVC_SHELL,100));
+}
+
 int main(void){
     reset();
     registry[SVC_CORE].state=SVC_RUNNING;registry[SVC_CORE].pid=101;
@@ -970,6 +1107,9 @@ int main(void){
     command_authorization_and_dependency();
     full_loop_command_lifecycle();
     bounded_control_failures();
+    oneshotCommandAndExitLifecycle();
+    oneshotReadinessAndDependencyFailures();
+    puts("One-shot lifecycle: authenticated activation, real completion, no automatic retry, cancellation and cleanup passed");
     puts("Persistent manager lifecycle, asynchronous stops, exit races, bounded IPC, restart budget and shutdown passed");
     return 0;
 }

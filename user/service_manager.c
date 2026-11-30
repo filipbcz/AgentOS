@@ -1,5 +1,6 @@
 #include "abi.h"
 #include "service_protocol.h"
+#include "service_config.h"
 #include "write_all.h"
 
 /* The original BSP PID 1 continues here after its one-time boot handoff.
@@ -21,13 +22,13 @@ struct record {
     long pid, fd, ready_deadline, retry_at, last_status, ready_since;
     /* The readiness channel may be released after the authenticated ACK,
      * or kept for lifetime/control. This is service policy, not identity. */
-    unsigned char releaseAfterReady, statusKnown;
+    unsigned char releaseAfterReady, statusKnown, mode;
 };
 
 static struct record registry[SVC_COUNT] = {
-    { "core", "svc_alive", 4, 9, SVC_COUNT, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0 },
-    { "flaky", "svc_flaky", 5, 9, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 1, 0 },
-    { "shell", "shell", 5, 5, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0 }
+    { "core", "svc_alive", 4, 9, SVC_COUNT, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0, serviceResident },
+    { "flaky", "svc_flaky", 5, 9, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 1, 0, serviceResident },
+    { "shell", "shell", 5, 5, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0, 0, serviceResident }
 };
 static long owner_pid;
 static int shell_active, shutdown_requested, fatal_error, online_announced;
@@ -127,7 +128,10 @@ static int registry_valid(void) {
         if (s->dependency>SVC_COUNT || reaches(id,id)!=0 || !s->limit ||
             s->limit>MAX_ATTEMPTS || !validServiceName(s) ||
             !validRegistryText(s->elf,s->elf_length,legacySpawnPathMax) ||
-            s->releaseAfterReady>1 || (id==SVC_SHELL && s->releaseAfterReady)) return 0;
+            s->releaseAfterReady>1 || (id==SVC_SHELL && s->releaseAfterReady) ||
+            s->mode>serviceOneshot ||
+            (s->mode==serviceOneshot && (id!=SVC_OPTIONAL || s->limit!=1)) ||
+            (s->dependency<SVC_COUNT && registry[s->dependency].mode==serviceOneshot)) return 0;
         for (unsigned prev=0;prev<id;prev++)
             if (s->name_length==registry[prev].name_length) {
                 unsigned i=0;
@@ -201,6 +205,14 @@ static int start_entry(unsigned id,long now) {
         return 0;
     }
     service->attempts++;
+    if (service->mode==serviceOneshot) {
+        /* Results belong to this invocation, not a previous execution.
+         * A stop followed by an explicit restart collects the old child
+         * before reaching this point. No new success exists yet. */
+        service->statusKnown=0;
+        service->last_status=0;
+        service->ready_once=0;
+    }
     unsigned long pair=0;
     long result=os_call(SYS_IPC_PAIR,(long)&pair,0,0);
     if (result!=0) return failed(id,now,result);
@@ -287,8 +299,16 @@ static int suspend_dependents(unsigned dependency) {
         if (!suspend_dependents(id)) return 0;
         if (service->pid<=0) continue;
         if (!kill_and_reap(service)) return 0;
-        service->state=service->desired?SVC_DOWN:SVC_STOPPED;
-        service->attempts=0;
+        if (service->mode==serviceOneshot) {
+            /* Losing a prerequisite interrupts an explicit invocation.
+             * Even if the child exits with zero during cancellation, do not
+             * claim an uninterrupted completion or rerun it on recovery. */
+            service->state=SVC_FAILED;
+            service->desired=0;
+        } else {
+            service->state=service->desired?SVC_DOWN:SVC_STOPPED;
+            service->attempts=0;
+        }
         service->ready_since=-1;
         service->retry_at=0;
         service->ready_once=0;
@@ -309,6 +329,16 @@ static int failed(unsigned id,long now,long status) {
     service->last_status=status;
     service->statusKnown=1;
     if (id==SVC_SHELL) shell_active=0;
+    if (service->mode==serviceOneshot) {
+        /* Includes startup failures and invalid or missing READY. A zero
+         * collected during failed readiness is not a successful run. */
+        service->state=service->desired?SVC_FAILED:SVC_STOPPED;
+        service->desired=0;
+        service->retry_at=0;
+        service->ready_since=-1;
+        service->ready_once=0;
+        return 0;
+    }
     if (service->state==SVC_RUNNING && service->ready_since>=0 &&
         now-service->ready_since>=RESTART_WINDOW_MS) {
         service->ready_since=now;
@@ -424,12 +454,30 @@ static int check_control(long now) {
 }
 
 static int can_start(unsigned id,long now) {
-    if (!has_dependency(id)) return 0;
+    /* An explicit command starts a one-shot directly; the automatic
+     * event-loop start/retry path never starts one, even after recovery. */
+    if (registry[id].mode==serviceOneshot || !has_dependency(id)) return 0;
     return id!=SVC_SHELL || online_announced ||
+        registry[SVC_OPTIONAL].mode==serviceOneshot ||
         !registry[SVC_OPTIONAL].desired || registry[SVC_OPTIONAL].state==SVC_FAILED ||
         reaches(SVC_OPTIONAL,SVC_SHELL)>0 ||
         (registry[SVC_OPTIONAL].state==SVC_RUNNING &&
          now-registry[SVC_OPTIONAL].ready_since>=RESTART_WINDOW_MS);
+}
+
+/* Called only after the kernel has actually collected a normal exit.
+ * READY/ACK alone, spawn success and a zero during forced stop do not
+ * reach this path. The wire result is explicitly valid, not a default 0. */
+static void completeOneshot(struct record *aService) {
+    aService->pid=0;
+    finish_endpoint(aService);
+    aService->last_status=0;
+    aService->statusKnown=1;
+    aService->state=SVC_COMPLETED;
+    aService->desired=0;
+    aService->retry_at=0;
+    aService->ready_since=-1;
+    aService->ready_once=0;
 }
 
 static int advance_registry(long now) {
@@ -445,7 +493,10 @@ static int advance_registry(long now) {
                     finishShellExit();
                     return 0;
                 }
-                if (failed(id,now,status)!=0) return -1;
+                if (service->mode==serviceOneshot && service->desired &&
+                    service->state==SVC_RUNNING && service->ready_once && status==0)
+                    completeOneshot(service);
+                else if (failed(id,now,status)!=0) return -1;
                 continue;
             }
             if (status!=-11) return -1;
@@ -485,7 +536,8 @@ static int advance_registry(long now) {
 static long event_deadline(long now) {
     long next=deadline(now,QUIET_WAKE_MS);
     if (next<0) return -1;
-    if (!online_announced && registry[SVC_OPTIONAL].state==SVC_RUNNING &&
+    if (!online_announced && registry[SVC_OPTIONAL].mode==serviceResident &&
+        registry[SVC_OPTIONAL].state==SVC_RUNNING &&
         registry[SVC_SHELL].desired && has_dependency(SVC_SHELL)) {
         long probation=deadline(registry[SVC_OPTIONAL].ready_since,RESTART_WINDOW_MS);
         if (probation<0) return -1;
