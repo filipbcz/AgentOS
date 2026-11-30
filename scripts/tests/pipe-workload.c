@@ -1,4 +1,4 @@
-/* Separate runtime pipe test; the shell's three stdio descriptors stay intact. */
+/* Separate runtime pipe test; existing stdio descriptors stay intact. */
 #include "../../user/abi.h"
 
 enum { pipeReadFd=10, pipeWriteFd=11, duplicateFd=12, largeRead=1317, smallRead=317 };
@@ -10,22 +10,30 @@ static int closeFd(int *fd) {
     *fd=-1;
     return ok;
 }
-static int privateSlot(int fd) { return fd>=3 && fd<pipeReadFd; }
+/* A managed service deliberately closes its terminal input before spawn.
+ * dup2(fd,fd) probes the existing handle without reading or replacing it.
+ * Allocation may legally reuse fd0 only when it was originally vacant.
+ * Preserve occupied stdio and the three explicitly reserved high slots. */
+static int privateSlot(int fd,long aInput) {
+    return (fd==0 && aInput==-9) || (fd>=3 && fd<pipeReadFd);
+}
 
 int run_pipe_transfer(long deadline) {
     int ends[2]={-1,-1},rd=-1,wr=-1,file=-1,duplicate=-1;
     unsigned char buffer[largeRead];
     long child=0,total=0,direct=0,dupReads=0,writes=0,shortWrites=0;
     int rc=1;
+    long pInput=os_call(SYS_DUP2,0,0,0);
+    if (pInput!=0 && pInput!=-9) goto done;
     if (open_ro("/missing",8)!=-2 || open_ro("/data",5)!=-21 ||
         open_ro("/stage/..",9)!=-20 || os_call(SYS_PIPE,(long)source,0,0)!=-14) goto done;
     rc=2;
-    if (os_call(SYS_PIPE,(long)ends,0,0) || !privateSlot(ends[0]) ||
-        !privateSlot(ends[1]) || !closeFd(&ends[0]) ||
+    if (os_call(SYS_PIPE,(long)ends,0,0) || !privateSlot(ends[0],pInput) ||
+        !privateSlot(ends[1],pInput) || ends[0]==ends[1] || !closeFd(&ends[0]) ||
         os_call(SYS_WRITE,ends[1],(long)source,1)!=-32 || !closeFd(&ends[1])) goto done;
     rc=3;
-    if (os_call(SYS_PIPE,(long)ends,0,0) || !privateSlot(ends[0]) ||
-        !privateSlot(ends[1]) || ends[0]==ends[1]) goto done;
+    if (os_call(SYS_PIPE,(long)ends,0,0) || !privateSlot(ends[0],pInput) ||
+        !privateSlot(ends[1],pInput) || ends[0]==ends[1]) goto done;
     if (os_call(SYS_DUP2,ends[0],pipeReadFd,0)!=pipeReadFd) goto done;
     rd=pipeReadFd;
     if (os_call(SYS_DUP2,ends[1],pipeWriteFd,0)!=pipeWriteFd) goto done;
@@ -37,7 +45,7 @@ int run_pipe_transfer(long deadline) {
     if (child<=0 || !closeFd(&rd) || os_call(SYS_YIELD,0,0,0)!=0) goto done;
     rc=6;
     file=(int)open_ro(source,sizeof(source)-1);
-    if (!privateSlot(file) || os_call(SYS_DUP2,file,duplicateFd,0)!=duplicateFd) goto done;
+    if (!privateSlot(file,pInput) || os_call(SYS_DUP2,file,duplicateFd,0)!=duplicateFd) goto done;
     duplicate=duplicateFd;
     if (os_call(SYS_READ,file,(long)source,1)!=-14) goto done;
     for (;;) {
@@ -64,7 +72,8 @@ int run_pipe_transfer(long deadline) {
     int closed=file;
     if (!closeFd(&file) || !closeFd(&duplicate) || !closeFd(&wr) ||
         total!=8193 || !direct || !dupReads || !shortWrites ||
-        os_call(SYS_READ,closed,(long)buffer,1)!=-9) goto done;
+        os_call(SYS_READ,closed,(long)buffer,1)!=-9 ||
+        os_call(SYS_DUP2,0,0,0)!=pInput) goto done;
     rc=10;
     long status=os_call(SYS_WAIT_CHILD_UNTIL,child,deadline,0);
     if (status<0) goto done;

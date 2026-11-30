@@ -162,6 +162,11 @@ printf 'Testing standalone managed test client, manifest and bounded direct-chil
     "$pRoot/scripts/tests/test-service-host.c" -o "$pOut/test-service-tests"
 "$pOut/test-service-tests" "$pRoot/scripts/tests/test-service.conf"
 
+printf 'Testing standalone pipe client descriptor ownership with %s\n' "$pCc"
+"$pCc" -std=c11 -O2 -Wall -Wextra -Werror -fno-stack-protector \
+    "$pRoot/scripts/tests/pipe-workload-host.c" -o "$pOut/pipe-workload-tests"
+"$pOut/pipe-workload-tests"
+
 printf 'Testing actual SVC2 client registry rendering, peer and wire validation with %s\n' "$pCc"
 "$pCc" -std=c11 -O2 -Wall -Wextra -Werror -fno-stack-protector \
     "$pRoot/scripts/tests/service-client-host.c" -o "$pOut/service-client-tests"
