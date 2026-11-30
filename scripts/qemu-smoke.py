@@ -457,6 +457,8 @@ def boot(args):
     commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"],
                                      cwd=root, text=True).strip()
     image = evidence.verify_build(root, commit)
+    if image.get("boot_process_contract")!="pid1-direct-v3":
+        raise RuntimeError("Missing direct PID1 build contract")
     image_path = "build/agentos.efi"
     image_sha = image["artifacts"]["agentos.efi"]
     supervisor_image = getattr(args, "supervisor_image", None)
@@ -725,7 +727,7 @@ def boot(args):
     if len(apics) != args.cpus or len(set(apics)) != args.cpus:
         raise RuntimeError(f"Missing per-CPU APIC timer evidence: {apics}")
     boot_roots=processes.verify(text, apics, ipc_staged=True, allow_ipc_workload=supervisor_image=="test" or managed_test=="test",
-                                pid1_start_v2=True, require_shutdown=args.session)
+                                pid1_direct_v3=True, require_shutdown=args.session)
     if supervisor_image!="test" and not smp_soak and managed_test!="test":
         supervisor.verify_absent(text)
     # The test image must pass the full authenticated runtime session below.
@@ -751,7 +753,7 @@ def boot(args):
                                                      else session.current_service_cli(supervisor_image)),
                                         aManagedTest=managed_test,aManagedAdoption=managed_test=="test",
                                         aManagedOomLayout=managed_oom_layout,
-                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True)
+                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True,aDirectPid1=True)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":
@@ -794,7 +796,7 @@ def boot(args):
         "interactive_com1_manager_session": args.session,
         "ps2_keyboard_session": args.session,
         "runtime_session": session_result,
-        "boot_process_contract": "pid1-start-v2",
+        "boot_process_contract": "pid1-direct-v3",
         "boot_roots": boot_roots,
         "migration_contract": "managed-v1" if managed_test=="test" else "foreground-v1",
         "migration": migration_result,
@@ -819,7 +821,7 @@ def boot(args):
                         else basic.verify_image(root,after,commit,contract=basic_archive))
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
-        progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-start-v2",
+        progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-direct-v3",
                                        physical_oom_dir=destination,source_commit=commit)
         if progress["boot_roots"]!=boot_roots:
             raise RuntimeError("Basic SMP boot root replay differs")

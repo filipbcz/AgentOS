@@ -659,6 +659,14 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
     path=root/"build/supervisor-staging"/f"pair-cpu{cpus}{clock_suffix}.json"
     path.unlink(missing_ok=True)
     identity=verify_identity(root,contract=contract)
+    # The independently authenticated build receipt selects the process
+    # lifecycle contract, not the presence of a marker in a UART capture.
+    build=json.loads((root/"build/build-provenance.json").read_text())
+    boot_contract=build.get("boot_process_contract",
+        "pid1-start-v2" if contract in PID1_CONTRACTS else "root-orphan-v1")
+    require(boot_contract==("root-orphan-v1" if contract not in PID1_CONTRACTS else "pid1-start-v2") or
+            (boot_contract=="pid1-direct-v3" and contract==SYSTEM_IDENTITY),
+            "Invalid build boot-process contract")
     oom_layout=identity["oom_layout"] if guest_oom else None
     session=load(root,"verify-stage3-session.py")
     processes=load(root,"verify-processes.py")
@@ -695,8 +703,9 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
         text=log.decode("ascii",errors="replace")
         try:
             boot_roots=processes.verify(text,session.bootCpuRoster(log,cpus),ipc_staged=True,
-                                        allow_ipc_workload=variant=="test",root_orphan_v1=contract not in PID1_CONTRACTS,pid1_start_v2=contract in PID1_CONTRACTS,
-                                        require_shutdown=True)
+                                        allow_ipc_workload=variant=="test",root_orphan_v1=contract not in PID1_CONTRACTS,
+                                        pid1_start_v2=boot_contract=="pid1-start-v2",
+                                        pid1_direct_v3=boot_contract=="pid1-direct-v3",require_shutdown=True)
             if contract in PID1_CONTRACTS:
                 orphans.verify_absent(text)
             else:
@@ -705,12 +714,12 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
                            optional_manual=contract in OPTIONAL_CONTRACTS)
         except (processes.VerificationError,orphans.VerificationError,manager.VerificationError) as error:
             raise VerificationError("Invalid boot root/orphan evidence: "+str(error)) from error
-        require(receipt.get("boot_process_contract")==("pid1-start-v2" if contract in PID1_CONTRACTS else "root-orphan-v1") and
+        require(receipt.get("boot_process_contract")==boot_contract and
                 receipt.get("boot_roots")==boot_roots,"Missing explicitly verified boot root/orphan contract: "+variant)
         selected_cli=(session.SERVICE_CLI_STAGED if variant=="test" else session.SERVICE_CLI_ABSENT) if contract in OPTIONAL_CONTRACTS else service_cli
         result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,aAdoptionContract=adoption_contract,aServiceCli=selected_cli,
                               aStagedRuntimeFixtures=contract in RUNTIME_FIXTURE_CONTRACTS,
-                              aSystemIdentity=contract==SYSTEM_IDENTITY)
+                              aSystemIdentity=contract==SYSTEM_IDENTITY,aDirectPid1=boot_contract=="pid1-direct-v3")
         require(receipt.get("migration_contract")=="foreground-v1" and receipt.get("migration")==result["runtime_migration"],
                 "Missing explicitly verified migration contract: "+variant)
         require(receipt.get("fault_contract")=="staged-v1" and receipt.get("fault")==result["runtime_fault"],

@@ -22,7 +22,7 @@
 #define SYS_CHILD_AFTER      0x10013
 #define SYS_FORK             0x10014
 #define SYS_IPC_TRY_RECV     0x10015
-#define SYS_BOOT_PAUSE       0x10016
+/* 0x10016 is retired (historical boot pause); do not reuse. */
 #define SYS_WAIT_EVENTS_UNTIL 0x10017
 #define SYS_TIMER_STATS       0x10018
 #define SYS_IPC_TRY_SEND      0x10019
@@ -113,9 +113,6 @@
  * Peer closure returns -32. No message is consumed/committed on failure.
  */
 
-/* SYS_BOOT_PAUSE(): only the original BSP PID 1, with no children,
- * may park for the trusted-terminal handoff.
- * Resumption returns to the SAME process, with no PID reuse. */
 /* SYS_WAIT_EVENTS_UNTIL(fd_mask, boot_epoch_deadline_ms, 0): atomically
  * validates watched IPC descriptors, sleeps without userspace polling and
  * wakes on queued messages, endpoint EOF, any direct child exit or deadline.

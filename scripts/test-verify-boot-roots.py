@@ -85,6 +85,38 @@ class Pid1StartTests(unittest.TestCase):
                 processes.verify(historical,cpus[:2],ipc_staged=True,pid1_start_v2=True,require_shutdown=True)
 
 
+class DirectPid1Tests(unittest.TestCase):
+    def test_direct_root_creation_and_shutdown(self):
+        created="AGENTOS USER START PID=0000000000000001 CR3=0000000000300000\n"
+        park="AGENTOS USER PARK PID=0000000000000001 CR3=0000000000300000 STATUS=0000000000000000\n"
+        for cpus in ((7,),(7,19),(7,19,23,31),(7,19,23,31,41,47,53,59)):
+            for complete in (False,True):
+                old=transcript(cpus,complete)
+                current=old.replace(family(cpus[0],1,0x300000,0x400000,True),created,1)
+                if len(cpus)==2:
+                    current=current.replace(family(cpus[1],4,0x400000,0x500000,False),"")
+                def verify(raw):
+                    return processes.verify(raw,cpus,ipc_staged=True,pid1_direct_v3=True,require_shutdown=complete)
+                proof=verify(current)
+                self.assertEqual(proof["contract"],"pid1-direct-v3")
+                self.assertEqual(proof["manager_pid"],1)
+                self.assertEqual(proof["bsp_cr3"],0x300000)
+                self.assertEqual(proof["shutdown_verified"],complete)
+                for bad in (current.replace(created,""),current.replace(created,park),
+                            current.replace(created,created+park),current.replace(created,created*2),
+                            current.replace(created,created.replace("00300000","00300001")),
+                            current.replace(created,"")+"\n"+created,
+                            current.replace(created,created.replace("PID=0000000000000001","PID=0000000000000002"))):
+                    with self.assertRaises(processes.VerificationError):
+                        verify(bad)
+                if complete:
+                    with self.assertRaises(processes.VerificationError):
+                        verify(current.replace("AGENTOS USER EXIT PID=0000000000000001 CR3=0000000000300000",
+                                               "AGENTOS USER EXIT PID=0000000000000001 CR3=0000000000400000"))
+                with self.assertRaises(processes.VerificationError):
+                    processes.verify(current,cpus,ipc_staged=True,pid1_start_v2=True,require_shutdown=complete)
+
+
 class BootRootTests(unittest.TestCase):
     def verify(self,text,cpus=(7,19),shutdown=True):
         return processes.verify(text,cpus,ipc_staged=True,root_orphan_v1=True,require_shutdown=shutdown)

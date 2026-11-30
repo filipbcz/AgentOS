@@ -7,10 +7,6 @@ _start:
     syscall
     cmp $1, %rax
     jne failed
-    mov $SYS_BOOT_PAUSE, %eax
-    syscall
-    test %eax, %eax
-    jne failed
     call runServiceManager
     jmp finished
 finished:

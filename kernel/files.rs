@@ -122,7 +122,7 @@ impl Descriptors {
         }
     }
 
-    // Attach only to the fresh shell, preserving the acceptance programs' fd0.
+    // Attach stdio to the fresh initial process before it can execute.
     // The session owner outlives all inherited descriptors and sleeping tasks.
     pub fn terminal(&mut self, terminal: *mut crate::tty::Terminal) -> Result<(), isize> {
         if !matches!(self.slots()[0], Handle::Empty) || !matches!(self.slots()[1], Handle::Console) ||

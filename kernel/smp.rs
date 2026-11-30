@@ -310,7 +310,6 @@ struct Cpu {
     idle: UnsafeCell<IdleSample>,
     descriptors: Option<Descriptors>,
     queue: UnsafeCell<Queue>,
-    boot_baseline: UnsafeCell<Option<crate::frames::BitmapSnapshot>>,
     terminal: UnsafeCell<*mut crate::tty::Terminal>,
     shared_frames: &'static SharedFrames,
     load: &'static Load,
@@ -367,7 +366,7 @@ impl Cpu {
                          fHasSlot: AtomicBool::new(true), runtime_idle_irqs: AtomicUsize::new(0),
                          interrupts: AtomicU32::new(0), hlt_wakes: AtomicU32::new(0),
                          complete: AtomicU32::new(0), phase: AtomicU32::new(0), terminal: UnsafeCell::new(ptr::null_mut()),
-                         idle: UnsafeCell::new(IdleSample::default()), descriptors, shared_frames, load, queue: UnsafeCell::new(Queue::new()), boot_baseline: UnsafeCell::new(None),
+                         idle: UnsafeCell::new(IdleSample::default()), descriptors, shared_frames, load, queue: UnsafeCell::new(Queue::new()),
                          released: core::array::from_fn(|_| AtomicUsize::new(0)) });
         for i in 0..stress::TASKS {
             (*(*cpu).queue.get()).spawn(frames, allocation_task, i).ok_or(b"task stack" as Error)?;
@@ -693,29 +692,6 @@ impl Cpu {
         let mut digits = [b'0'; 16];
         for (i, d) in digits.iter_mut().enumerate() { *d = b"0123456789abcdef"[((value >> (60 - i*4)) & 15) as usize]; }
         self.output(&digits);
-    }
-
-    #[allow(non_snake_case)]
-    unsafe fn start_init(&self) -> Result<(), Error> {
-        if self.descriptors.is_some() { return Err(b"init must start on BSP"); }
-        let baseline = self.shared_frames.with(|f| f.snapshot()).ok_or(b"PID1 snapshot" as Error)?;
-        let pid = self.shared_frames.with(|f| (*self.queue.get()).spawn_process(f, self.programs, b"init", 0, 0))
-            .map_err(|_| b"user init ELF" as Error)?;
-        let mut resident = self.shared_frames.with(|f| f.snapshot()).ok_or(b"PID1 resident snapshot" as Error)?;
-        self.schedule();
-        let ok = self.shared_frames.with(|f| {
-            let q = &mut *self.queue.get();
-            let valid = pid == 1 && q.parked_root() == Some(pid) &&
-                q.child_after(f, pid, 0) == Err(-10) &&
-                q.parkedSpace().map_or(false, |pSpace| pSpace.visitResidentFrames(
-                    |pAddress| resident.includeAllocatedFrame(f, pAddress))) && resident.matches(f);
-            resident.release(f);
-            if valid { (*self.boot_baseline.get()).replace(baseline); }
-            else { baseline.release(f); }
-            valid && f.probe()
-        });
-        if !ok { return Err(b"PID1 handoff or frame leak"); }
-        Ok(())
     }
 
     unsafe fn measure_idle(&self) -> Result<(), Error> {
@@ -1134,17 +1110,6 @@ unsafe extern "C" fn dispatch_syscall(ctx: &mut Context) -> usize {
                 Err(error) => { cpu.shared_frames.with(|f| q.wake_io(f)); error }
             }
         }
-        // Bootstrap-only pause: not a general process or service control.
-        0x10016 => {
-            if pid != 1 || cpu.shared_frames.with(|f| q.park_boot_root(f, pid)).is_err() { -16 }
-            else {
-                let mut pLine = Diagnostic::new(b"AGENTOS USER PARK");
-                pLine.field(b" PID=", pid as u64); pLine.field(b" CR3=", active_root() as u64);
-                pLine.field(b" STATUS=", 0); pLine.publish(cpu);
-                ctx.registers[14] = 0;
-                switchNow!(ctx as *mut Context as usize);
-            }
-        }
         // Atomic wait on a validated set of shared IPC endpoints and any
         // exited direct child. An IPI retries readiness after a remote IPC or exit event.
         // Bit 32 of the positive result denotes a child exit; bits 0..31
@@ -1483,8 +1448,6 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
         baseline.release(f);
         for cpu in cpus.iter().flatten() { (*cpu.queue.get()).reap(f); }
     });
-    log.event(1, b"STARTING USER PROCESSES");
-    boot_cpu.start_init()?;
     for cpu in cpus.iter().flatten().filter(|c| c.expected_id != bsp) {
         cpu.phase.store(QUEUE_RETURN_PHASE, Ordering::Release);
         while cpu.complete.load(Ordering::Acquire) == BOOT_QUEUE_HANDED_OFF { let _ = crate::system_clock::millis(); spin_loop(); }
@@ -1538,11 +1501,12 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     Ok(())
 }
 
-/// Resume the original numeric BSP PID 1 after boot and idle acceptance.
-/// It gains a trusted terminal without changing PID or reaper ownership.
+/// Start the initial userspace process once its trusted terminal and all
+/// runtime CPUs are ready. The first user instruction sees ordinary stdio.
 pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), Error> {
     let cpu = current_cpu();
-    let baseline = (*cpu.boot_baseline.get()).take().ok_or(b"PID1 baseline missing" as Error)?;
+    if cpu.descriptors.is_some() { return Err(b"init must start on BSP"); }
+    let baseline = cpu.shared_frames.with(|f| f.snapshot()).ok_or(b"PID1 snapshot" as Error)?;
     let Some(storage) = cpu.shared_frames.with(|f| f.alloc()) else {
         cpu.shared_frames.with(|f| baseline.release(f));
         return Err(b"TTY allocation");
@@ -1587,11 +1551,18 @@ pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), E
                 crate::log_policy::Level::Error, b"TTY GOP unavailable");
             if !crate::serial_available() {return Err(b"TTY output unavailable");}
         }
+        // No user task has run yet; remote migration is still disabled.
+        // Create the real init only now, then install its descriptors before
+        // publishing the terminal or enabling the runtime scheduler.
         let queue = &mut *cpu.queue.get();
-        let pid = queue.parked_root().ok_or(b"PID1 not parked" as Error)?;
+        let pid = cpu.shared_frames.with(|f| queue.spawn_process(f, cpu.programs, b"init", 0, 0))
+            .map_err(|_| b"user init ELF" as Error)?;
         if pid != 1 { return Err(b"invalid PID1 identity"); }
-        queue.terminal(pid, terminal).map_err(|_| b"PID1 terminal descriptors" as Error)?;
-        queue.resume_boot_root(pid).map_err(|_| b"PID1 resume" as Error)?;
+        let cr3 = queue.terminal(pid, terminal).map_err(|_| b"PID1 terminal descriptors" as Error)?;
+        // Operational identity of the newly created address space, useful
+        // for diagnosis of startup and process faults. It has not run yet.
+        serial(b"AGENTOS USER START PID="); hex(pid as u64);
+        serial(b" CR3="); hex(cr3 as u64); serial(b"\r\n");
         let _ = crate::logger::LOGGER.record(timestamp(), cpu.expected_id,
             crate::log_policy::Level::Info, b"service manager session started");
         serial(b"AGENTOS MANAGER SESSION START PID="); hex(pid as u64); serial(b"\r\n");

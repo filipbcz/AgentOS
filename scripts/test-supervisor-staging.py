@@ -1251,11 +1251,19 @@ class RuntimeTests(unittest.TestCase):
                   b"service status test\r"
                   b"help\rpid\recho shell-ox\x08k\rcat /stage\rcat /missing\rrun /missing\rno-such-command\r"+
                   b"".join(cmd.encode()+b"\r" for cmd,_ in replies))
-            def verify(raw,actual):
+            def verify(raw,actual,direct=False):
                 return session.verify(raw,actual,True,len(apics),aMigrationStaged=True,
                          aFaultStaged=True,aServiceCli=session.SERVICE_CLI_MANAGED,aManagedTest="test",
-                         aManagedAdoption=adoption,aManagedOomLayout=layout)
+                         aManagedAdoption=adoption,aManagedOomLayout=layout,aDirectPid1=direct)
             proof=verify(log,sent)["managed_test"]
+            park=b"AGENTOS USER PARK PID=0000000000000001 CR3=0000000000400000 STATUS=0000000000000000\r\n"
+            created=b"AGENTOS USER START PID=0000000000000001 CR3=0000000000400000\r\n"
+            direct=log.replace(park,created,1)
+            self.assertEqual(verify(direct,sent,True)["managed_test"],proof)
+            for bad in (log,direct.replace(created,created+park),direct.replace(created,created*2),
+                        direct.replace(created,created.replace(b"00400000",b"00300000"))):
+                with self.assertRaises(session.VerificationError):
+                    verify(bad,sent,True)
             self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,200,600])
             self.assertEqual([(i["service_pid"],i["action"]) for i in proof["cancellations"]],
                              [(400,"stop"),(500,"restart")])

@@ -14,6 +14,7 @@ import sys
 
 HEX = rb"[0-9a-f]{16}"
 ROOT_START = re.compile(rb"(?m)^AGENTOS MANAGER SESSION START PID=("+HEX+rb")\r\n")
+ROOT_CREATED = re.compile(rb"(?m)^AGENTOS USER START PID=("+HEX+rb") CR3=("+HEX+rb")\r\n")
 SHELL_START = re.compile(rb"(?m)^AGENTOS SHELL START PID=("+HEX+rb")\r\n")
 SESSION_STOP = re.compile(rb"(?m)^AGENTOS MANAGER SESSION STOP PID=("+HEX+rb") "
                           rb"STATUS=0000000000000000 FRAMES=OK\r\n")
@@ -483,7 +484,7 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False):
+           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False,aDirectPid1=False):
     require(not aSystemIdentity or aInput is not None,"System identity evidence requires actual transmitted bytes")
     require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
     require(not aManagedAdoption or aManagedTest=="test","Managed adoption requires explicit test session")
@@ -558,6 +559,16 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     require(pRoot==1 and pShell>pRoot and int(pEnds[0][1],16)==pRoot and
             pRoots[0].end()<pChildren[0].start()<pEnds[0].start(),
             "Session identity or lifetime order mismatch")
+    pDirectRootCr3=None
+    if aDirectPid1:
+        pCreated=list(ROOT_CREATED.finditer(aLog))
+        require(aLog.count(b"AGENTOS USER START")==1 and len(pCreated)==1 and
+                b"AGENTOS USER PARK" not in aLog and int(pCreated[0][1],16)==pRoot and
+                pCreated[0].end()<=pRoots[0].start(),"Missing or mixed direct PID1 creation")
+        pDirectRootCr3=int(pCreated[0][2],16)
+        require(pDirectRootCr3>0 and pDirectRootCr3%4096==0,"Invalid created PID1 CR3")
+    else:
+        require(b"AGENTOS USER START" not in aLog,"Direct PID1 requires explicit replay contract")
     pCore = re.findall(rb"AGENTOS MANAGER START ROOT=0000000000000001 SERVICE=core  PID=("+
                        HEX+rb") ATTEMPT=00000001\r\n",aLog[pRoots[0].end():pChildren[0].start()])
     require(len(pCore)==1 and 1<int(pCore[0],16)<pShell,"Missing original ready core worker identity")
@@ -567,6 +578,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     require(len(pShellExits)==1 and int(pShellExits[0][3],16)==0 and
             int(pShellExits[0][2],16)>0 and int(pShellExits[0][2],16)%4096==0,
             "Managed shell did not exit normally from its address space")
+    if aDirectPid1:
+        require(pDirectRootCr3!=int(pShellExits[0][2],16),"PID1 and shell share a private address space")
     pInteractive = pPhase[:pShellExits[0].start()]
     require(pInteractive.startswith(READY),"Missing real initial shell prompt")
     pInteractive=pInteractive[len(READY):]
@@ -585,11 +598,14 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     pManagedInput=b""
     pManagedRootCr3=None
     if aManagedTest is not None:
-        pParks=re.findall(rb"(?m)^AGENTOS USER PARK PID=0000000000000001 CR3=("+
-                          HEX+rb") STATUS=0000000000000000\r\n",
-                          aLog[:pRoots[0].start()])
-        require(len(pParks)==1,"Missing original PID1 CR3")
-        pManagedRootCr3=int(pParks[0],16)
+        if aDirectPid1:
+            pManagedRootCr3=pDirectRootCr3
+        else:
+            pParks=re.findall(rb"(?m)^AGENTOS USER PARK PID=0000000000000001 CR3=("+
+                              HEX+rb") STATUS=0000000000000000\r\n",
+                              aLog[:pRoots[0].start()])
+            require(len(pParks)==1,"Missing original PID1 CR3")
+            pManagedRootCr3=int(pParks[0],16)
         pShellCr3=int(pShellExits[0][2],16)
         require(pManagedRootCr3>0 and pManagedRootCr3%4096==0 and
                 pManagedRootCr3!=pShellCr3,"Invalid live PID1/shell CR3")
@@ -798,6 +814,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     pExit = EXIT.fullmatch(pTail[len(pShutdown):])
     require(pExit is not None and int(pExit[1],16)==pRoot and int(pExit[2],16)>0 and
             int(pExit[2],16)%4096==0 and int(pExit[3],16)==0,"PID1 did not exit cleanly")
+    if aDirectPid1:
+        require(int(pExit[2],16)==pDirectRootCr3,"PID1 did not exit from its created address space")
     if aManagedTest is not None:
         require(int(pExit[2],16)==pManagedRootCr3,
                 "PID1 did not exit from its original address space")
@@ -840,6 +858,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 "Unexpected data after kernel session completion")
     result={"root_pid":pRoot,"shell_pid":pShell,"core_pid":pCorePid,
             "restarted_pids":sorted(int(pMatch[1],16) for pMatch in pExits),"idle":pIdle}
+    if aDirectPid1:
+        result["pid1_contract"]="pid1-direct-v3"
     if aSystemIdentity:
         result["system_identity_contract"]="os-release-v1"
     if aServiceCli!=SERVICE_CLI_HISTORICAL:
@@ -878,6 +898,7 @@ def main():
     pParser.add_argument("--cpus",type=int,choices=(1,2))
     pParser.add_argument("--plan-pid",type=int)
     pParser.add_argument("--runtime-process-regression",action="store_true")
+    pParser.add_argument("--direct-pid1",action="store_true",help="Explicit PID1 creation without historical park")
     pParser.add_argument("--system-identity",action="store_true",help="Explicit OS identity file contract (no historical /stage)")
     pParser.add_argument("--staged-runtime-fixtures",action="store_true",
                          help="Explicit current archive contract, runtime fixtures absent from ordinary image")
@@ -921,7 +942,7 @@ def main():
                          aServiceCli=pArgs.service_cli,aManagedTest=pArgs.managed_test,
                          aManagedAdoption=pArgs.managed_adoption or pManagedLayout is not None,
                          aManagedOomLayout=pManagedLayout,aStagedRuntimeFixtures=pArgs.staged_runtime_fixtures,
-                         aSystemIdentity=pArgs.system_identity)
+                         aSystemIdentity=pArgs.system_identity,aDirectPid1=pArgs.direct_pid1)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1

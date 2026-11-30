@@ -122,6 +122,23 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(v.VerificationError):
                 v.verify(current,sent,keyboard)
 
+    def test_direct_pid1_session_requires_original_private_address_space(self):
+        for keyboard in (False,True):
+            old=transcript(keyboard)
+            sent=v.transmitted_input(9,keyboard)
+            created=b"AGENTOS USER START PID=0000000000000001 CR3=0000000000400000\r\n"
+            current=created+old
+            result=v.verify(current,sent,keyboard,aDirectPid1=True)
+            self.assertEqual(result["pid1_contract"],"pid1-direct-v3")
+            for bad in (old,created*2+old,old+created,
+                        current.replace(created,created.replace(b"00400000",b"00300000")),
+                        current.replace(created,created.replace(b"PID=0000000000000001",b"PID=0000000000000002")),
+                        created+b"AGENTOS USER PARK PID=0000000000000001 CR3=0000000000400000 STATUS=0000000000000000\r\n"+old):
+                with self.assertRaises(v.VerificationError):
+                    v.verify(bad,sent,keyboard,aDirectPid1=True)
+            with self.assertRaises(v.VerificationError):
+                v.verify(current,sent,keyboard)
+
     def test_named_cli_contract_is_explicit_and_checks_results(self):
         old=transcript()
         new=old.replace(b"service start|stop|restart core|flaky\r\n",

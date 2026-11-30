@@ -130,6 +130,7 @@ receipt = {
     "gcc_version": run("gcc-13", "-dumpfullversion"),
     "initramfs_sha256": digest(initrd),
     "initramfs_contract": "optional-service-system-identity-v6",
+    "boot_process_contract": "pid1-direct-v3",
     "artifacts": {
         name: digest(out / name)
         for name in ("agentos.unsigned.efi", "agentos.efi", "db.cer", "db.esl")

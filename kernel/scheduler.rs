@@ -207,19 +207,12 @@ pub struct Queue {
     fRuntimeIdle: bool,
     fPrograms: *const Programs,
     caller: usize,
-    /// Bootstrap root identity of this CPU acceptance run. Runtime parent and
-    /// reaper relationships live in Programs::fRegistry and may cross CPUs.
-    init_pid: Option<usize>,
-    /// Kernel-held BSP root across boot checks and TTY handoff.
-    boot_parked: Option<usize>,
-    /// Never allow PID 1 to initiate a second bootstrap handoff after TTY.
-    boot_handoff_done: bool,
     pub active: bool,
 }
 
 impl Queue {
     pub fn new() -> Self {
-        Self { tasks: TaskSlots::new(), fServiceEvent: ptr::null(), count: 0, current: None, fRetiring: None, fRuntimeIdle: false, fPrograms: ptr::null(), caller: 0, init_pid: None, boot_parked: None, boot_handoff_done: false, active: false }
+        Self { tasks: TaskSlots::new(), fServiceEvent: ptr::null(), count: 0, current: None, fRetiring: None, fRuntimeIdle: false, fPrograms: ptr::null(), caller: 0, active: false }
     }
 
     pub fn spawn(&mut self, frames: &mut Frames<'_>, entry: extern "C" fn(usize), arg: usize) -> Option<()> {
@@ -310,7 +303,6 @@ impl Queue {
         self.tasks[slot] = Some(Task { stack, context: context as usize, runnable: true, waiting: None, timed: None,
                                       clock_error: false, preemptions: 0, fHasRun: false, fMigrations: 0, process: Some(process) });
         self.count = self.count.max(slot+1);
-        if parent == 0 && self.init_pid.is_none() { self.init_pid = Some(pid); }
         Ok(pid)
     }
 
@@ -390,44 +382,17 @@ impl Queue {
         self.active && !self.tasks.iter().flatten().any(|task| task.runnable)
     }
 
-    pub fn terminal(&mut self, pid: usize, terminal: *mut crate::tty::Terminal) -> Result<(), isize> {
-        if self.active || self.current.is_some() { return Err(-16); }
-        self.tasks.iter_mut().flatten().filter_map(|task| task.process.as_mut())
-            .find(|p| p.pid == pid).ok_or(-3isize)?.files.terminal(terminal)
-    }
-
-    /// Only the first root may park, and only after reaping all descendants.
-    /// Its saved syscall context remains attached to the same PID/address space.
-    pub fn park_boot_root(&mut self, frames: &mut Frames<'_>, pid: usize) -> Result<(), isize> {
-        if self.init_pid != Some(pid) || self.boot_parked.is_some() ||
-           self.boot_handoff_done ||
-           self.process().map(|p| p.pid) != Some(pid) ||
-           self.child_after(frames, pid, 0) != Err(-10) { return Err(-16); }
-        self.tasks[self.current.unwrap()].as_mut().unwrap().runnable = false;
-        self.boot_parked = Some(pid);
-        Ok(())
-    }
-
-    pub fn parked_root(&self) -> Option<usize> {
-        if !self.active && self.current.is_none() { self.boot_parked } else { None }
-    }
-
-    #[allow(non_snake_case)]
-    pub fn parkedSpace(&self) -> Option<&crate::paging::UserSpace> {
-        let pPid = self.parked_root()?;
-        self.tasks.iter().flatten().filter_map(|pTask| pTask.process.as_ref())
-            .find(|pProcess| pProcess.pid == pPid && pProcess.status.is_none())
-            .map(|pProcess| &pProcess.space)
-    }
-
-    pub fn resume_boot_root(&mut self, pid: usize) -> Result<(), isize> {
-        if self.parked_root() != Some(pid) { return Err(-16); }
+    /// Bind the initial terminal to a freshly loaded root before its first
+    /// user instruction, under exclusive ownership of an inactive queue.
+    pub fn terminal(&mut self, pid: usize, terminal: *mut crate::tty::Terminal) -> Result<usize, isize> {
+        if self.active || self.current.is_some() || self.fRetiring.is_some() { return Err(-16); }
+        if terminal.is_null() || pid != 1 { return Err(-22); }
         let task = self.tasks.iter_mut().flatten().find(|t| t.process.as_ref()
-            .map_or(false, |p| p.pid == pid && p.status.is_none())).ok_or(-3isize)?;
-        task.runnable = true;
-        self.boot_parked = None;
-        self.boot_handoff_done = true;
-        Ok(())
+            .map_or(false, |p| p.pid == pid)).ok_or(-3isize)?;
+        let p = task.process.as_mut().unwrap();
+        if task.fHasRun || !task.runnable || p.parent != 0 || p.status.is_some() { return Err(-16); }
+        p.files.terminal(terminal)?;
+        Ok(p.space.root)
     }
 
     pub fn block(&mut self, wait: crate::files::Wait) {
@@ -567,7 +532,6 @@ impl Queue {
                     pTask.runnable = false;
                     pTask.waiting = None;
                     pTask.timed = None;
-                    if self.init_pid == Some(pProcess.pid) { self.init_pid = None; }
                 }
             }
             pChanged |= pPassChanged;
@@ -691,9 +655,7 @@ impl Queue {
             if self.current == Some(*pIndex) || self.fRetiring == Some(*pIndex) { return false; }
             pSlot.as_ref().map_or(false, |pTask| {
                 let Some(pProcess) = pTask.process.as_ref() else { return false; };
-                pTask.runnable && pTask.fHasRun && pProcess.status.is_none() &&
-                    self.boot_parked != Some(pProcess.pid) &&
-                    !(self.init_pid == Some(pProcess.pid) && !self.boot_handoff_done)
+                pTask.runnable && pTask.fHasRun && pProcess.status.is_none()
             })
         }).map(|(pIndex,_)| pIndex).ok_or(-3isize)?;
         let pTargetSlot = aTarget.tasks.reserve(aFrames)?;
@@ -758,8 +720,6 @@ impl Queue {
         self.tasks.trim(frames);
         self.count = 0;
         self.fServiceEvent=ptr::null();
-        self.init_pid = None;
-        self.boot_parked = None;
     }
 }
 
@@ -805,7 +765,6 @@ mod timed_tests {
                     space: pSpace, files: crate::files::Descriptors::test_dummy(), fLifecycle: pEntry }),
             });
             pQueue.count = pQueue.count.max(pSlot + 1);
-            if aParent == 0 && pQueue.init_pid.is_none() { pQueue.init_pid = Some(pPid); }
             pPid
         }
         fn select(&mut self, aCpu: usize, aOutgoing: usize, aTimer: bool) -> usize {
@@ -1013,21 +972,21 @@ mod timed_tests {
     }
 
     #[test]
-    fn bootRootParksAndResumesWithIdenticalPidAndContext() {
+    fn freshRootGetsTerminalBeforeFirstUserSelection() {
         let mut p = Harness::new(false);
-        assert!(p.fQueues[0].parkedSpace().is_none());
-        assert_eq!(p.fQueues[0].park_boot_root(&mut p.fFrames, 1), Ok(()));
-        assert_eq!(p.select(0, 0x222, false), 10);
-        assert_eq!(p.fQueues[0].parked_root(), Some(1));
-        assert!(p.fQueues[0].parkedSpace().is_some());
-        assert_eq!(p.moveTask(0), Err(-3));
-        assert_eq!(p.fQueues[0].resume_boot_root(999), Err(-16));
-        assert_eq!(p.fQueues[0].resume_boot_root(1), Ok(()));
-        assert_eq!(p.fQueues[0].resume_boot_root(1), Err(-16));
+        let terminal = core::ptr::NonNull::<crate::tty::Terminal>::dangling().as_ptr();
+        assert_eq!(p.fQueues[0].terminal(1, terminal), Err(-16));
+        p.fQueues[0].current = None;
+        p.fQueues[0].active = false;
+        p.fQueues[0].tasks[0].as_mut().unwrap().fHasRun = false;
+        assert_eq!(p.fQueues[0].terminal(1, core::ptr::null_mut()), Err(-22));
+        assert_eq!(p.fQueues[0].terminal(2, terminal), Err(-22));
+        assert_eq!(p.moveTask(0), Err(-3)); // never-run process cannot migrate
+        assert_eq!(p.fQueues[0].terminal(1, terminal), Ok(0x101000));
         p.fQueues[0].active = true;
-        assert_eq!(p.select(0, 0x333, false), 0x222);
+        assert_eq!(p.select(0, 10, false), 4096);
         assert_eq!(p.fQueues[0].process().unwrap().pid, 1);
-        assert_eq!(p.fQueues[0].park_boot_root(&mut p.fFrames, 1), Err(-16));
+        assert_eq!(p.fQueues[0].terminal(1, terminal), Err(-16));
     }
 
     #[test]
@@ -1121,7 +1080,7 @@ mod timed_tests {
         p.fQueues[1].active = true;
         p.select(1, 200, false);
         p.fQueues[0].terminate(7, &mut p.fFrames);
-        assert_eq!(p.fQueues[0].init_pid, None);
+        assert_eq!(p.state(1).fStatus, Some(7));
         assert!(p.state(3).fKillPending && p.state(4).fKillPending);
         assert!(p.fPrograms.fRegistry.sessionChildrenRemain(&mut p.fFrames, 1));
         p.fQueues[1].processPendingKills(&mut p.fFrames);
@@ -1178,7 +1137,6 @@ mod timed_tests {
     #[test]
     fn outgoingStackCannotMoveOrBeReapedBeforeSwitchAcknowledgement() {
         let mut p = Harness::new(true);
-        p.fQueues[0].boot_handoff_done = true; // root becomes generally movable
         assert_eq!(p.fQueues[0].select(77, false), 8192);
         assert_eq!(p.moveTask(0), Err(-3)); // current child and retiring parent
         p.fQueues[0].completeSwitch();

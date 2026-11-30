@@ -410,6 +410,7 @@ def prepare_fixture(dest, signed_hash, args, image_path):
 def scenario(args):
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
     image=smoke.evidence.verify_build(ROOT,commit)
+    require(image.get("boot_process_contract")=="pid1-direct-v3","Missing direct PID1 build contract")
     require(image.get("profile","default")=="default","Only the ordinary signed EFI is permitted")
     digest=image["artifacts"]["agentos.efi"]
     image_path=ROOT/"build/agentos.efi"
@@ -587,8 +588,8 @@ def scenario(args):
                             "Inconsistent TSC fleet diagnostics")
                     receipt["qualified_tsc_cpus"]=qualified
                 receipt["boot_roots"]=smoke.processes.verify(text,apics,ipc_staged=True,
-                    allow_ipc_workload=variant=="test",pid1_start_v2=True,require_shutdown=True)
-                receipt["boot_process_contract"]="pid1-start-v2"
+                    allow_ipc_workload=variant=="test",pid1_direct_v3=True,require_shutdown=True)
+                receipt["boot_process_contract"]="pid1-direct-v3"
                 if variant!="test":
                     smoke.supervisor.verify_absent(text)
                 # Staged proof is mandatory in the full runtime session below.
@@ -602,7 +603,7 @@ def scenario(args):
                     True,args.cpus,aClockMaintenanceMs=1000,aRuntimeProcess=variant is not None,
                     aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aAdoptionContract=smoke.session.ADOPTION_COVERAGE,
                     aServiceCli=smoke.session.current_service_cli(variant),aStagedRuntimeFixtures=variant is not None,
-                    aSystemIdentity=True)
+                    aSystemIdentity=True,aDirectPid1=True)
                 receipt["migration_contract"]="foreground-v1"
                 receipt["migration"]=receipt["runtime_session"].get("runtime_migration",{"absent":True})
                 receipt["fault_contract"]="staged-v1"

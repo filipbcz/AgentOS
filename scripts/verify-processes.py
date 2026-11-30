@@ -52,7 +52,7 @@ def require(condition, message):
 
 
 def verify(text, apic_ids, *, ipc_staged=False, allow_ipc_workload=False,
-           root_orphan_v1=False, require_shutdown=False, pid1_start_v2=False):
+           root_orphan_v1=False, require_shutdown=False, pid1_start_v2=False, pid1_direct_v3=False):
     """Reject incomplete, malformed, contradictory or repeated process evidence."""
     expected_cpus = set(apic_ids)
     require(expected_cpus and len(expected_cpus) == len(apic_ids),
@@ -70,16 +70,18 @@ def verify(text, apic_ids, *, ipc_staged=False, allow_ipc_workload=False,
                 "Historical boot IPC evidence is forbidden in current images")
         require(allow_ipc_workload or "AGENTOS IPC TEST " not in text,
                 "IPC test executed in the ordinary distribution")
-    require(not (root_orphan_v1 and pid1_start_v2),"Conflicting explicit boot contracts")
-    require(not (root_orphan_v1 or pid1_start_v2) or ipc_staged,"Explicit boot contract requires staged IPC")
-    require(not require_shutdown or root_orphan_v1 or pid1_start_v2,"Shutdown correlation requires explicit boot contract")
-    if root_orphan_v1 or pid1_start_v2:
+    selected=sum(map(bool,(root_orphan_v1,pid1_start_v2,pid1_direct_v3)))
+    require(selected<=1,"Conflicting explicit boot contracts")
+    require(not selected or ipc_staged,"Explicit boot contract requires staged IPC")
+    require(not require_shutdown or selected,"Shutdown correlation requires explicit boot contract")
+    if selected:
         spec=importlib.util.spec_from_file_location(
             "bootRootEvidence",Path(__file__).with_name("verify-boot-roots.py"))
         module=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        verifier=module.verify_pid1 if pid1_start_v2 else module.verify
-        return verifier(text,apic_ids,require,require_shutdown=require_shutdown)
+        if pid1_start_v2 or pid1_direct_v3:
+            return module.verify_pid1(text,apic_ids,require,require_shutdown=require_shutdown,direct=pid1_direct_v3)
+        return module.verify(text,apic_ids,require,require_shutdown=require_shutdown)
     order=RELOCATED_ORDER if ipc_staged else ORDER
     events = []
     orphan_open = None

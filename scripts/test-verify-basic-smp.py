@@ -75,6 +75,27 @@ class BasicSmpTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 basic.verify_progress(log,cpus,qmp,historical_boot_oom=True)
 
+    def test_direct_pid1_follows_all_boot_prerequisites(self):
+        for cpus in (4,8):
+            old,qmp=records(cpus)
+            first=old.index("[INFO] STARTING USER PROCESSES")
+            idle=old.index("AGENTOS IDLE BEGIN")
+            start=old.index("AGENTOS MANAGER SESSION START")
+            created="AGENTOS USER START PID=0000000000000001 CR3=0000000000400000\n"
+            current=old[:first]+old[idle:start]+"[INFO] STARTING USER PROCESSES\n"+created+old[start:]
+            flags=dict(historical_boot_oom=True,boot_contract="pid1-direct-v3")
+            proof=basic.verify_progress(current,cpus,qmp,**flags)
+            self.assertEqual(proof["boot_roots"]["contract"],"pid1-direct-v3")
+            self.assertTrue(proof["final_shutdown"])
+            for bad in (current.replace(created,""),current.replace(created,created*2),
+                        current.replace(created,"").replace("AGENTOS IDLE BEGIN",created+"AGENTOS IDLE BEGIN",1),
+                        current.replace("PAGES=0000000000001000","PAGES=0000000000000000",1),
+                        current.replace("TIMERS=0000000000000001","TIMERS=0000000000000000",1)):
+                with self.assertRaises(ValueError):
+                    basic.verify_progress(bad,cpus,qmp,**flags)
+            with self.assertRaises(ValueError):
+                basic.verify_progress(current,cpus,qmp,historical_boot_oom=True,boot_contract="pid1-start-v2")
+
     def test_missing_duplicate_and_invalid_progress(self):
         for cpus in (4,8):
             log,qmp=records(cpus)

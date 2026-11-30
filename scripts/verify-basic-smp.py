@@ -115,7 +115,7 @@ def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
             "db_cer_sha256":build["artifacts"]["db.cer"],"entries":sorted(entries),"signature_verified":True}
 
 def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1"):
-    require(boot_contract in ("root-orphan-v1","pid1-start-v2"),"Unknown explicit boot contract")
+    require(boot_contract in ("root-orphan-v1","pid1-start-v2","pid1-direct-v3"),"Unknown explicit boot contract")
     expected=qmp_ids(qmp,cpus)
     lines=text.splitlines()
     def records(prefix,pattern):
@@ -180,11 +180,16 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
     require(seen=={(cpu,slot) for cpu in expected for slot in (0,1)},
             "Incomplete actual per-CPU scheduler work")
     idle_at,(hz,)=one("AGENTOS IDLE BEGIN",IDLE_BEGIN)
-    require(users<idle_at<ready and hz>0,"Invalid boot idle boundary")
-    if boot_contract=="pid1-start-v2":
+    require(hz>0,"Invalid boot idle clock")
+    if boot_contract=="pid1-direct-v3":
+        created_at,_=one("AGENTOS USER START",re.compile(r"AGENTOS USER START PID=("+HEX+r") CR3=("+HEX+r")"))
+        require(frame_at<idle_at<users<created_at<ready,"PID1 created before runtime prerequisites")
+    elif boot_contract=="pid1-start-v2":
+        require(users<idle_at<ready,"Invalid historical boot idle boundary")
         park_at,_=one("AGENTOS USER PARK",re.compile(r"AGENTOS USER PARK PID=("+HEX+r") CR3=("+HEX+r") STATUS=("+HEX+r")"))
         require(users<park_at<idle_at,"Missing single PID1 boot handoff")
     else:
+        require(users<idle_at<ready,"Invalid historical boot idle boundary")
         checks=records("AGENTOS PROCESS OK ",re.compile(r"AGENTOS PROCESS OK APIC="+HEX+r" PARENT="+HEX))
         require(len(checks)==cpus and {int(m[1],16) for _,m in checks}==expected and
                 all(users<i<idle_at for i,_ in checks),"Missing per-CPU process completion")
@@ -192,7 +197,7 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
     idle_seen=set()
     for i,m in records("AGENTOS IDLE APIC=",IDLE):
         cpu,wakes,timers,total,active=(int(x,16) for x in m.groups())
-        require(idle_at<i<manager and cpu in expected and cpu not in idle_seen and
+        require(idle_at<i<(users if boot_contract=="pid1-direct-v3" else manager) and cpu in expected and cpu not in idle_seen and
                 wakes>=timers>0 and total>active>0,"Missing or invalid actual CPU idle sample")
         idle_seen.add(cpu)
         by_cpu[cpu]["idle"]={"wakes":wakes,"timers":timers,"tsc_total":total,"tsc_active":active}
@@ -200,9 +205,10 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
     # Reuse, do not dilute, the original root/orphan lifecycle and CR3 gate.
     processes=load("verify-processes.py")
     orphans=load("verify-orphans.py")
-    current=boot_contract=="pid1-start-v2"
+    current=boot_contract!="root-orphan-v1"
     roots=processes.verify(text,sorted(expected),ipc_staged=True,root_orphan_v1=not current,
-                           pid1_start_v2=current,require_shutdown=True)
+                           pid1_start_v2=boot_contract=="pid1-start-v2",
+                           pid1_direct_v3=boot_contract=="pid1-direct-v3",require_shutdown=True)
     if current:
         orphans.verify_absent(text)
         require(roots["shutdown_verified"] and roots["manager_pid"]==1 and
