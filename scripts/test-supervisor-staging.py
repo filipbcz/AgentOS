@@ -716,6 +716,12 @@ class RuntimeTests(unittest.TestCase):
             for kind,index in (("cow",1),("demand",2)):
                 current=runner+20*index
                 records=supervisor_transcript(shell=service,runner=current,apics=apics,memory=kind)
+                # The historical memory fixtures use CR3=0x400000 for
+                # their reaped descendants. In this managed session that
+                # is the still-live PID1 root, so use a disjoint synthetic
+                # descendant root (the same slot may be reused after reap).
+                # This changes only test fixture bytes, never guest evidence.
+                records=records.replace(b" CR3=0000000000400000",b" CR3=0000000000600000")
                 command_echo=("run /"+kind+"-runner\r\n").encode()
                 self.assertTrue(records.startswith(command_echo) and records.endswith(reply))
                 raw+=records[len(command_echo):-len(reply)]
@@ -903,6 +909,27 @@ class RuntimeTests(unittest.TestCase):
             for inv in proof["invocations"]:
                 self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand"})
                 self.assertTrue(all(w["covered_apics"]==list(apics) for w in inv["workloads"].values()))
+                for kind in ("cow","demand"):
+                    self.assertTrue(all(i["child_cr3s"] and
+                                        all(cr3==0x600000 for cr3 in i["child_cr3s"])
+                                        for i in inv["workloads"][kind]["intervals"]))
+            # Explicitly prove the previously accidental alias is rejected
+            # for a real COW child exit and each demand protection fault.
+            import re
+            for inv in proof["invocations"]:
+                for kind in ("cow","demand"):
+                    for interval in inv["workloads"][kind]["intervals"]:
+                        child_pids=([interval["child_pid"]] if kind=="cow" else
+                                    [c[0] for c in interval["children"]])
+                        for child in child_pids:
+                            pattern=(rb"(?m)^AGENTOS USER (?:EXIT|FAULT) PID="+f"{child:016x}".encode()+
+                                     rb"(?: PARENT=[0-9a-f]{16})? CR3=0000000000600000")
+                            match=re.search(pattern,log)
+                            self.assertIsNotNone(match)
+                            bad=log[:match.start()]+match[0].replace(
+                                b"CR3=0000000000600000",b"CR3=0000000000400000")+log[match.end():]
+                            with self.assertRaises(session.VerificationError):
+                                verify(bad,sent)
             lo,hi=proof["interval_bytes"]
             self.assertEqual(log[lo:hi],prefix)
             for bad,actual in (
