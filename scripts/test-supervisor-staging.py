@@ -258,7 +258,7 @@ class ImageTests(unittest.TestCase):
                 self.entries[-1],(images.PIPE_RUNNER,self.pipe_runner),(images.PIPE_RECEIVER,self.pipe_receiver),
                 (images.COW_RUNNER,self.cow_runner),(images.DEMAND_RUNNER,self.demand_runner),
                 (images.IPC_RUNNER,self.ipc_runner),(images.IPC_SERVICE,self.ipc_service)]
-        def check(entries,contract=images.MANAGED_TEST):
+        def check(entries,contract=images.MANAGED_IPC):
             payload=archive(entries)
             return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
                 images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
@@ -275,6 +275,35 @@ class ImageTests(unittest.TestCase):
             check([*ordinary,*extras],images.MANAGED_MEMORY)
         with self.assertRaises(images.VerificationError):
             check([*ordinary,*extras,(images.RUNNER,self.runner)])
+
+    def test_managed_fault_supervisor_suite_archive_contract(self):
+        ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
+        control=archive(ordinary)
+        service=b"native managed protection and supervisor suite fixture"
+        extras=[(images.TEST_SERVICE,service),(images.FLAKY_MANIFEST,images.TEST_CONFIG),
+                self.entries[-1],(images.PIPE_RUNNER,self.pipe_runner),(images.PIPE_RECEIVER,self.pipe_receiver),
+                (images.COW_RUNNER,self.cow_runner),(images.DEMAND_RUNNER,self.demand_runner),
+                (images.IPC_RUNNER,self.ipc_runner),(images.IPC_SERVICE,self.ipc_service),
+                (images.FAULT_RUNNER,self.fault_runner),(images.FAULT_PROBE,self.fault_probe),
+                (images.RUNNER,self.runner)]
+        def check(entries,contract=images.MANAGED_TEST):
+            payload=archive(entries)
+            return images.verify_managed_contents(images.pe_sections(pe(self.kernel,control))[2],
+                images.pe_sections(pe(self.kernel,payload))[2],self.kernel,control,payload,
+                service,self.pipe_runner,self.pipe_receiver,images.TEST_CONFIG,contract=contract,
+                cow_runner=self.cow_runner,demand_runner=self.demand_runner,
+                ipc_runner=self.ipc_runner,ipc_service=self.ipc_service,
+                fault_runner=self.fault_runner,fault_probe=self.fault_probe,supervisor_runner=self.runner)
+        self.assertEqual(set(check([*ordinary,*extras])),{n for n,_ in ordinary})
+        for idx in (9,10,11):
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*extras[:idx],*extras[idx+1:]])
+            with self.assertRaises(images.VerificationError):
+                check([*ordinary,*extras[:idx],(extras[idx][0],b"wrong"),*extras[idx+1:]])
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*extras],images.MANAGED_IPC)
+        with self.assertRaises(images.VerificationError):
+            check([*ordinary,*extras,(images.MIGRATION_RUNNER,self.migration_runner)])
 
     def test_explicit_archive_provenance_contract(self):
         current=images.STAGED_TRANSFER
@@ -745,17 +774,18 @@ class RuntimeTests(unittest.TestCase):
             # the service itself exits only after the last result.
             exit_line=summary[summary.index(b"AGENTOS USER EXIT "):]
             raw+=summary[:summary.index(b"AGENTOS USER EXIT ")]
-            for kind,index in (("cow",1),("demand",2),("ipc",3)):
+            for kind,index in (("cow",1),("demand",2),("ipc",3),("fault",4),("sup",5)):
                 current=runner+20*index
                 records=supervisor_transcript(shell=service,runner=current,apics=apics,
-                     memory=kind if kind!="ipc" else None,ipc=kind=="ipc",ipc_initial=6)
+                     memory=kind if kind in ("cow","demand") else None,ipc=kind=="ipc",
+                     ipc_initial=6,fault=kind=="fault")
                 # The historical memory fixtures use CR3=0x400000 for
                 # their reaped descendants. In this managed session that
                 # is the still-live PID1 root, so use a disjoint synthetic
                 # descendant root (the same slot may be reused after reap).
                 # This changes only test fixture bytes, never guest evidence.
                 records=records.replace(b" CR3=0000000000400000",b" CR3=0000000000600000")
-                command_echo=("run /"+kind+"-runner\r\n").encode()
+                command_echo=("run /"+("supervisor" if kind=="sup" else kind)+"-runner\r\n").encode()
                 self.assertTrue(records.startswith(command_echo) and records.endswith(reply))
                 raw+=records[len(command_echo):-len(reply)]
                 raw+=(f"AGENTOS TEST SERVICE {kind.upper()} PID={service:016x} CHILD={current:016x}"
@@ -895,11 +925,11 @@ class RuntimeTests(unittest.TestCase):
         fixture=load("test-verify-stage3-session.py")
         for apics in ((7,),(7,13)):
             first=self.managed_fixture(service=19,runner=22,apics=apics,polls=1,scope=True,suite=True)
-            second=self.managed_fixture(service=100,runner=103,apics=apics,
+            second=self.managed_fixture(service=200,runner=203,apics=apics,
                        initially_completed=True,command="restart",polls=0,scope=True,suite=True)
-            stop=self.cancelled_fixture(200,apics,"stop",after_stop=False)
-            restart=self.cancelled_fixture(300,apics,"restart",after_stop=True)
-            third=self.managed_fixture(service=400,runner=403,apics=apics,polls=0,
+            stop=self.cancelled_fixture(400,apics,"stop",after_stop=False)
+            restart=self.cancelled_fixture(500,apics,"restart",after_stop=True)
+            third=self.managed_fixture(service=600,runner=603,apics=apics,polls=0,
                        initially_completed=True,command="restart",scope=True,already_started=True,suite=True)
             prefix=first+second+stop+restart+third
             base=fixture.transcript(True).replace(fixture.HELP.encode(),fixture.NAMED_HELP.encode(),1)
@@ -935,12 +965,21 @@ class RuntimeTests(unittest.TestCase):
                 return session.verify(raw,actual,True,len(apics),aMigrationStaged=True,
                          aFaultStaged=True,aServiceCli=session.SERVICE_CLI_MANAGED,aManagedTest="test")
             proof=verify(log,sent)["managed_test"]
-            self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,100,400])
+            self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,200,600])
             self.assertEqual([(i["service_pid"],i["action"]) for i in proof["cancellations"]],
-                             [(200,"stop"),(300,"restart")])
-            self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],402)
+                             [(400,"stop"),(500,"restart")])
+            self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],602)
             for inv in proof["invocations"]:
-                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc"})
+                self.assertEqual(set(inv["workloads"]),{"pipe","cow","demand","ipc","fault","sup"})
+                for interval in inv["workloads"]["fault"]["intervals"]:
+                    self.assertEqual(interval["fault"],{"vector":14,"error":5,"address":0x02000000})
+                    self.assertEqual(interval["collected_status"],270)
+                    self.assertEqual(interval["second_wait"],-10)
+                    self.assertEqual(interval["sentinel"]["before"],interval["sentinel"]["after"])
+                for interval in inv["workloads"]["sup"]["intervals"]:
+                    self.assertEqual(len(interval["failed_pids"]),3)
+                    self.assertEqual(len({interval["healthy_pid"],*interval["failed_pids"],interval["killed_pid"]}),5)
+                    self.assertGreaterEqual(interval["duration_ms"],250)
                 for interval in inv["workloads"]["ipc"]["intervals"]:
                     self.assertEqual(interval["fd_initial"],6)
                     self.assertEqual(interval["fd_restored"],6)
@@ -981,18 +1020,24 @@ class RuntimeTests(unittest.TestCase):
                     (log.replace(b"service stop test\r\n",b"AGENTOS USER EXIT PID=0000000000000999 CR3=0000000000a00000 STATUS=0000000000000000\r\nservice stop test\r\n",1),sent),
                     (log.replace(b"test: stopped (attempts=0, last-result=0)",b"test: completed (attempts=1, last-result=0)",1),sent),
                     (log.replace(b"test: stopped (attempts=0, last-result=137)",b"test: stopped (attempts=0, last-result=0)",1),sent),
-                    (log.replace(b"PID=00000000000000c8 PARENT=0000000000000001 STATUS=0000000000000089",b"PID=00000000000000c9 PARENT=0000000000000001 STATUS=0000000000000089",1),sent),
-                    (log.replace(b"AGENTOS TEST SCOPE LIVE SERVICE=000000000000012c",b"AGENTOS TEST SCOPE LIVE SERVICE=00000000000000c8",1),sent),
+                    (log.replace(b"PID=0000000000000190 PARENT=0000000000000001 STATUS=0000000000000089",b"PID=0000000000000191 PARENT=0000000000000001 STATUS=0000000000000089",1),sent),
+                    (log.replace(b"AGENTOS TEST SCOPE LIVE SERVICE=00000000000001f4",b"AGENTOS TEST SCOPE LIVE SERVICE=0000000000000190",1),sent),
                     (log.replace(b"SECOND=fffffffffffffff6",b"SECOND=0000000000000000",1),sent),
                     (log.replace(b"UNTIL=00000000000009fc",b"UNTIL=0000000000000101",1),sent),
                     (log.replace(b"AGENTOS TEST SERVICE COW ",b"AGENTOS TEST SERVICE PIPE ",1),sent),
                     (log.replace(b"AGENTOS TEST SERVICE DEMAND ",b"AGENTOS TEST SERVICE COW ",1),sent),
                     (log.replace(b"AGENTOS TEST SERVICE IPC ",b"AGENTOS TEST SERVICE DEMAND ",1),sent),
+                    (log.replace(b"AGENTOS TEST SERVICE FAULT ",b"AGENTOS TEST SERVICE IPC ",1),sent),
+                    (log.replace(b"AGENTOS TEST SERVICE SUP ",b"AGENTOS TEST SERVICE FAULT ",1),sent),
+                    (log.replace(b"VECTOR=000000000000000e ERROR=0000000000000005 ADDRESS=0000000002000000",
+                                 b"VECTOR=000000000000000e ERROR=0000000000000004 ADDRESS=0000000002000000",1),sent),
+                    (log.replace(b"ATTEMPT=00000003",b"ATTEMPT=00000004",1),sent),
+                    (log.replace(b"MS=00000000000000fa\r\n",b"MS=00000000000000f9\r\n",1),sent),
                     (log.replace(b"INITIAL=0000000000000006",b"INITIAL=0000000000000007",1),sent),
                     (log.replace(b"HELD=0000000000000003",b"HELD=0000000000000001",1),sent),
                     (log.replace(b"REMAINING=0000000080000006",b"REMAINING=0000000080000007",1),sent),
                     (log.replace(b"RESTORED=0000000000000006",b"RESTORED=0000000000000007",1),sent),
-                    (log.replace(stop,stop+b"AGENTOS USER EXIT PID=00000000000000c9 CR3=0000000000c00000 STATUS=0000000000000000\r\n",1),sent)):
+                    (log.replace(stop,stop+b"AGENTOS USER EXIT PID=0000000000000191 CR3=0000000000c00000 STATUS=0000000000000000\r\n",1),sent)):
                 with self.assertRaises(session.VerificationError):
                     verify(bad,actual)
 

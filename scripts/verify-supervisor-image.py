@@ -168,7 +168,8 @@ FLAKY_CONFIG = (b"AGENTOS-SERVICE 1\nname=flaky\nexec=/svc_flaky\n"
                 b"mode=resident\nchannel=release\nrestart-limit=3\n")
 MANAGED_PIPE = "managed-test-pipe-v1"
 MANAGED_MEMORY = "managed-test-memory-v2"
-MANAGED_TEST = "managed-test-ipc-v3"
+MANAGED_IPC = "managed-test-ipc-v3"
+MANAGED_TEST = "managed-test-supervisor-v4"
 TEST_SERVICE = "test-service"
 TEST_CONFIG = (b"AGENTOS-SERVICE 1\nname=test\nexec=/test-service\n"
                b"mode=oneshot\nchannel=release\nrestart-limit=1\n")
@@ -266,7 +267,8 @@ def verify_contents(control, test, kernel, control_cpio, test_cpio, runner, pipe
 def verify_managed_contents(control, managed, kernel, control_cpio, managed_cpio,
                             test_service, pipe_runner, pipe_receiver, service_config, *,
                             contract=MANAGED_TEST,cow_runner=None,demand_runner=None,
-                            ipc_runner=None,ipc_service=None):
+                            ipc_runner=None,ipc_service=None,
+                            fault_runner=None,fault_probe=None,supervisor_runner=None):
     """Explicit third-image contract; never reinterpret the flaky staging
     archive or infer the service declaration from whatever files exist."""
     for sections, archive in ((control,control_cpio),(managed,managed_cpio)):
@@ -275,15 +277,21 @@ def verify_managed_contents(control, managed, kernel, control_cpio, managed_cpio
     ordinary=verify_distribution(control_cpio,contract=CURRENT_ARCHIVE)
     entries=cpio_entries(managed_cpio)
     additions={TEST_SERVICE:test_service,PIPE_RUNNER:pipe_runner,PIPE_RECEIVER:pipe_receiver}
-    require(contract in (MANAGED_PIPE,MANAGED_MEMORY,MANAGED_TEST),"Unknown managed archive contract")
-    if contract in (MANAGED_MEMORY,MANAGED_TEST):
+    require(contract in (MANAGED_PIPE,MANAGED_MEMORY,MANAGED_IPC,MANAGED_TEST),
+            "Unknown managed archive contract")
+    if contract in (MANAGED_MEMORY,MANAGED_IPC,MANAGED_TEST):
         additions.update({COW_RUNNER:cow_runner,DEMAND_RUNNER:demand_runner})
     else:
         require(cow_runner is None and demand_runner is None,"Mixed managed archive contracts")
-    if contract==MANAGED_TEST:
+    if contract in (MANAGED_IPC,MANAGED_TEST):
         additions.update({IPC_RUNNER:ipc_runner,IPC_SERVICE:ipc_service})
     else:
         require(ipc_runner is None and ipc_service is None,"Mixed managed IPC archive contracts")
+    if contract==MANAGED_TEST:
+        additions.update({FAULT_RUNNER:fault_runner,FAULT_PROBE:fault_probe,RUNNER:supervisor_runner})
+    else:
+        require(fault_runner is None and fault_probe is None and supervisor_runner is None,
+                "Mixed managed fault/supervisor archive contracts")
     require(service_config==TEST_CONFIG,"Invalid managed test declaration")
     require(set(entries)==set(ordinary)|set(additions)|{FLAKY_MANIFEST,TRANSFER_PATH},
             "Managed test image must add exactly its declared native clients, manifest and fixture")
@@ -488,7 +496,8 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
         require(verify_managed_contents(control,managed_sections,kernel,control_cpio,managed_cpio,
                     test_service,pipe_runner,pipe_receiver,test_config,
                     cow_runner=cow_runner,demand_runner=demand_runner,
-                    ipc_runner=ipc_runner,ipc_service=ipc_service)==common,
+                    ipc_runner=ipc_runner,ipc_service=ipc_service,
+                    fault_runner=fault_runner,fault_probe=fault_probe,supervisor_runner=runner)==common,
                 "Managed test and flaky staging disagree about their ordinary archive")
     reproduce(root,out,stage,write,contract=contract,include_managed_test=include_managed_test)
 
@@ -539,6 +548,8 @@ def verify_identity(root=ROOT, *, write=False, contract=PID1_ONLY, include_manag
                  "pipe_runner_sha256":digest(pipe_runner),"pipe_receiver_sha256":digest(pipe_receiver),
                  "cow_runner_sha256":digest(cow_runner),"demand_runner_sha256":digest(demand_runner),
                  "ipc_runner_sha256":digest(ipc_runner),"ipc_service_sha256":digest(ipc_service),
+                 "fault_runner_sha256":digest(fault_runner),"fault_probe_sha256":digest(fault_probe),
+                 "supervisor_runner_sha256":digest(runner),
                  "transfer_fixture":result["transfer_fixture"]}
         require(len({result["control"]["signed_sha256"],result["test"]["signed_sha256"],
                      managed["managed_test"]["signed_sha256"]})==3,

@@ -34,11 +34,11 @@ SUMMARY_EXIT=re.compile(
     rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
     rb") STATUS=0000000000000000\r\n")
 CLIENT_SUMMARY=re.compile(
-    rb"(?m)^AGENTOS TEST SERVICE (PIPE|COW|DEMAND|IPC) PID=("+HEX+rb") CHILD=("+HEX+
+    rb"(?m)^AGENTOS TEST SERVICE (PIPE|COW|DEMAND|IPC|FAULT|SUP) PID=("+HEX+rb") CHILD=("+HEX+
     rb") PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000"
     rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n")
 SUITE_EXIT=re.compile(
-    rb"(?m)^AGENTOS TEST SERVICE IPC PID=("+HEX+rb") CHILD=("+HEX+
+    rb"(?m)^AGENTOS TEST SERVICE SUP PID=("+HEX+rb") CHILD=("+HEX+
     rb") PHASE=00 STATUS=0000000000000000 COLLECTED=1 REAP=0000000000000000"
     rb" DIRECT_EMPTY=1 CLEANUP=0000000000000000 RESULT=PASS\r\n"
     rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+
@@ -233,7 +233,8 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     if suite:
         memory=load("verify-memory-workload.py")
         ipc=load("verify-ipc-workload.py")
-        for kind in ("pipe","cow","demand","ipc"):
+        fault=load("verify-fault-workload.py")
+        for kind in ("pipe","cow","demand","ipc","fault","sup"):
             item=CLIENT_SUMMARY.search(data,offset)
             require(item is not None and item.start()<=summary.start() and
                     item[1].decode("ascii").lower()==kind and int(item[2],16)==service,
@@ -246,8 +247,10 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
                 memory=memory if kind in ("cow","demand") else None,
                 memory_kind=kind if kind in ("cow","demand") else None,
                 ipc=ipc if kind=="ipc" else None,
+                fault=fault if kind=="fault" else None,
                 managed_pipe=kind=="pipe",managed_memory=kind in ("cow","demand"),
-                managed_ipc=kind=="ipc",
+                managed_ipc=kind=="ipc",managed_fault=kind=="fault",
+                managed_supervisor=kind=="sup",
                 additional_live_cr3=live_roots)
             require(offset+consumed==item.start() and proof["runner_pid"]==runner and
                     proof["service_pid"]==service and runner in new,
@@ -256,8 +259,8 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
             workloads[kind]=proof
             offset=item.end()
         last=CLIENT_SUMMARY.match(data,summary.start())
-        require(last is not None and child==workloads["ipc"]["runner_pid"] and offset==last.end(),
-                "Final service exit does not belong to final IPC result")
+        require(last is not None and child==workloads["sup"]["runner_pid"] and offset==last.end(),
+                "Final service exit does not belong to final supervisor result")
         workload=workloads["pipe"]
     else:
         consumed,workload,pids=locality.verify(

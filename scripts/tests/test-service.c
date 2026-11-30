@@ -232,6 +232,12 @@ int runTestService(void) {
     pRc=runClient(pResult.fPid,"DEMAND","/demand-runner",sizeof("/demand-runner")-1,
                   testDeadline(clientBudgetMs));
     if (pRc) return pRc;
-    return runClient(pResult.fPid,"IPC","/ipc-runner",sizeof("/ipc-runner")-1,
+    pRc=runClient(pResult.fPid,"IPC","/ipc-runner",sizeof("/ipc-runner")-1,
+                  testDeadline(clientBudgetMs));
+    if (pRc) return pRc;
+    pRc=runClient(pResult.fPid,"FAULT","/fault-runner",sizeof("/fault-runner")-1,
+                  testDeadline(clientBudgetMs));
+    if (pRc) return pRc;
+    return runClient(pResult.fPid,"SUP","/supervisor-runner",sizeof("/supervisor-runner")-1,
                      testDeadline(clientBudgetMs));
 }

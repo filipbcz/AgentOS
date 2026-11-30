@@ -275,7 +275,7 @@ def drive_managed_test(process,capture,serial,variant):
     def natural(offset):
         wait_session(process,capture,serial,
             lambda data:managed.SUITE_EXIT.search(data[offset:]),
-            "actual managed pipe, COW, demand, IPC and service exit",100)
+            "actual managed pipe, COW, demand, IPC, fault, supervisor and service exit",140)
         for _ in range(managed.MAX_STATUS_QUERIES):
             reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
             if reply==managed.COMPLETE:

@@ -4,15 +4,17 @@ import re
 
 def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=None,
            memory=None, memory_kind=None, ipc=None, fault=None, *,
-           managed_pipe=False, managed_memory=False, managed_ipc=False, additional_live_cr3=()):
+           managed_pipe=False, managed_memory=False, managed_ipc=False,
+           managed_fault=False, managed_supervisor=False, additional_live_cr3=()):
     """Consume the bounded candidate protocol and every real child event.
 
     The default foreground contract includes the actual shell wait reply.
-    A managed pipe, memory or IPC invocation ends at the real runner exit; its
+    A managed invocation ends at the real runner exit; its
     caller must independently establish service collection and completion.
     """
-    managed=managed_pipe or managed_memory or managed_ipc
-    require(sum((managed_pipe,managed_memory,managed_ipc))<=1,"Mixed managed workload contracts")
+    managed=managed_pipe or managed_memory or managed_ipc or managed_fault or managed_supervisor
+    require(sum((managed_pipe,managed_memory,managed_ipc,managed_fault,managed_supervisor))<=1,
+            "Mixed managed workload contracts")
     require(not managed_pipe or (pipe is not None and memory is None and
             memory_kind is None and ipc is None and fault is None),
             "Managed locality requires the explicit pipe contract")
@@ -22,6 +24,12 @@ def verify(data, shell, shell_cr3, prior_pids, apics, supervisor, require, pipe=
     require(not managed_ipc or (pipe is None and memory is None and
             memory_kind is None and ipc is not None and fault is None),
             "Managed IPC locality requires the explicit IPC contract")
+    require(not managed_fault or (pipe is None and memory is None and
+            memory_kind is None and ipc is None and fault is not None),
+            "Managed fault locality requires the explicit fault contract")
+    require(not managed_supervisor or (pipe is None and memory is None and
+            memory_kind is None and ipc is None and fault is None),
+            "Managed supervisor locality requires the original supervisor workload")
     require(managed or not additional_live_cr3,
             "Unexpected additional live address spaces for foreground contract")
     live_roots={shell_cr3,*additional_live_cr3}
