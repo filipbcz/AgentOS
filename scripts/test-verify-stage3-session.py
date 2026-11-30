@@ -102,6 +102,26 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(pResult["restarted_pids"], [11, 12, 13])
             self.assertEqual(pResult["idle"]["timer_irqs"], 5)
 
+    def test_signed_system_identity_session_is_explicit(self):
+        for keyboard in (False, True):
+            old=transcript(keyboard)
+            old_input=v.transmitted_input(9,keyboard)
+            current=old.replace(b"cat /stage\r\nAgentOS stage 1\r\n",
+                                b"cat /etc/os-release\r\nNAME=AgentOS\r\nID=agentos\r\n",1)
+            sent=old_input.replace(b"cat /stage\r",b"cat /etc/os-release\r",1)
+            self.assertEqual(v.transmitted_input(9,keyboard,aSystemIdentity=True),sent)
+            result=v.verify(current,sent,keyboard,aSystemIdentity=True)
+            self.assertEqual(result["system_identity_contract"],"os-release-v1")
+            self.assertNotIn("system_identity_contract",v.verify(old,old_input,keyboard))
+            for bad,bad_input in ((old,old_input),(current,old_input),(current,None),
+                                  (current.replace(b"ID=agentos",b"ID=wrong"),sent),
+                                  (current.replace(b"NAME=AgentOS\r\n",b""),sent),
+                                  (current.replace(b"cat /etc/os-release",b"cat /stage",1),sent)):
+                with self.assertRaises(v.VerificationError):
+                    v.verify(bad,bad_input,keyboard,aSystemIdentity=True)
+            with self.assertRaises(v.VerificationError):
+                v.verify(current,sent,keyboard)
+
     def test_named_cli_contract_is_explicit_and_checks_results(self):
         old=transcript()
         new=old.replace(b"service start|stop|restart core|flaky\r\n",

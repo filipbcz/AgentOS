@@ -26,7 +26,7 @@ int run_pipe_transfer(long deadline) {
     long pInput=os_call(SYS_DUP2,0,0,0);
     if (pInput!=0 && pInput!=-9) goto done;
     if (open_ro("/missing",8)!=-2 || open_ro("/data",5)!=-21 ||
-        open_ro("/stage/..",9)!=-20 || os_call(SYS_PIPE,(long)source,0,0)!=-14) goto done;
+        open_ro("/data/transfer.bin/..",21)!=-20 || os_call(SYS_PIPE,(long)source,0,0)!=-14) goto done;
     rc=2;
     if (os_call(SYS_PIPE,(long)ends,0,0) || !privateSlot(ends[0],pInput) ||
         !privateSlot(ends[1],pInput) || ends[0]==ends[1] || !closeFd(&ends[0]) ||

@@ -397,7 +397,7 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
     if managed_test is not None:
         drive_managed_test(process,capture,serial,managed_test)
         cli=session.managed_cli(managed_test)
-    for step in session.steps(shell, True, aServiceCli=cli):
+    for step in session.steps(shell, True, aServiceCli=cli,aSystemIdentity=True):
         if step["screenshot"]:
             qmp.screenshot(destination / "keyboard-before.ppm")
         offset = serial.stat().st_size
@@ -751,7 +751,7 @@ def boot(args):
                                                      else session.current_service_cli(supervisor_image)),
                                         aManagedTest=managed_test,aManagedAdoption=managed_test=="test",
                                         aManagedOomLayout=managed_oom_layout,
-                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False))
+                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":

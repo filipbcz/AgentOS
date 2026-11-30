@@ -28,7 +28,8 @@ def archive(entries):
     output = bytearray()
     for inode, (name, contents) in enumerate([*entries, ("TRAILER!!!", b"")]):
         path = name.encode("ascii")+b"\0"
-        fields = (inode,0o100644 if name==images.FLAKY_MANIFEST else 0o100755,0,0,1,0,len(contents),0,0,0,0,len(path),0)
+        mode=0o040755 if name=="etc" else 0o100644 if name in (images.FLAKY_MANIFEST,images.OS_RELEASE_PATH) else 0o100755
+        fields = (inode,mode,0,0,1,0,len(contents),0,0,0,0,len(path),0)
         output += b"070701"+b"".join(f"{f:08x}".encode("ascii") for f in fields)+path
         output += b"\0"*((-len(output))%4)
         output += contents
@@ -214,8 +215,7 @@ class ImageTests(unittest.TestCase):
         additions=[self.entries[-1],*self.additions,
                    (images.FLAKY_ELF,b"separately linked failure fixture"),
                    (images.FLAKY_MANIFEST,images.FLAKY_CONFIG),*fixtures.items()]
-        contract=images.CURRENT_ARCHIVE
-        self.assertEqual(contract,images.SINGLE_MANAGER)
+        contract=images.SINGLE_MANAGER
         control=archive(ordinary)
         kwargs={"contract":contract,"flaky_worker":b"separately linked failure fixture",
                 "service_config":images.FLAKY_CONFIG,"runtime_fixtures":fixtures}
@@ -234,6 +234,37 @@ class ImageTests(unittest.TestCase):
             self.check(control,archive([*old,*additions]),**kwargs)
         with self.assertRaises(images.VerificationError):
             self.check(control,archive([entry for entry in [*ordinary,*additions] if entry[0]!="init"]),**kwargs)
+
+    def test_system_identity_replaces_stage_in_distribution_and_foreground(self):
+        old=[entry for entry in self.entries[:-1] if entry[0] not in
+             ("orphan_parent",images.FLAKY_ELF,"manager",*images.RUNTIME_FIXTURES)]
+        ordinary=[entry for entry in old if entry[0]!="stage"]+[
+            ("etc",b""),(images.OS_RELEASE_PATH,b"NAME=AgentOS\nID=agentos\n")]
+        fixtures={n:v for n,v in self.entries if n in images.RUNTIME_FIXTURES}
+        additions=[self.entries[-1],*self.additions,
+                   (images.FLAKY_ELF,b"separately linked failure fixture"),
+                   (images.FLAKY_MANIFEST,images.FLAKY_CONFIG),*fixtures.items()]
+        contract=images.CURRENT_ARCHIVE
+        self.assertEqual(contract,images.SYSTEM_IDENTITY)
+        control=archive(ordinary)
+        kwargs={"contract":contract,"flaky_worker":b"separately linked failure fixture",
+                "service_config":images.FLAKY_CONFIG,"runtime_fixtures":fixtures}
+        self.assertEqual(set(images.verify_distribution(control,contract=contract)),
+                         {"etc","etc/os-release","init","shell","svc_alive","data"})
+        self.assertEqual(set(self.check(control,archive([*ordinary,*additions]),**kwargs)),
+                         {n for n,_ in ordinary})
+        for bad in (archive(old),archive([*ordinary,("stage",b"legacy")]),
+                    archive([entry for entry in ordinary if entry[0]!="etc"]),
+                    archive([(n,b"wrong" if n==images.OS_RELEASE_PATH else v) for n,v in ordinary]),
+                    control.replace(b"000081a4",b"000081ed",1)):
+            with self.assertRaises(images.VerificationError):
+                images.verify_distribution(bad,contract=contract)
+        with self.assertRaises(images.VerificationError):
+            images.verify_distribution(control,contract=images.SINGLE_MANAGER)
+        with self.assertRaises(images.VerificationError):
+            self.check(control,archive([*ordinary,*additions,("stage",b"legacy")]),**kwargs)
+        with self.assertRaises(images.VerificationError):
+            images.verify_archive_contract({"initramfs_contract":images.SINGLE_MANAGER},contract)
 
     def test_managed_pipe_service_is_a_distinct_minimal_archive(self):
         ordinary=[entry for entry in self.entries[:-1] if entry[0] not in ("orphan_parent",images.FLAKY_ELF)]
@@ -418,17 +449,31 @@ class ImageTests(unittest.TestCase):
             check(current,images.MANAGED_OOM,base=archive(clean))
         single=[entry for entry in clean if entry[0]!="manager"]
         single_current=[*single,*adopted,*pressure,*fixtures.items()]
-        def check_single(entries,contract=images.MANAGED_TEST,base=archive(single)):
+        def check_single(entries,contract=images.MANAGED_SINGLE_MANAGER,base=archive(single)):
             return check(entries,contract,base=base,runtime_fixtures=fixtures)
         self.assertEqual(set(check_single(single_current)),{n for n,_ in single})
         for entries,base,contract in (
-                (current,archive(clean),images.MANAGED_TEST),
-                (current,archive(single),images.MANAGED_TEST),
+                (current,archive(clean),images.MANAGED_SINGLE_MANAGER),
+                (current,archive(single),images.MANAGED_SINGLE_MANAGER),
                 (single_current,archive(single),images.MANAGED_STAGED_FIXTURES),
-                (single_current,archive(clean),images.MANAGED_TEST),
-                (single_current+[("fault",b"foreground only")],archive(single),images.MANAGED_TEST)):
+                (single_current,archive(clean),images.MANAGED_SINGLE_MANAGER),
+                (single_current+[("fault",b"foreground only")],archive(single),images.MANAGED_SINGLE_MANAGER)):
             with self.assertRaises(images.VerificationError):
                 check_single(entries,contract,base)
+        identified=[entry for entry in single if entry[0]!="stage"]+[
+            ("etc",b""),(images.OS_RELEASE_PATH,b"NAME=AgentOS\nID=agentos\n")]
+        identified_entries=[*identified,*adopted,*pressure,*fixtures.items()]
+        def check_identified(entries,contract=images.MANAGED_TEST,base=archive(identified)):
+            return check(entries,contract,base=base,runtime_fixtures=fixtures)
+        self.assertEqual(set(check_identified(identified_entries)),{n for n,_ in identified})
+        for entries,contract,base in (
+                (single_current,images.MANAGED_TEST,archive(single)),
+                (identified_entries,images.MANAGED_SINGLE_MANAGER,archive(identified)),
+                (identified_entries+[("stage",b"legacy")],images.MANAGED_TEST,archive(identified)),
+                ([(n,b"wrong" if n==images.OS_RELEASE_PATH else v) for n,v in identified_entries],
+                 images.MANAGED_TEST,archive(identified))):
+            with self.assertRaises(images.VerificationError):
+                check_identified(entries,contract,base)
         with self.assertRaises(images.VerificationError):
             check([*ordinary,*adopted,*pressure],images.MANAGED_ADOPTION)
         for changed in (extras,[*extras,(images.ADOPTION_RUNNER,b"wrong")]):

@@ -60,7 +60,8 @@ gcc-13 -std=c11 -O2 -Wall -Wextra -Werror "$root/scripts/tests/kernel-elf-host.c
 python3 "$root/scripts/verify-trap-return.py" kernel.elf
 # Preserve the exact linked ELF for symbolization of a real guest fault.
 cp kernel.elf "$out/kernel.elf"
-printf 'AgentOS stage 1\n' > stage
+mkdir -m 755 etc
+install -m 644 "$root/etc/os-release" etc/os-release
 for app in init shell svc_alive; do
     entry="$app"
     if [[ "$app" == svc_alive ]]; then entry=svc_worker; fi
@@ -75,7 +76,7 @@ for app in init shell svc_alive; do
     ld --build-id=none -z noexecstack -s -T "$root/user/user.ld" -o "$app" "${objects[@]}"
     python3 "$root/scripts/verify-user-abi.py" "$app"
 done
-files=(stage init shell svc_alive data)
+files=(etc etc/os-release init shell svc_alive data)
 touch -d @0 "${files[@]}"
 printf '%s\n' "${files[@]}" | cpio --quiet --reproducible --owner=0:0 -o -H newc > initramfs.cpio
 python3 "$root/scripts/verify-supervisor-image.py" --distribution-archive initramfs.cpio
@@ -128,7 +129,7 @@ receipt = {
     "rustc_version": run("/usr/bin/rustc", "--version"),
     "gcc_version": run("gcc-13", "-dumpfullversion"),
     "initramfs_sha256": digest(initrd),
-    "initramfs_contract": "optional-service-single-manager-v5",
+    "initramfs_contract": "optional-service-system-identity-v6",
     "artifacts": {
         name: digest(out / name)
         for name in ("agentos.unsigned.efi", "agentos.efi", "db.cer", "db.esl")

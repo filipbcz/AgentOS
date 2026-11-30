@@ -162,10 +162,14 @@ PID1_ONLY = "pid1-only-v2"
 OPTIONAL_SERVICE = "optional-service-v3"
 STAGED_FIXTURES = "optional-service-staged-fixtures-v4"
 SINGLE_MANAGER = "optional-service-single-manager-v5"
-RUNTIME_FIXTURE_CONTRACTS = (STAGED_FIXTURES, SINGLE_MANAGER)
+SYSTEM_IDENTITY = "optional-service-system-identity-v6"
+SINGLE_MANAGER_CONTRACTS = (SINGLE_MANAGER, SYSTEM_IDENTITY)
+RUNTIME_FIXTURE_CONTRACTS = (STAGED_FIXTURES, *SINGLE_MANAGER_CONTRACTS)
+OS_RELEASE_PATH = "etc/os-release"
+OS_RELEASE_BYTES = b"NAME=AgentOS\nID=agentos\n"
 OPTIONAL_CONTRACTS = (OPTIONAL_SERVICE, *RUNTIME_FIXTURE_CONTRACTS)
 PID1_CONTRACTS = (PID1_ONLY, *OPTIONAL_CONTRACTS)
-CURRENT_ARCHIVE = SINGLE_MANAGER
+CURRENT_ARCHIVE = SYSTEM_IDENTITY
 SUPERVISOR_FIXTURES = ("svc_ok","svc_fail","svc_hang")
 RUNTIME_FIXTURES = ("fault",*SUPERVISOR_FIXTURES)
 FLAKY_ELF = "svc_flaky"
@@ -180,8 +184,9 @@ MANAGED_MIGRATION = "managed-test-migration-v5"
 MANAGED_ADOPTION = "managed-test-adoption-v6"
 MANAGED_OOM = "managed-test-oom-v7"
 MANAGED_STAGED_FIXTURES = "managed-test-staged-fixtures-v8"
-MANAGED_TEST = "managed-test-single-manager-v9"
-MANAGED_RUNTIME_FIXTURE_CONTRACTS = (MANAGED_STAGED_FIXTURES, MANAGED_TEST)
+MANAGED_SINGLE_MANAGER = "managed-test-single-manager-v9"
+MANAGED_TEST = "managed-test-system-identity-v10"
+MANAGED_RUNTIME_FIXTURE_CONTRACTS = (MANAGED_STAGED_FIXTURES, MANAGED_SINGLE_MANAGER, MANAGED_TEST)
 TEST_SERVICE = "test-service"
 TEST_CONFIG = (b"AGENTOS-SERVICE 1\nname=test\nexec=/test-service\n"
                b"mode=oneshot\nchannel=release\nrestart-limit=1\n")
@@ -216,14 +221,22 @@ def verify_distribution(archive, *, contract=STAGED_TRANSFER):
         required.remove(FLAKY_ELF)
     if contract in RUNTIME_FIXTURE_CONTRACTS:
         required.difference_update(RUNTIME_FIXTURES)
-    if contract==SINGLE_MANAGER:
+    if contract in SINGLE_MANAGER_CONTRACTS:
         required.remove("manager")
+    if contract==SYSTEM_IDENTITY:
+        required.remove("stage")
+        required.update(("etc",OS_RELEASE_PATH))
     if contract not in PID1_CONTRACTS:
         required.add("orphan_parent")
     if contract==SHARED_TRANSFER:
         required.add(TRANSFER_PATH)
     else:
         require(set(distribution)==required,"Current distribution must contain only ordinary entries (no transfer fixture)")
+    if contract==SYSTEM_IDENTITY:
+        require(distribution["etc"][0][1]&0o170777==0o040755 and
+                distribution[OS_RELEASE_PATH][0][1]&0o170777==0o100644 and
+                distribution[OS_RELEASE_PATH][1]==OS_RELEASE_BYTES,
+                "Missing or invalid signed OS identity metadata")
     forbidden={"receiver","forktest","demand","service","ipc-test.h","client.c","service.c",
                RUNNER,PIPE_RUNNER,PIPE_RECEIVER,COW_RUNNER,DEMAND_RUNNER,ADOPTION_RUNNER,IPC_RUNNER,IPC_SERVICE,MIGRATION_RUNNER,"migration.c","migration-workload.c",
                FAULT_RUNNER,FAULT_PROBE,"fault-workload.c","fault-probe.S",
@@ -304,7 +317,8 @@ def verify_managed_contents(control, managed, kernel, control_cpio, managed_cpio
     # the presence or absence of any file. Older contracts remain readable.
     ordinary_contract={
         MANAGED_STAGED_FIXTURES:STAGED_FIXTURES,
-        MANAGED_TEST:SINGLE_MANAGER,
+        MANAGED_SINGLE_MANAGER:SINGLE_MANAGER,
+        MANAGED_TEST:SYSTEM_IDENTITY,
     }.get(contract,OPTIONAL_SERVICE)
     ordinary=verify_distribution(control_cpio,contract=ordinary_contract)
     entries=cpio_entries(managed_cpio)
@@ -695,7 +709,8 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
                 receipt.get("boot_roots")==boot_roots,"Missing explicitly verified boot root/orphan contract: "+variant)
         selected_cli=(session.SERVICE_CLI_STAGED if variant=="test" else session.SERVICE_CLI_ABSENT) if contract in OPTIONAL_CONTRACTS else service_cli
         result=session.verify(log,sent,True,cpus,aRuntimeProcess=True,aSupervisorImage=variant,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,aAdoptionContract=adoption_contract,aServiceCli=selected_cli,
-                              aStagedRuntimeFixtures=contract in RUNTIME_FIXTURE_CONTRACTS)
+                              aStagedRuntimeFixtures=contract in RUNTIME_FIXTURE_CONTRACTS,
+                              aSystemIdentity=contract==SYSTEM_IDENTITY)
         require(receipt.get("migration_contract")=="foreground-v1" and receipt.get("migration")==result["runtime_migration"],
                 "Missing explicitly verified migration contract: "+variant)
         require(receipt.get("fault_contract")=="staged-v1" and receipt.get("fault")==result["runtime_fault"],

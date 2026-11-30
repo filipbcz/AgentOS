@@ -31,7 +31,7 @@ static long mockCall(long op,long a,long b,long c) {
         assert(!c);
         if(b==8 && !memcmp((char *)a,"/missing",8))return -2;
         if(b==5 && !memcmp((char *)a,"/data",5))return -21;
-        if(b==9 && !memcmp((char *)a,"/stage/..",9))return -20;
+        if(b==21 && !memcmp((char *)a,"/data/transfer.bin/..",21))return -20;
         assert(b==sizeof(source)-1 && !memcmp((char *)a,source,b));
         assert(gChild && gFds[0]==gInput);
         {int fd=allocFd(regular);assert(fd==(gInput==empty?0:3));return fd;}

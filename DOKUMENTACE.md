@@ -214,7 +214,7 @@ READY má omezenou lhůtu (5 s), správce ověřuje identitu skutečného potomk
 | --- | --- |
 | `help`, `pid` | Nápověda a PID shellu |
 | `echo TEXT` | Výstup textu |
-| `cat PATH` | Čtení initramfs, např. `cat /stage` |
+| `cat PATH` | Čtení initramfs, např. `cat /etc/os-release` (identifikace systému) |
 | `run PATH` | Nativní ELF, zdědí jen stdio, čeká na skutečný exit |
 | `services` | Stav registru a počty pokusů |
 | `service status NAME` | Stav služby a poslední výsledek |

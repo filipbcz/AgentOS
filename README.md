@@ -5,7 +5,7 @@ AgentOS je vyvíjený nativní 64bitový operační systém pro x86-64 s vlastn�
 ## Co už lze vyzkoušet
 
 - Vlastní podepsaný UEFI obraz s jádrem a initramfs.
-- Textový shell přes COM1 a PS/2/GOP: `help`, `pid`, `echo`, `cat /stage`, `services` a `exit`.
+- Textový shell přes COM1 a PS/2/GOP: `help`, `pid`, `echo`, `cat /etc/os-release`, `services` a `exit`.
 - Nativní ELF programy, izolaci procesů, plánování více CPU, demand paging, copy-on-write, roury a lokální zprávové IPC.
 - Správu služeb a jejich životního cyklu. Oddělený vývojový obraz umožňuje ručně spustit ověřovací službu `test`.
 

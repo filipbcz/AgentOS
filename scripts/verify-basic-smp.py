@@ -100,7 +100,7 @@ def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
     require(kernel==(out/"kernel.elf").read_bytes() and cpio==(out/"initramfs.cpio").read_bytes(),
             "Actual signed payload differs from build")
     entries=images.verify_distribution(cpio,contract=contract)
-    expected_counts={images.SINGLE_MANAGER:5,images.STAGED_FIXTURES:6,images.OPTIONAL_SERVICE:10,
+    expected_counts={images.SYSTEM_IDENTITY:6,images.SINGLE_MANAGER:5,images.STAGED_FIXTURES:6,images.OPTIONAL_SERVICE:10,
                      images.SHARED_TRANSFER:13,images.PID1_ONLY:11,
                      images.STAGED_TRANSFER:12}
     require(len(entries)==expected_counts[contract],"Unexpected distribution entries")

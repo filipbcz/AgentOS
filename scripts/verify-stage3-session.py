@@ -238,7 +238,7 @@ def optional_commands(present):
     ]
 
 
-def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
+def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL,aSystemIdentity=False):
     require(aServiceCli in SERVICE_CLI_CONTRACTS,"Unknown service CLI contract")
     pServiceHelp = ("service start|stop|restart|status NAME\r\n" if aServiceCli!=SERVICE_CLI_HISTORICAL
                     else "service start|stop|restart core|flaky\r\n")
@@ -252,6 +252,7 @@ def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
     pCommands = [
         ("help",pHelp), ("pid",str(aPid)+"\r\n"),
         ("echo shell-ox\x08k","shell-ok\r\n"),
+        ("cat /etc/os-release","NAME=AgentOS\r\nID=agentos\r\n") if aSystemIdentity else
         ("cat /stage","AgentOS stage 1\r\n"),
         ("cat /missing","cat: open failed (-2)\r\n"),
         ("run /missing","run: spawn failed (-2)\r\n"),
@@ -313,9 +314,9 @@ def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
     return pSteps
 
 
-def transmitted_input(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
+def transmitted_input(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL,aSystemIdentity=False):
     return b"".join((pStep["command"]+"\r").encode("ascii")
-                    for pStep in steps(aPid,aKeyboard,aServiceCli=aServiceCli) if pStep["transport"]=="serial")
+                    for pStep in steps(aPid,aKeyboard,aServiceCli=aServiceCli,aSystemIdentity=aSystemIdentity) if pStep["transport"]=="serial")
 
 
 def without_kernel_events(aBytes):
@@ -482,7 +483,8 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False):
+           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False):
+    require(not aSystemIdentity or aInput is not None,"System identity evidence requires actual transmitted bytes")
     require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
     require(not aManagedAdoption or aManagedTest=="test","Managed adoption requires explicit test session")
     require(aManagedOomLayout is None or (aManagedTest=="test" and aManagedAdoption),
@@ -734,7 +736,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             "Missing, duplicated or out-of-scenario unmanaged collection")
     pClean = without_kernel_events(pInteractive)
     pExpected = b"".join(
-        pStep["pattern"].encode("ascii") for pStep in steps(pShell,aKeyboard,aServiceCli=aServiceCli))
+        pStep["pattern"].encode("ascii") for pStep in steps(pShell,aKeyboard,aServiceCli=aServiceCli,aSystemIdentity=aSystemIdentity))
     require(re.fullmatch(pExpected,pClean) is not None,
             "Incorrect extended command echo/response/state sequence")
     pIdle = verify_idle(pClean,pTimerCpus,aClockMaintenanceMs)
@@ -755,7 +757,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             pPrefix+=ADOPTION_INPUT
             if aSupervisorImage=="test":
                 pPrefix+=adoption_bytes(aCpus,aAdoptionContract)
-        require(aInput==pManagedInput+pPrefix+transmitted_input(pShell,aKeyboard,aServiceCli=aServiceCli),"Captured transmitted UART bytes differ from scenario")
+        require(aInput==pManagedInput+pPrefix+transmitted_input(pShell,aKeyboard,aServiceCli=aServiceCli,aSystemIdentity=aSystemIdentity),"Captured transmitted UART bytes differ from scenario")
     if aServiceCli==SERVICE_CLI_MANAGED:
         require(not KERNEL_EVENT.search(pInteractive),"Unexpected process activity after managed completion")
         pExits=[]
@@ -838,6 +840,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 "Unexpected data after kernel session completion")
     result={"root_pid":pRoot,"shell_pid":pShell,"core_pid":pCorePid,
             "restarted_pids":sorted(int(pMatch[1],16) for pMatch in pExits),"idle":pIdle}
+    if aSystemIdentity:
+        result["system_identity_contract"]="os-release-v1"
     if aServiceCli!=SERVICE_CLI_HISTORICAL:
         result["service_cli_contract"]=aServiceCli
     if aServiceCli in OPTIONAL_CLI:
@@ -874,6 +878,7 @@ def main():
     pParser.add_argument("--cpus",type=int,choices=(1,2))
     pParser.add_argument("--plan-pid",type=int)
     pParser.add_argument("--runtime-process-regression",action="store_true")
+    pParser.add_argument("--system-identity",action="store_true",help="Explicit OS identity file contract (no historical /stage)")
     pParser.add_argument("--staged-runtime-fixtures",action="store_true",
                          help="Explicit current archive contract, runtime fixtures absent from ordinary image")
     pParser.add_argument("--supervisor-image",choices=("control","test"))
@@ -891,7 +896,7 @@ def main():
         require(not pArgs.runtime_process_regression and pArgs.supervisor_image is None and
                 pArgs.managed_test is None,"Separate process regression uses the QEMU test driver")
         require(pArgs.plan_pid>1,"Invalid shell PID for input plan")
-        print(json.dumps({"steps":steps(pArgs.plan_pid,pArgs.keyboard,aServiceCli=pArgs.service_cli),
+        print(json.dumps({"steps":steps(pArgs.plan_pid,pArgs.keyboard,aServiceCli=pArgs.service_cli,aSystemIdentity=pArgs.system_identity),
                           "kernel_event_pattern":KERNEL_EVENT.pattern.decode(),
                           "worker_exit_pattern":EXIT.pattern.decode(),
                           "stop_pattern":SESSION_STOP.pattern.decode()}))
@@ -915,7 +920,8 @@ def main():
                          aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract,
                          aServiceCli=pArgs.service_cli,aManagedTest=pArgs.managed_test,
                          aManagedAdoption=pArgs.managed_adoption or pManagedLayout is not None,
-                         aManagedOomLayout=pManagedLayout,aStagedRuntimeFixtures=pArgs.staged_runtime_fixtures)
+                         aManagedOomLayout=pManagedLayout,aStagedRuntimeFixtures=pArgs.staged_runtime_fixtures,
+                         aSystemIdentity=pArgs.system_identity)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1
