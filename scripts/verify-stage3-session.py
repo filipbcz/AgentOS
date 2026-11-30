@@ -528,7 +528,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         require(re.search(rb"AGENTOS IPC (?!TEST )",aLog) is None,
                 "Historical boot IPC evidence is forbidden in current signed images")
     require(aLog.count(b"AGENTOS TEST RUNNER ")==
-            (5+int(aFaultStaged))*int(aSupervisorImage=="test")+2*int(aManagedTest=="test"),
+            (5+int(aFaultStaged))*int(aSupervisorImage=="test")+3*int(aManagedTest=="test"),
             "Unexpected runner invocation outside its authenticated interval")
     if aSupervisorImage!="test" and aManagedTest!="test":
         require(not any(marker in aLog for marker in pWorkloadMarkers
@@ -595,17 +595,12 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 pInteractive=pInteractive[pConsumed:]
                 pManagedInput=managed.absent_input()
             else:
-                pManagedProof={"present":True,"invocations":[]}
-                for command in ("start","restart"):
-                    pConsumed,pInvocation,pNewPids=managed.verify_natural(
-                        pInteractive,pShell,pShellCr3,pPrior|pPrefixPids,
-                        bootCpuRoster(aLog,aCpus),command=command,
-                        initially_completed=command=="restart",manager_cr3=pManagedRootCr3)
-                    pManagedProof["invocations"].append(pInvocation)
-                    pPrefixPids.update(pNewPids)
-                    pManagedInput+=managed.natural_input(command,pInvocation["status_queries"])
-                    pManagedLog+=pInteractive[:pConsumed]
-                    pInteractive=pInteractive[pConsumed:]
+                pConsumed,pManagedProof,pNewPids,pManagedInput=managed.verify_lifecycle(
+                    pInteractive,pShell,pShellCr3,pPrior|pPrefixPids,
+                    bootCpuRoster(aLog,aCpus),pManagedRootCr3)
+                pPrefixPids.update(pNewPids)
+                pManagedLog=pInteractive[:pConsumed]
+                pInteractive=pInteractive[pConsumed:]
         except managed.VerificationError as error:
             raise VerificationError(f"Invalid managed test evidence: {error}") from error
         require(aLog[pStart:pStart+len(pManagedLog)]==pManagedLog and

@@ -266,20 +266,45 @@ def drive_managed_test(process,capture,serial,variant):
         for command,reply in managed.absent_steps():
             exchange(command,(reply,))
         return
-    for action in ("start","restart"):
-        exchange(b"service status test\r",(managed.STOPPED if action=="start" else managed.COMPLETE,))
+    def activate(action,initial):
+        exchange(b"service status test\r",(initial,))
         offset=serial.stat().st_size
-        exchange(("service "+action+" test\r").encode("ascii"),
-                 (managed.registry(b"test: starting (attempts=1)\r\n"),))
+        exchange(("service "+action+" test\r").encode("ascii"),(managed.starting(),))
+        return offset
+
+    def natural(offset):
         wait_session(process,capture,serial,
             lambda data:managed.SUMMARY_EXIT.search(data[offset:]),
             "actual managed pipe runner and service exit",45)
         for _ in range(managed.MAX_STATUS_QUERIES):
             reply=exchange(b"service status test\r",(managed.RUNNING,managed.COMPLETE))
             if reply==managed.COMPLETE:
-                break
-        else:
-            raise TimeoutError("Manager did not collect the managed service scope")
+                return
+        raise TimeoutError("Manager did not collect the managed service scope")
+
+    for action,initial in (("start",managed.STOPPED),("restart",managed.COMPLETE)):
+        natural(activate(action,initial))
+    for action,initial in (("stop",managed.COMPLETE),("restart",managed.STOPPED_KILLED)):
+        offset=activate("start",initial)
+        observed=wait_session(process,capture,serial,
+            lambda data:managed.SCOPE_LIVE.search(data[offset:]),
+            "actual live bounded fork/wait scope",10)
+        live=managed.SCOPE_LIVE.search(observed[offset:])
+        service=int(live[1],16)
+        exchange(b"service status test\r",(managed.RUNNING,))
+        cancel_offset=serial.stat().st_size
+        command=("service "+action+" test\r").encode()
+        print(f"QEMU managed active {action}: PID={service}",flush=True)
+        capture.send(command)
+        def cancelled(data):
+            try:
+                managed.cancellation_reply(data[cancel_offset:],service,action)
+                return True
+            except managed.VerificationError:
+                return False
+        wait_session(process,capture,serial,cancelled,"actual active "+action+" and manager result",30)
+        if action=="restart":
+            natural(cancel_offset)
 
 
 def run_session(process, capture, qmp, destination, runtime_process_regression=False,

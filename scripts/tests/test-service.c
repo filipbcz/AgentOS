@@ -1,11 +1,11 @@
-/* Standalone managed regression service. The first scope is pipe-runner,
- * not the complete regression suite. Never linked into ordinary initramfs. */
+/* Standalone managed regression service: bounded fork/wait lifecycle and
+ * pipe transfer. Never linked into ordinary initramfs. */
 #include "../../user/service_ready.h"
 #include "../../user/write_all.h"
 
-enum { clientBudgetMs=20000, cleanupBudgetMs=5000 };
+enum { clientBudgetMs=20000, cleanupBudgetMs=5000, scopeHoldMs=2500, scopeProbeMs=50 };
 enum { testComplete=0, testPrecheck=1, testReady=2, testClose=3,
-       testClock=4, testSpawn=5, testWait=6, testClient=7, testCleanup=8 };
+       testClock=4, testSpawn=5, testWait=6, testClient=7, testCleanup=8, testScope=9 };
 struct testResult {
     long fPid, fChild, fStatus, fReap, fCleanup;
     unsigned fPhase, fCollected, fDirectEmpty;
@@ -79,6 +79,69 @@ static int testSummary(const struct testResult *aResult) {
     return pPass?0:1;
 }
 
+/* Test-only native workload. The grandchild sleeps until a real shared-clock
+ * deadline; its parent first proves a timed wait does not consume a live
+ * child, then collects it normally. No terminal input or manager protocol
+ * is involved. A user can interrupt the service during this finite test. */
+static int scopeLine(char *aLine,unsigned aLength,const unsigned long *aValues,unsigned aCount) {
+    unsigned pField=0;
+    for (unsigned i=0;i<aLength && pField<aCount;i++) {
+        if (aLine[i]=='=') { format_hex(aLine+i+1,aValues[pField++],16);i+=16; }
+    }
+    return pField==aCount && writeAll(aLine,aLength);
+}
+
+static int scopeStats(long aParent,unsigned long *aStats) {
+    long pPid=os_call(SYS_GETPID,0,0,0);
+    return pPid>aParent && os_call(SYS_SCHED_STATS,(long)aStats,64,0)==0 &&
+           aStats[0]==1 && aStats[2]>0 && aStats[6]==(unsigned long)pPid &&
+           aStats[7]==(unsigned long)aParent;
+}
+
+static int runScopeGrandchild(long aParent,long aUntil) {
+    unsigned long pStats[8];
+    if (!scopeStats(aParent,pStats) || os_call(SYS_CHILD_AFTER,0,0,0)!=-10) return 1;
+    long pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
+    if (pNow<0 || pNow>=aUntil || os_call(SYS_SLEEP_UNTIL,aUntil,0,0)!=0) return 2;
+    pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
+    return pNow>=aUntil?0:3;
+}
+
+static int runScopeChild(long aService) {
+    unsigned long pStats[8];
+    if (!scopeStats(aService,pStats) || os_call(SYS_CHILD_AFTER,0,0,0)!=-10) return 1;
+    long pPid=(long)pStats[6];
+    long pLimit=testDeadline(scopeHoldMs+cleanupBudgetMs);
+    if (pLimit<0) return 2;
+    long pUntil=pLimit-cleanupBudgetMs;
+    long pGrand=os_call(SYS_FORK,0,0,0);
+    if (pGrand<0) return 3;
+    if (pGrand==0) return runScopeGrandchild(pPid,pUntil);
+    if (pGrand<=pPid) return 3;
+    long pProbe=testDeadline(scopeProbeMs);
+    if (pProbe<0 || pProbe>=pUntil ||
+        os_call(SYS_WAIT_CHILD_UNTIL,pGrand,pProbe,0)!=-110 ||
+        os_call(SYS_TRY_WAIT,pGrand,0,0)!=-11 ||
+        os_call(SYS_CHILD_AFTER,0,0,0)!=pGrand ||
+        !scopeStats(aService,pStats)) return 4;
+    long pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
+    if (pNow<pProbe || pNow>pUntil-1000) return 5;
+    char pLive[]="AGENTOS TEST SCOPE LIVE SERVICE=0000000000000000 CHILD=0000000000000000 GRANDCHILD=0000000000000000 APIC=0000000000000000 CPUS=0000000000000000 MS=0000000000000000 UNTIL=0000000000000000\r\n";
+    const unsigned long pLiveValues[]={(unsigned long)aService,(unsigned long)pPid,(unsigned long)pGrand,
+        pStats[1],pStats[2],(unsigned long)pNow,(unsigned long)pUntil};
+    if (!scopeLine(pLive,sizeof(pLive)-1,pLiveValues,7)) return 6;
+    long pStatus=os_call(SYS_WAIT_CHILD_UNTIL,pGrand,pLimit,0);
+    if (pStatus!=0) return 7;
+    long pSecond=os_call(SYS_TRY_WAIT,pGrand,0,0);
+    long pDirect=os_call(SYS_CHILD_AFTER,0,0,0);
+    pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
+    if (pSecond!=-10 || pDirect!=-10 || pNow<pUntil || pNow>pLimit) return 8;
+    char pReap[]="AGENTOS TEST SCOPE REAP CHILD=0000000000000000 GRANDCHILD=0000000000000000 STATUS=0000000000000000 SECOND=0000000000000000 DIRECT=0000000000000000 MS=0000000000000000\r\n";
+    const unsigned long pReapValues[]={(unsigned long)pPid,(unsigned long)pGrand,(unsigned long)pStatus,
+        (unsigned long)pSecond,(unsigned long)pDirect,(unsigned long)pNow};
+    return scopeLine(pReap,sizeof(pReap)-1,pReapValues,6)?0:9;
+}
+
 int runTestService(void) {
     struct testResult pResult={.fPhase=testPrecheck};
     pResult.fPid=os_call(SYS_GETPID,0,0,0);
@@ -105,7 +168,20 @@ int runTestService(void) {
     pResult.fPhase=testClock;
     long pUntil=testDeadline(clientBudgetMs);
     if (pUntil<0) { pResult.fStatus=pUntil;return testSummary(&pResult); }
-    pResult.fPhase=testSpawn;
+    pResult.fPhase=testScope;
+    pStatus=os_call(SYS_FORK,0,0,0);
+    if (pStatus==0) return runScopeChild(pResult.fPid);
+    if (pStatus<0) { pResult.fStatus=pStatus;return testSummary(&pResult); }
+    pResult.fChild=pStatus;
+    pResult.fDirectEmpty=0;
+    pStatus=os_call(SYS_WAIT_CHILD_UNTIL,pResult.fChild,pUntil,0);
+    pResult.fStatus=pStatus;
+    if (pStatus<0) testCancel(&pResult);
+    else testCollect(&pResult,pStatus);
+    testCheckChildren(&pResult);
+    if (pStatus!=0 || !pResult.fCollected || !pResult.fDirectEmpty || pResult.fCleanup)
+        return testSummary(&pResult);
+    pResult=(struct testResult){.fPid=pResult.fPid,.fDirectEmpty=1,.fPhase=testSpawn};
     static const char pPath[]="/pipe-runner";
     pStatus=os_call(SYS_SPAWN_FLAGS,(long)pPath,sizeof(pPath)-1,SPAWN_STDIO_ONLY);
     if (pStatus<=0) {

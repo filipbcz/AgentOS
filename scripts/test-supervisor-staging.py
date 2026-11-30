@@ -659,7 +659,8 @@ def adoption_transcript(shell=9,runner=100,apics=(7,),*,coverage=False):
 
 class RuntimeTests(unittest.TestCase):
     def managed_fixture(self, service=19, runner=20, apics=(7,), *,
-                        initially_completed=False, command="start", polls=1):
+                        initially_completed=False, command="start", polls=1,
+                        scope=False, already_started=False):
         # Independent synthetic records only; not a QEMU run. Do not use
         # managed's expected-byte helpers to generate the fixture.
         initial=(b"test: completed (attempts=1, last-result=0)\r\n"
@@ -683,9 +684,37 @@ class RuntimeTests(unittest.TestCase):
                  " STATUS=0000000000000000\r\n").encode()
         status=(b"service status test\r\n"
                 b"test: running (attempts=1, last-result=none)\r\nagentos> ")*polls
-        return (start+raw+summary+status+
+        scope_log=b""
+        if scope:
+            scope_log=self.scope_fixture(service,apics[0],len(apics),natural=True)
+        return ((b"" if already_started else start)+scope_log+raw+summary+status+
                 b"service status test\r\n"
                 b"test: completed (attempts=1, last-result=0)\r\nagentos> ")
+
+    def scope_fixture(self,service,apic,cpus,*,natural):
+        child,grand=service+1,service+2
+        data=(f"AGENTOS TEST SCOPE LIVE SERVICE={service:016x} CHILD={child:016x}"
+              f" GRANDCHILD={grand:016x} APIC={apic:016x} CPUS={cpus:016x}"
+              " MS=0000000000000100 UNTIL=00000000000009fc\r\n").encode()
+        if natural:
+            data+=(f"AGENTOS USER EXIT PID={grand:016x} CR3=0000000000b00000 STATUS=0000000000000000\r\n"
+                   f"AGENTOS TEST SCOPE REAP CHILD={child:016x} GRANDCHILD={grand:016x}"
+                   " STATUS=0000000000000000 SECOND=fffffffffffffff6 DIRECT=fffffffffffffff6 MS=00000000000009fc\r\n"
+                   f"AGENTOS USER EXIT PID={child:016x} CR3=0000000000c00000 STATUS=0000000000000000\r\n").encode()
+        return data
+
+    def cancelled_fixture(self,service,apics,action,*,after_stop):
+        initial=(b"test: stopped (attempts=0, last-result=137)\r\n" if after_stop else
+                 b"test: completed (attempts=1, last-result=0)\r\n")
+        starting=(b"core: running (attempts=1)\r\ntest: starting (attempts=1)\r\n"
+                  b"shell: running (attempts=1)\r\nagentos> ")
+        reply=(starting if action=="restart" else
+               starting.replace(b"starting (attempts=1)",b"stopped (attempts=0)"))
+        return (b"service status test\r\n"+initial+b"agentos> service start test\r\n"+starting+
+                self.scope_fixture(service,apics[0],len(apics),natural=False)+
+                b"service status test\r\ntest: running (attempts=1, last-result=none)\r\nagentos> "+
+                ("service "+action+" test\r\n").encode()+
+                (f"AGENTOS USER KILL PID={service:016x} PARENT=0000000000000001 STATUS=0000000000000089\r\n").encode()+reply)
 
     def test_managed_natural_pipe_preserves_per_cpu_and_actual_completion(self):
         for apics in ((7,),(7,13)):
@@ -784,10 +813,14 @@ class RuntimeTests(unittest.TestCase):
     def test_managed_full_session_requires_raw_input_and_frame_cleanup(self):
         fixture=load("test-verify-stage3-session.py")
         for apics in ((7,),(7,13)):
-            first=self.managed_fixture(apics=apics,polls=1)
-            second=self.managed_fixture(service=100,runner=101,apics=apics,
-                       initially_completed=True,command="restart",polls=0)
-            prefix=first+second
+            first=self.managed_fixture(service=19,runner=22,apics=apics,polls=1,scope=True)
+            second=self.managed_fixture(service=100,runner=103,apics=apics,
+                       initially_completed=True,command="restart",polls=0,scope=True)
+            stop=self.cancelled_fixture(200,apics,"stop",after_stop=False)
+            restart=self.cancelled_fixture(300,apics,"restart",after_stop=True)
+            third=self.managed_fixture(service=400,runner=403,apics=apics,polls=0,
+                       initially_completed=True,command="restart",scope=True,already_started=True)
+            prefix=first+second+stop+restart+third
             base=fixture.transcript(True).replace(fixture.HELP.encode(),fixture.NAMED_HELP.encode(),1)
             cut=base.index(b"services\r\ncore: running")
             keyboard=base.index(b"echo ps2-ox\b \bk\r\n")
@@ -812,13 +845,19 @@ class RuntimeTests(unittest.TestCase):
             log=boot+(base[:cut]+middle+base[keyboard:]).replace(session.READY,session.READY+prefix,1)
             sent=(b"service status test\rservice start test\rservice status test\rservice status test\r"
                   b"service status test\rservice restart test\rservice status test\r"
+                  b"service status test\rservice start test\rservice status test\rservice stop test\r"
+                  b"service status test\rservice start test\rservice status test\rservice restart test\r"
+                  b"service status test\r"
                   b"help\rpid\recho shell-ox\x08k\rcat /stage\rcat /missing\rrun /missing\rno-such-command\r"+
                   b"".join(cmd.encode()+b"\r" for cmd,_ in replies))
             def verify(raw,actual):
                 return session.verify(raw,actual,True,len(apics),aMigrationStaged=True,
                          aFaultStaged=True,aServiceCli=session.SERVICE_CLI_MANAGED,aManagedTest="test")
             proof=verify(log,sent)["managed_test"]
-            self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,100])
+            self.assertEqual([i["service_pid"] for i in proof["invocations"]],[19,100,400])
+            self.assertEqual([(i["service_pid"],i["action"]) for i in proof["cancellations"]],
+                             [(200,"stop"),(300,"restart")])
+            self.assertEqual(proof["invocations"][2]["scope"]["grandchild_pid"],402)
             lo,hi=proof["interval_bytes"]
             self.assertEqual(log[lo:hi],prefix)
             for bad,actual in (
@@ -827,7 +866,13 @@ class RuntimeTests(unittest.TestCase):
                     (log.replace(b"AGENTOS SHELL READY\r\n",b"AGENTOS TEST unexpected\r\nAGENTOS SHELL READY\r\n",1),sent),
                     (log.replace(b"CR3=0000000000800000",b"CR3=0000000000400000",1),sent),
                     (log.replace(b"service stop test\r\n",b"AGENTOS USER EXIT PID=0000000000000999 CR3=0000000000a00000 STATUS=0000000000000000\r\nservice stop test\r\n",1),sent),
-                    (log.replace(b"test: stopped (attempts=0, last-result=0)",b"test: completed (attempts=1, last-result=0)",1),sent)):
+                    (log.replace(b"test: stopped (attempts=0, last-result=0)",b"test: completed (attempts=1, last-result=0)",1),sent),
+                    (log.replace(b"test: stopped (attempts=0, last-result=137)",b"test: stopped (attempts=0, last-result=0)",1),sent),
+                    (log.replace(b"PID=00000000000000c8 PARENT=0000000000000001 STATUS=0000000000000089",b"PID=00000000000000c9 PARENT=0000000000000001 STATUS=0000000000000089",1),sent),
+                    (log.replace(b"AGENTOS TEST SCOPE LIVE SERVICE=000000000000012c",b"AGENTOS TEST SCOPE LIVE SERVICE=00000000000000c8",1),sent),
+                    (log.replace(b"SECOND=fffffffffffffff6",b"SECOND=0000000000000000",1),sent),
+                    (log.replace(b"UNTIL=00000000000009fc",b"UNTIL=0000000000000101",1),sent),
+                    (log.replace(stop,stop+b"AGENTOS USER EXIT PID=00000000000000c9 CR3=0000000000c00000 STATUS=0000000000000000\r\n",1),sent)):
                 with self.assertRaises(session.VerificationError):
                     verify(bad,actual)
 

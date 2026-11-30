@@ -1,4 +1,4 @@
-"""Strict host-side verification of the first managed pipe service invocation.
+"""Strict host-side verification of managed pipe and bounded scope invocations.
 
 Consumes actual COM1 bytes after an established authenticated shell prompt.
 The caller must separately verify signed image identity, boot, exact sent
@@ -47,6 +47,99 @@ def registry(state):
             b"shell: running (attempts=1)\r\n"+PROMPT)
 
 
+SCOPE_LIVE=re.compile(
+    rb"AGENTOS TEST SCOPE LIVE SERVICE=("+HEX+rb") CHILD=("+HEX+rb") GRANDCHILD=("+HEX+
+    rb") APIC=("+HEX+rb") CPUS=("+HEX+rb") MS=("+HEX+rb") UNTIL=("+HEX+rb")\r\n")
+SCOPE_REAP=re.compile(
+    rb"AGENTOS TEST SCOPE REAP CHILD=("+HEX+rb") GRANDCHILD=("+HEX+
+    rb") STATUS=0000000000000000 SECOND=fffffffffffffff6 DIRECT=fffffffffffffff6 MS=("+HEX+rb")\r\n")
+SCOPE_EXIT=re.compile(rb"AGENTOS USER EXIT PID=("+HEX+rb") CR3=("+HEX+rb") STATUS=0000000000000000\r\n")
+STOPPED_KILLED=b"test: stopped (attempts=0, last-result=137)\r\n"+PROMPT
+
+
+def starting():
+    return registry(b"test: starting (attempts=1)\r\n")
+
+
+def stopped():
+    return registry(b"test: stopped (attempts=0)\r\n")
+
+
+def activate(data, initial, command):
+    require(command in ("start","restart"),"Invalid managed activation")
+    prefix=STATUS+initial+("service "+command+" test\r\n").encode()+starting()
+    require(data.startswith(prefix),"Missing explicit activation from the expected service state")
+    return len(prefix)
+
+
+def scope_live(data,offset,prior,apics):
+    match=SCOPE_LIVE.match(data,offset)
+    require(match is not None,"Missing actual live fork/wait scope")
+    service,child,grand,apic,cpus,ms,until=(int(x,16) for x in match.groups())
+    require(service>max(set(prior)|{1}) and service<child<grand and
+            apic in apics and cpus==len(apics) and 1000<=until-ms<=2500,
+            "Foreign scope PID, CPU, or invalid bounded wait")
+    return match.end(),{"service_pid":service,"child_pid":child,"grandchild_pid":grand,
+                        "apic":apic,"sample_ms":ms,"until_ms":until}
+
+
+def scope_natural(data,offset,prior,apics,live_roots):
+    offset,proof=scope_live(data,offset,prior,apics)
+    grand=SCOPE_EXIT.match(data,offset)
+    require(grand is not None,"Missing actual grandchild exit")
+    reap=SCOPE_REAP.match(data,grand.end())
+    require(reap is not None,"Missing actual grandchild collection")
+    child=SCOPE_EXIT.match(data,reap.end())
+    require(child is not None,"Missing actual direct child exit")
+    grand_pid,grand_cr3=(int(x,16) for x in grand.groups())
+    child_pid,child_cr3=(int(x,16) for x in child.groups())
+    reaper,collected,ms=(int(x,16) for x in reap.groups())
+    require(grand_pid==proof["grandchild_pid"]==collected and
+            child_pid==proof["child_pid"]==reaper and
+            proof["until_ms"]<=ms<=proof["until_ms"]+5000 and
+            grand_cr3!=child_cr3 and all(x>0 and x%4096==0 and x not in live_roots
+                                         for x in (grand_cr3,child_cr3)),
+            "Foreign child, early completion or alias of live address space")
+    proof.update(child_cr3=child_cr3,grandchild_cr3=grand_cr3,collected_ms=ms)
+    return child.end(),proof
+
+
+def cancellation_reply(data,service,action):
+    """Consume real KILL request and authenticated command response.
+    The kernel logs the leader request, not each detached descendant.
+    No synthetic KILLs or other rewritten guest evidence."""
+    require(action in ("stop","restart"),"Invalid scope cancellation command")
+    echo=("service "+action+" test\r\n").encode()
+    reply=stopped() if action=="stop" else starting()
+    kill=(f"AGENTOS USER KILL PID={service:016x} PARENT=0000000000000001"
+          " STATUS=0000000000000089\r\n").encode()
+    length=len(echo)+len(kill)+len(reply)
+    view=data[:length]
+    at=view.find(kill)
+    require(len(view)==length and at>=len(echo) and
+            view[:at]+view[at+len(kill):]==echo+reply,
+            "Missing or foreign actual cancellation and manager reply")
+    return length
+
+
+def verify_cancel(data,prior,apics,initial,action):
+    offset=activate(data,initial,"start")
+    offset,proof=scope_live(data,offset,prior,apics)
+    require(data.startswith(STATUS+RUNNING,offset),
+            "Cancellation did not target a running invocation")
+    offset+=len(STATUS+RUNNING)
+    offset+=cancellation_reply(data[offset:],proof["service_pid"],action)
+    proof.update(action=action,leader_kill_requested=True,
+                 manager_state="stopped" if action=="stop" else "starting")
+    return offset,proof,{proof[k] for k in ("service_pid","child_pid","grandchild_pid")}
+
+
+def cancel_input(action):
+    require(action in ("stop","restart"),"Invalid cancellation input")
+    return (b"service status test\rservice start test\rservice status test\r"+
+            ("service "+action+" test\r").encode())
+
+
 def absent_steps():
     listing=registry(b"optional: unavailable (attempts=0)\r\n")
     return [(b"services\r",listing),
@@ -75,7 +168,8 @@ def verify_absent(data):
 
 
 def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
-                   command="start", initially_completed=False, manager_cr3=None):
+                   command="start", initially_completed=False, manager_cr3=None,
+                   scope=False, already_started=False):
     """Consume a successful invocation through the actual manager result.
 
     The raw prefix starts with the explicit STATUS/START (or RESTART after
@@ -94,11 +188,13 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
             manager_cr3!=shell_cr3),"Invalid live PID1 address space")
     live_roots=(shell_cr3,) if manager_cr3 is None else (shell_cr3,manager_cr3)
     seen=set(prior_pids)|{1,shell}
-    expected=(STATUS+(COMPLETE if initially_completed else STOPPED)+
-              ("service "+command+" test\r\n").encode("ascii")+
-              registry(b"test: starting (attempts=1)\r\n"))
-    require(data.startswith(expected),"Missing explicit activation from the expected service state")
-    offset=len(expected)
+    require(not already_started or (scope and command=="restart" and initially_completed),
+            "Unverified already-started invocation")
+    offset=0 if already_started else activate(data,COMPLETE if initially_completed else STOPPED,command)
+    scope_proof=None
+    if scope:
+        offset,scope_proof=scope_natural(data,offset,seen,set(apics),live_roots)
+        seen.update(scope_proof[k] for k in ("child_pid","grandchild_pid"))
     # Derive the live service identity from the independently logged actual
     # exit, then verify that the raw runner evidence belongs to that parent.
     # The summary and exit must immediately follow the consumed workload.
@@ -109,7 +205,13 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
     require(summaries,"Missing successful managed-service summary and actual exit")
     summary=summaries[0]
     service,child,exited,service_cr3=(int(v,16) for v in summary.groups())
-    require(service>max(seen) and exited==service and child>service and
+    if scope_proof is not None:
+        require(service==scope_proof["service_pid"] and child>max(seen) and
+                service_cr3 not in (scope_proof["child_cr3"],scope_proof["grandchild_cr3"]),
+                "Pipe runner does not follow the actual completed native scope probe")
+    else:
+        require(service>max(seen),"Foreign/reused service PID")
+    require(exited==service and child>service and
             service_cr3>0 and service_cr3%4096==0 and service_cr3 not in live_roots,
             "Foreign/reused service PID or invalid service address space")
     seen.add(service)
@@ -131,11 +233,48 @@ def verify_natural(data, shell, shell_cr3, prior_pids, apics, *,
         offset+=len(STATUS)
         if data.startswith(COMPLETE,offset):
             offset+=len(COMPLETE)
-            return offset,{"present":True,"service_pid":service,
+            proof={"present":True,"service_pid":service,
                 "service_cr3":service_cr3,"runner_pid":child,
                 "service_status":0,"manager_state":"completed",
-                "status_queries":query,"workload":workload},pids|{service}
+                "status_queries":query,"workload":workload}
+            members={service}
+            if scope_proof is not None:
+                proof["scope"]=scope_proof
+                members.update(scope_proof[k] for k in ("child_pid","grandchild_pid"))
+            return offset,proof,pids|members
         require(data.startswith(RUNNING,offset),
                 "Manager did not report the actual successful collection")
         offset+=len(RUNNING)
     raise VerificationError("Managed service completion was not observed within query budget")
+
+
+def verify_lifecycle(data,shell,shell_cr3,prior,apics,manager_cr3):
+    """Current signed service contract: two natural runs, STOP while live,
+    START from the collected 137 result, RESTART while live, then a third
+    full natural run with distinct PIDs. Consume exactly the raw prefix."""
+    offset=0
+    seen=set(prior)|{1,shell}
+    members=set()
+    sent=b""
+    proof={"present":True,"invocations":[],"cancellations":[]}
+    for command in ("start","restart"):
+        n,item,pids=verify_natural(data[offset:],shell,shell_cr3,seen|members,apics,
+            command=command,initially_completed=command=="restart",manager_cr3=manager_cr3,scope=True)
+        offset+=n
+        members.update(pids)
+        proof["invocations"].append(item)
+        sent+=natural_input(command,item["status_queries"])
+    for action,initial in (("stop",COMPLETE),("restart",STOPPED_KILLED)):
+        n,item,pids=verify_cancel(data[offset:],seen|members,set(apics),initial,action)
+        offset+=n
+        members.update(pids)
+        proof["cancellations"].append(item)
+        sent+=cancel_input(action)
+    n,item,pids=verify_natural(data[offset:],shell,shell_cr3,seen|members,apics,
+        command="restart",initially_completed=True,manager_cr3=manager_cr3,
+        scope=True,already_started=True)
+    offset+=n
+    members.update(pids)
+    proof["invocations"].append(item)
+    sent+=b"service status test\r"*item["status_queries"]
+    return offset,proof,members,sent
