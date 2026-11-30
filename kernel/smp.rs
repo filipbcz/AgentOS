@@ -148,9 +148,11 @@ unsafe fn timerSnapshot() -> (u64, u64) {
 // the whole Task under the ordered pair of queue gates makes ownership atomic.
 unsafe fn balanceQueues() {
     if !gRuntimeEnabled.load(Ordering::Acquire) || gOnlineCount.load(Ordering::Acquire) < 2 { return; }
-    let pTarget = registeredCpus().filter(|pCpu| pCpu.fRuntimeReady.load(Ordering::Acquire) &&
-        pCpu.fHasSlot.load(Ordering::Acquire))
-        .min_by_key(|pCpu| pCpu.fRunnable.load(Ordering::Acquire));
+    // Prefer already allocated storage on equal load, but do not exclude
+    // a CPU merely because its current slot pages are occupied.
+    let pTarget = registeredCpus().filter(|pCpu| pCpu.fRuntimeReady.load(Ordering::Acquire))
+        .min_by_key(|pCpu| (pCpu.fRunnable.load(Ordering::Acquire),
+                           !pCpu.fHasSlot.load(Ordering::Acquire)));
     let pSource = registeredCpus().filter(|pCpu| pCpu.fRuntimeReady.load(Ordering::Acquire))
         .max_by_key(|pCpu| pCpu.fRunnable.load(Ordering::Acquire));
     let (Some(pSource), Some(pTarget)) = (pSource, pTarget) else { return; };
@@ -163,7 +165,7 @@ unsafe fn balanceQueues() {
         (&mut *pFirstGuard, &mut *pSecondGuard)
     } else { (&mut *pSecondGuard, &mut *pFirstGuard) };
     let pMoved = if pSourceQueue.runnableCount() >= pTargetQueue.runnableCount() + 2 {
-        pSourceQueue.moveRunnableTo(pTargetQueue).is_ok()
+        pSource.shared_frames.with(|pFrames| pSourceQueue.moveRunnableTo(pTargetQueue,pFrames)).is_ok()
     } else { false };
     // Publish the ownership-generation count before either queue is released.
     // A task that runs (or is reaped) on its new owner must not expose that

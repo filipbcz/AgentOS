@@ -2,7 +2,7 @@
 //! Cross-CPU transfer holds both queue locks in ascending CPU order. Lifecycle
 //! and shared I/O metadata additionally require the common Frames gate.
 #![allow(non_snake_case)]
-use crate::frames::Frames;
+use crate::frames::{Frame, Frames};
 use crate::stack::KernelStack;
 use crate::process::{Process, Programs, STACK};
 use core::{mem::size_of, ptr};
@@ -36,10 +36,140 @@ struct Task {
     process: Option<Process>,
 }
 
-const CAPACITY: usize = 8;
+// The inline storage is a boot/low-load optimization, not a process limit.
+const INLINE_CAPACITY: usize = 8;
 // Owner-local kernel service, outside the process slots and load-balancing pool.
-const SERVICE_SLOT: usize = CAPACITY;
-const TOTAL_SLOTS: usize = CAPACITY+1;
+const SERVICE_SLOT: usize = INLINE_CAPACITY;
+const INLINE_SLOTS: usize = INLINE_CAPACITY+1;
+const PAGE: usize = 4096;
+const SLOT_ALIGN: usize = core::mem::align_of::<Option<Task>>();
+const PAGE_HEADER: usize = (size_of::<usize>()+SLOT_ALIGN-1)&!(SLOT_ALIGN-1);
+const PAGE_SLOTS: usize = (PAGE-PAGE_HEADER)/size_of::<Option<Task>>();
+
+#[repr(C)]
+struct TaskPage {
+    fNext: usize,
+    fSlots: [Option<Task>; PAGE_SLOTS],
+}
+const _: () = assert!(PAGE_SLOTS > 0 && size_of::<TaskPage>() <= PAGE &&
+                      core::mem::align_of::<TaskPage>() <= PAGE);
+
+// Additional slots reside in independently allocated, identity-mapped
+// frames. Indices of live tasks, current and retiring remain stable;
+// only wholly empty trailing pages are reclaimed. Queue ownership/IRQ
+// rules cover every access, and the allocator gate covers growth/reclaim.
+struct TaskSlots {
+    fInline: [Option<Task>; INLINE_SLOTS],
+    fHead: usize,
+}
+struct TaskPagesMut<'a> {
+    fNext: usize,
+    fOwner: core::marker::PhantomData<&'a mut TaskPage>,
+}
+impl<'a> Iterator for TaskPagesMut<'a> {
+    type Item = &'a mut TaskPage;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.fNext == 0 { return None; }
+        // Each frame is exclusively owned by one slot store and visited
+        // once. Only slots are yielded to clients, never the links.
+        let pPage = unsafe { &mut *(self.fNext as *mut TaskPage) };
+        self.fNext = pPage.fNext;
+        Some(pPage)
+    }
+}
+impl TaskSlots {
+    fn new() -> Self {
+        Self { fInline: core::array::from_fn(|_| None), fHead: 0 }
+    }
+    fn pages(&self) -> impl Iterator<Item=&TaskPage> + '_ {
+        let mut pAddress = self.fHead;
+        core::iter::from_fn(move || {
+            if pAddress == 0 { return None; }
+            let pPage = unsafe { &*(pAddress as *const TaskPage) };
+            pAddress = pPage.fNext;
+            Some(pPage)
+        })
+    }
+    fn iter(&self) -> impl Iterator<Item=&Option<Task>> + '_ {
+        self.fInline.iter().chain(self.pages().flat_map(|pPage| pPage.fSlots.iter()))
+    }
+    fn iter_mut(&mut self) -> impl Iterator<Item=&mut Option<Task>> + '_ {
+        let pPages = TaskPagesMut { fNext: self.fHead, fOwner: core::marker::PhantomData };
+        self.fInline.iter_mut().chain(pPages.flat_map(|pPage| pPage.fSlots.iter_mut()))
+    }
+    fn freeSlot(&self) -> Option<usize> {
+        self.iter().enumerate().find(|(pIndex,pSlot)|
+            *pIndex != SERVICE_SLOT && pSlot.is_none()).map(|(pIndex,_)| pIndex)
+    }
+    fn reserve(&mut self, aFrames: &mut Frames<'_>) -> Result<usize,isize> {
+        if let Some(pIndex) = self.freeSlot() { return Ok(pIndex); }
+        let pIndex = self.iter().count();
+        pIndex.checked_add(PAGE_SLOTS).ok_or(-12isize)?;
+        let pAddress = aFrames.alloc().ok_or(-12isize)?.into_address();
+        unsafe {
+            let pPage = pAddress as *mut TaskPage;
+            ptr::addr_of_mut!((*pPage).fNext).write(0);
+            let pSlots = ptr::addr_of_mut!((*pPage).fSlots).cast::<Option<Task>>();
+            // Initialize in place; do not put a page-sized temporary on
+            // the running task's kernel stack or assume None is all zeros.
+            for pSlot in 0..PAGE_SLOTS { pSlots.add(pSlot).write(None); }
+            let mut pLink = ptr::addr_of_mut!(self.fHead);
+            while *pLink != 0 {
+                pLink = ptr::addr_of_mut!((*(*pLink as *mut TaskPage)).fNext);
+            }
+            pLink.write(pAddress);
+        }
+        Ok(pIndex)
+    }
+    fn trim(&mut self, aFrames: &mut Frames<'_>) {
+        // Keep every page through the last occupied one, even if an
+        // earlier page is empty. Removing it would renumber live slots.
+        unsafe {
+            let mut pLink = ptr::addr_of_mut!(self.fHead);
+            let mut pTrailing = pLink;
+            while *pLink != 0 {
+                let pPage = *pLink as *mut TaskPage;
+                pLink = ptr::addr_of_mut!((*pPage).fNext);
+                if (&(*pPage).fSlots).iter().any(Option::is_some) { pTrailing = pLink; }
+            }
+            let mut pAddress = *pTrailing;
+            pTrailing.write(0);
+            while pAddress != 0 {
+                let pPage = pAddress as *mut TaskPage;
+                assert!((&(*pPage).fSlots).iter().all(Option::is_none));
+                let pNext = (*pPage).fNext;
+                aFrames.release(Frame::from_owned_address(pAddress));
+                pAddress = pNext;
+            }
+        }
+    }
+    #[cfg(test)]
+    fn swap(&mut self, aFirst: usize, aSecond: usize) {
+        if aFirst == aSecond { return; }
+        let pFirst = self[aFirst].take();
+        let pSecond = self[aSecond].take();
+        self[aFirst] = pSecond;
+        self[aSecond] = pFirst;
+    }
+}
+impl core::ops::Index<usize> for TaskSlots {
+    type Output = Option<Task>;
+    fn index(&self, aIndex: usize) -> &Self::Output {
+        if aIndex < INLINE_SLOTS { return &self.fInline[aIndex]; }
+        let pOffset = aIndex-INLINE_SLOTS;
+        &self.pages().nth(pOffset/PAGE_SLOTS).expect("task slot page missing")
+            .fSlots[pOffset%PAGE_SLOTS]
+    }
+}
+impl core::ops::IndexMut<usize> for TaskSlots {
+    fn index_mut(&mut self, aIndex: usize) -> &mut Self::Output {
+        if aIndex < INLINE_SLOTS { return &mut self.fInline[aIndex]; }
+        let pOffset = aIndex-INLINE_SLOTS;
+        let mut pPages = TaskPagesMut { fNext: self.fHead, fOwner: core::marker::PhantomData };
+        &mut pPages.nth(pOffset/PAGE_SLOTS).expect("task slot page missing")
+            .fSlots[pOffset%PAGE_SLOTS]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MigrationInfo {
@@ -69,7 +199,7 @@ impl TimedWait {
 }
 
 pub struct Queue {
-    tasks: [Option<Task>; TOTAL_SLOTS],
+    tasks: TaskSlots,
     fServiceEvent: *const core::sync::atomic::AtomicBool,
     count: usize,
     current: Option<usize>,
@@ -89,12 +219,15 @@ pub struct Queue {
 
 impl Queue {
     pub fn new() -> Self {
-        Self { tasks: core::array::from_fn(|_| None), fServiceEvent: ptr::null(), count: 0, current: None, fRetiring: None, fRuntimeIdle: false, fPrograms: ptr::null(), caller: 0, init_pid: None, boot_parked: None, boot_handoff_done: false, active: false }
+        Self { tasks: TaskSlots::new(), fServiceEvent: ptr::null(), count: 0, current: None, fRetiring: None, fRuntimeIdle: false, fPrograms: ptr::null(), caller: 0, init_pid: None, boot_parked: None, boot_handoff_done: false, active: false }
     }
 
     pub fn spawn(&mut self, frames: &mut Frames<'_>, entry: extern "C" fn(usize), arg: usize) -> Option<()> {
-        if self.active || self.count >= CAPACITY { return None; }
-        self.spawn_kernel_at(frames,self.count,entry,arg)
+        if self.active { return None; }
+        let pSlot = self.tasks.reserve(frames).ok()?;
+        let pResult = self.spawn_kernel_at(frames,pSlot,entry,arg);
+        if pResult.is_none() { self.tasks.trim(frames); }
+        pResult
     }
 
     /// Install a normal sleeping kernel service before runtime starts.
@@ -133,12 +266,22 @@ impl Queue {
     pub unsafe fn spawn_process(&mut self, frames: &mut Frames<'_>, programs: &Programs, name: &[u8],
                                 parent: usize, flags: usize) -> Result<usize, isize> {
         // Validate before allocating any frame or consuming a PID.
-        use crate::native_abi::{SPAWN_STDIO_ONLY, SPAWN_LIFETIME_SCOPE, SPAWN_ALLOWED_FLAGS};
+        use crate::native_abi::{SPAWN_LIFETIME_SCOPE, SPAWN_ALLOWED_FLAGS};
         if flags & !SPAWN_ALLOWED_FLAGS != 0 { return Err(-22); }
         if !self.fPrograms.is_null() && self.fPrograms != programs as *const Programs { return Err(-22); }
         let pNewScope = flags & SPAWN_LIFETIME_SCOPE != 0;
         if pNewScope { programs.fRegistry.validateNewScope(frames, parent)?; }
-        let slot = self.tasks[..CAPACITY].iter().position(Option::is_none).ok_or(-11isize)?;
+        let slot = self.tasks.reserve(frames)?;
+        let pResult = self.spawnProcessAt(frames, programs, name, parent, flags, pNewScope, slot);
+        if pResult.is_err() { self.tasks.trim(frames); }
+        pResult
+    }
+
+    unsafe fn spawnProcessAt(&mut self, frames: &mut Frames<'_>, programs: &Programs, name: &[u8],
+                             parent: usize, flags: usize, pNewScope: bool, slot: usize)
+        -> Result<usize,isize>
+    {
+        use crate::native_abi::SPAWN_STDIO_ONLY;
         let stack = KernelStack::allocate(frames).ok_or(-12isize)?;
         let credentials = self.process().map_or(crate::process::Credentials::BOOT_USER, |p| p.credentials);
         let pLoaded = if pNewScope {
@@ -179,7 +322,16 @@ impl Queue {
     pub unsafe fn fork_process(&mut self, frames: &mut Frames<'_>, programs: &Programs,
                                parent_context: &Context) -> Result<usize, isize> {
         if self.fPrograms != programs as *const Programs { return Err(-22); }
-        let slot = self.tasks[..CAPACITY].iter().position(Option::is_none).ok_or(-11isize)?;
+        if self.process().is_none() { return Err(-1); }
+        let slot = self.tasks.reserve(frames)?;
+        let pResult = self.forkProcessAt(frames, programs, parent_context, slot);
+        if pResult.is_err() { self.tasks.trim(frames); }
+        pResult
+    }
+
+    unsafe fn forkProcessAt(&mut self, frames: &mut Frames<'_>, programs: &Programs,
+                            parent_context: &Context, slot: usize) -> Result<usize,isize>
+    {
         let parent = self.process().ok_or(-1isize)?;
         let stack = KernelStack::allocate(frames).ok_or(-12isize)?;
         let Some(mut files) = crate::files::Descriptors::new(frames) else {
@@ -462,25 +614,29 @@ impl Queue {
     /// both the address space and stack. Remote CPUs never free this Task.
     pub fn collectRetired(&mut self, aFrames: &mut Frames<'_>) -> usize {
         let mut pCount = 0;
-        for pIndex in 0..self.count {
+        for (pIndex,pSlot) in self.tasks.iter_mut().enumerate().take(self.count) {
             if self.current == Some(pIndex) || self.fRetiring == Some(pIndex) { continue; }
-            let pReady = self.tasks[pIndex].as_ref().and_then(|pTask| pTask.process.as_ref())
+            let pReady = pSlot.as_ref().and_then(|pTask| pTask.process.as_ref())
                 .map_or(false, |pProcess| {
                     let pState = pProcess.fLifecycle.snapshot(aFrames);
                     pState.fStatus.is_some() && pState.fCollected
                 });
-            if pReady { self.release_task(pIndex, aFrames); pCount += 1; }
+            if pReady { Self::releaseSlot(pSlot, aFrames); pCount += 1; }
         }
-        while self.count != 0 && self.tasks[self.count - 1].is_none() { self.count -= 1; }
+        self.trimSlots(aFrames);
         pCount
     }
 
-    fn release_task(&mut self, aIndex: usize, aFrames: &mut Frames<'_>) {
-        assert!(self.current != Some(aIndex) && self.fRetiring != Some(aIndex), "reaping an executing stack");
-        if let Some(pTask) = self.tasks[aIndex].take() {
+    fn releaseSlot(aSlot: &mut Option<Task>, aFrames: &mut Frames<'_>) {
+        if let Some(pTask) = aSlot.take() {
             if let Some(pProcess) = pTask.process { pProcess.release(aFrames); }
             pTask.stack.release(aFrames);
         }
+    }
+
+    fn trimSlots(&mut self, aFrames: &mut Frames<'_>) {
+        while self.count != 0 && self.tasks[self.count - 1].is_none() { self.count -= 1; }
+        self.tasks.trim(aFrames);
     }
 
     /// Called by the restore trampoline only after RSP points at the incoming
@@ -492,14 +648,19 @@ impl Queue {
         if aEnabled { self.active = true; }
     }
 
-    // Preserve the original process-balancing counts and user capacity.
-    // The existing round robin and timer still select every runnable task.
+    // The owner-local service is never part of user load balancing.
+    // Round robin and timer select it alongside every other runnable task.
     pub fn runnableCount(&self) -> usize {
-        self.tasks[..CAPACITY].iter().flatten().filter(|pTask| pTask.runnable).count()
+        self.tasks.iter().enumerate().filter(|(pIndex,pTask)|
+            *pIndex != SERVICE_SLOT && pTask.as_ref().is_some_and(|pTask| pTask.runnable)).count()
     }
     pub fn hasRunnable(&self)->bool { self.tasks.iter().flatten().any(|t|t.runnable) }
-    pub fn taskCount(&self) -> usize { self.tasks[..CAPACITY].iter().flatten().count() }
-    pub fn hasFreeSlot(&self) -> bool { self.tasks[..CAPACITY].iter().any(Option::is_none) }
+    pub fn taskCount(&self) -> usize {
+        self.tasks.iter().enumerate().filter(|(pIndex,pTask)|
+            *pIndex != SERVICE_SLOT && pTask.is_some()).count()
+    }
+    // A hint about already allocated storage, not a scheduling limit.
+    pub fn hasFreeSlot(&self) -> bool { self.tasks.freeSlot().is_some() }
 
     /// Owner CPU, IF=0. Recheck the event when publishing sleep; wake_io
     /// checks its level again on the next IPI/timer/IO switch.
@@ -518,21 +679,24 @@ impl Queue {
             .map_or(0, |pTask| pTask.fMigrations)
     }
 
-    /// The caller holds both CPU queue locks in ascending CPU order, with
-    /// local IRQs masked. No allocation, shared frame operation or remote
-    /// hardware access occurs here. A full target leaves ownership untouched.
-    pub fn moveRunnableTo(&mut self, aTarget: &mut Queue) -> Result<MigrationInfo, isize> {
-        let pTargetSlot = aTarget.tasks[..CAPACITY].iter().position(Option::is_none).ok_or(-11isize)?;
+    /// The caller holds both CPU queue locks in ascending CPU order, then
+    /// the allocator gate, with local IRQs masked. Only slot storage may
+    /// grow or shrink; no remote stack/PTE access or lifecycle mutation.
+    /// Allocation failure leaves the source and destination untouched.
+    pub fn moveRunnableTo(&mut self, aTarget: &mut Queue, aFrames: &mut Frames<'_>)
+        -> Result<MigrationInfo, isize>
+    {
         if !aTarget.fPrograms.is_null() && aTarget.fPrograms != self.fPrograms { return Err(-22); }
-        let pSourceSlot = (0..self.count).find(|&pIndex| {
-            if self.current == Some(pIndex) || self.fRetiring == Some(pIndex) { return false; }
-            self.tasks[pIndex].as_ref().map_or(false, |pTask| {
+        let pSourceSlot = self.tasks.iter().enumerate().take(self.count).find(|(pIndex,pSlot)| {
+            if self.current == Some(*pIndex) || self.fRetiring == Some(*pIndex) { return false; }
+            pSlot.as_ref().map_or(false, |pTask| {
                 let Some(pProcess) = pTask.process.as_ref() else { return false; };
                 pTask.runnable && pTask.fHasRun && pProcess.status.is_none() &&
                     self.boot_parked != Some(pProcess.pid) &&
                     !(self.init_pid == Some(pProcess.pid) && !self.boot_handoff_done)
             })
-        }).ok_or(-3isize)?;
+        }).map(|(pIndex,_)| pIndex).ok_or(-3isize)?;
+        let pTargetSlot = aTarget.tasks.reserve(aFrames)?;
         let mut pTask = self.tasks[pSourceSlot].take().unwrap();
         pTask.fMigrations = pTask.fMigrations.saturating_add(1);
         let pProcess = pTask.process.as_ref().unwrap();
@@ -542,7 +706,7 @@ impl Queue {
         aTarget.fPrograms = self.fPrograms;
         aTarget.count = aTarget.count.max(pTargetSlot + 1);
         aTarget.active = true;
-        while self.count != 0 && self.tasks[self.count - 1].is_none() { self.count -= 1; }
+        self.trimSlots(aFrames);
         Ok(pInfo)
     }
 
@@ -557,9 +721,12 @@ impl Queue {
             self.caller = outgoing;
             0
         };
-        for offset in 0..self.count {
-            let next = (first + offset) % self.count;
-            if !self.tasks[next].as_ref().map_or(false, |task| task.runnable) { continue; }
+        let pNext = self.tasks.iter().enumerate().take(self.count).skip(first)
+            .find(|(_,pSlot)| pSlot.as_ref().is_some_and(|pTask| pTask.runnable))
+            .or_else(|| self.tasks.iter().enumerate().take(first)
+                .find(|(_,pSlot)| pSlot.as_ref().is_some_and(|pTask| pTask.runnable)))
+            .map(|(pIndex,_)| pIndex);
+        if let Some(next) = pNext {
             if let Some(prev) = pPrevious {
                 let previous = self.tasks[prev].as_mut().unwrap();
                 if timer && prev != next && previous.runnable { previous.preemptions += 1; }
@@ -587,7 +754,8 @@ impl Queue {
 
     pub fn reap(&mut self, frames: &mut Frames<'_>) {
         assert!(!self.active && self.current.is_none() && self.fRetiring.is_none());
-        for i in 0..self.count { self.release_task(i, frames); }
+        for pSlot in self.tasks.iter_mut() { Self::releaseSlot(pSlot, frames); }
+        self.tasks.trim(frames);
         self.count = 0;
         self.fServiceEvent=ptr::null();
         self.init_pid = None;
@@ -625,7 +793,7 @@ mod timed_tests {
             let pEntry = unsafe { self.fPrograms.fRegistry.registerWithScope(&mut self.fFrames, pPid, aParent, aNewScope).unwrap() };
             let pQueue = &mut self.fQueues[aCpu];
             pQueue.fPrograms = &*self.fPrograms;
-            let pSlot = pQueue.tasks[..CAPACITY].iter().position(Option::is_none).unwrap();
+            let pSlot = pQueue.tasks.reserve(&mut self.fFrames).unwrap();
             let mut pSpace = crate::paging::UserSpace::test_dummy();
             pSpace.root = 0x100000 + pPid * 4096;
             pQueue.tasks[pSlot] = Some(Task {
@@ -647,7 +815,8 @@ mod timed_tests {
         }
         fn moveTask(&mut self, aFrom: usize) -> Result<MigrationInfo, isize> {
             let [pLeft, pRight] = &mut self.fQueues;
-            if aFrom == 0 { pLeft.moveRunnableTo(pRight) } else { pRight.moveRunnableTo(pLeft) }
+            if aFrom == 0 { pLeft.moveRunnableTo(pRight, &mut self.fFrames) }
+            else { pRight.moveRunnableTo(pLeft, &mut self.fFrames) }
         }
         fn state(&mut self, aPid: usize) -> crate::lifecycle::Snapshot {
             self.fQueues.iter().flat_map(|pQueue| pQueue.tasks.iter().flatten())
@@ -1023,14 +1192,82 @@ mod timed_tests {
     }
 
     #[test]
-    fn fullDestinationDoesNotChangeSourceOwnership() {
+    fn fullDestinationGrowsOrLeavesSourceUntouchedOnOom() {
         let mut p = Harness::new(true);
-        for _ in 0..CAPACITY { p.add(1, 1); }
-        assert_eq!(p.moveTask(0), Err(-11));
+        for _ in 0..INLINE_CAPACITY { p.add(1, 1); }
+        let pBefore = p.state(2);
+        p.fFrames.allow(0);
+        assert_eq!(p.moveTask(0), Err(-12));
         assert_eq!(p.fQueues[0].taskCount(), 2);
         assert_eq!(p.fQueues[0].tasks[1].as_ref().unwrap().fMigrations, 0);
-        assert_eq!(p.fQueues[1].taskCount(), CAPACITY);
-        assert_eq!(p.fFrames.used(), CAPACITY + 2);
+        assert_eq!(p.fQueues[1].taskCount(), INLINE_CAPACITY);
+        assert_eq!(p.fFrames.used(), INLINE_CAPACITY + 2);
+        assert_eq!(p.state(2), pBefore);
+        p.fFrames.allow(1);
+        assert_eq!(p.moveTask(0).unwrap().fPid, 2);
+        assert_eq!(p.fQueues[1].taskCount(), INLINE_CAPACITY+1);
+        assert_eq!(p.fFrames.used(), INLINE_CAPACITY+3);
+        assert_eq!(p.state(2), pBefore);
+        // Move the extension-slot task back without allocation. The
+        // source's now empty slot page must be released immediately.
+        for pIndex in 0..INLINE_CAPACITY {
+            p.fQueues[1].tasks[pIndex].as_mut().unwrap().runnable=false;
+        }
+        assert_eq!(p.moveTask(1).unwrap().fPid, 2);
+        assert_eq!(p.fQueues[1].taskCount(), INLINE_CAPACITY);
+        assert_eq!(p.fQueues[1].tasks.fHead, 0);
+        assert_eq!(p.fFrames.used(), INLINE_CAPACITY+2);
+        assert_eq!(p.state(2), pBefore);
+    }
+
+    #[test]
+    fn growingSlotsRetainsLiveIndicesAndReclaimsOnlyEmptyTail() {
+        let mut p = Harness::new(false);
+        for _ in 1..INLINE_CAPACITY+PAGE_SLOTS+1 { p.add(0, 1); }
+        let pLast = p.fQueues[0].count-1;
+        let pTailPid = p.fQueues[0].tasks[pLast].as_ref().unwrap().process.as_ref().unwrap().pid;
+        assert_eq!(pLast, INLINE_SLOTS+PAGE_SLOTS);
+        assert_eq!(p.fQueues[0].taskCount(), INLINE_CAPACITY+PAGE_SLOTS+1);
+        assert_eq!(p.fQueues[0].runnableCount(), INLINE_CAPACITY+PAGE_SLOTS+1);
+        assert_eq!(p.fFrames.used(), INLINE_CAPACITY+PAGE_SLOTS+3);
+        // Empty the first overflow page while a later page is occupied.
+        for pIndex in INLINE_SLOTS..INLINE_SLOTS+PAGE_SLOTS {
+            let pPid = p.fQueues[0].tasks[pIndex].as_ref().unwrap().process.as_ref().unwrap().pid;
+            p.fQueues[0].kill_child(&mut p.fFrames,1,pPid).unwrap();
+            p.fQueues[0].collect(&mut p.fFrames,1,pPid).unwrap();
+        }
+        assert_eq!(p.fQueues[0].count, pLast+1);
+        assert_eq!(p.fQueues[0].tasks[pLast].as_ref().unwrap().process.as_ref().unwrap().pid,pTailPid);
+        assert_eq!(p.fFrames.used(), INLINE_CAPACITY+3);
+        // The next regular allocation uses the first hole, not the service slot.
+        let pReuse = p.add(0,1);
+        assert_eq!(p.fQueues[0].tasks[INLINE_SLOTS].as_ref().unwrap().process.as_ref().unwrap().pid,pReuse);
+        p.fQueues[0].kill_child(&mut p.fFrames,1,pTailPid).unwrap();
+        p.fQueues[0].collect(&mut p.fFrames,1,pTailPid).unwrap();
+        assert_eq!(p.fQueues[0].count,INLINE_SLOTS+1);
+        assert_eq!(p.fFrames.used(),INLINE_CAPACITY+2);
+        p.fQueues[0].kill_child(&mut p.fFrames,1,pReuse).unwrap();
+        p.fQueues[0].collect(&mut p.fFrames,1,pReuse).unwrap();
+        assert_eq!(p.fQueues[0].tasks.fHead,0);
+        assert_eq!(p.fFrames.used(),INLINE_CAPACITY);
+    }
+
+    #[test]
+    fn failedProcessAllocationRollsBackNewSlotPage() {
+        let mut p = Harness::new(false);
+        for _ in 1..INLINE_CAPACITY { p.add(0,1); }
+        let pBaseline = p.fFrames.used();
+        let pContext: Context = unsafe { core::mem::zeroed() };
+        // The fixture stack allocator fails after the extension allocation.
+        p.fFrames.allow(1);
+        assert_eq!(unsafe { p.fQueues[0].fork_process(&mut p.fFrames,&p.fPrograms,&pContext) },Err(-12));
+        assert_eq!(p.fQueues[0].tasks.fHead,0);
+        assert_eq!(p.fFrames.used(),pBaseline);
+        p.fFrames.allow(1);
+        assert_eq!(unsafe { p.fQueues[0].spawn_process(&mut p.fFrames,&p.fPrograms,b"missing",1,0) },Err(-12));
+        assert_eq!(p.fQueues[0].tasks.fHead,0);
+        assert_eq!(p.fFrames.used(),pBaseline);
+        assert_eq!(p.fQueues[0].taskCount(),INLINE_CAPACITY);
     }
 
     #[test]
@@ -1138,23 +1375,23 @@ mod timed_tests {
         // The host stack allocator deliberately fails.
         assert!(unsafe{q.spawn_service(&mut frames,entry,0,&event)}.is_none());
         assert!(q.fServiceEvent.is_null());
-        for slot in 0..TOTAL_SLOTS {
+        for slot in 0..INLINE_SLOTS {
             q.tasks[slot]=Some(Task{stack:KernelStack::test_dummy(),context:0x1000+slot*0x100,
-                runnable:slot<CAPACITY,waiting:None,timed:None,clock_error:false,
+                runnable:slot<INLINE_CAPACITY,waiting:None,timed:None,clock_error:false,
                 preemptions:0,fHasRun:false,fMigrations:0,process:None});
         }
-        q.count=TOTAL_SLOTS;q.fServiceEvent=&event;q.setRuntimeIdle(true);
-        assert_eq!(q.runnableCount(),CAPACITY);assert!(!q.hasFreeSlot());
+        q.count=INLINE_SLOTS;q.fServiceEvent=&event;q.setRuntimeIdle(true);
+        assert_eq!(q.runnableCount(),INLINE_CAPACITY);assert!(!q.hasFreeSlot());
         q.wake_io(&mut frames);assert!(q.service_runnable());
         // All process slots permanently runnable: existing round robin
         // still selects the kernel owner without returning to idle.
-        for i in 0..TOTAL_SLOTS {
+        for i in 0..INLINE_SLOTS {
             assert_eq!(q.select(0x8000+i*0x100,true),0x1000+i*0x100);
             q.completeSwitch();
         }
         event.store(false,Ordering::Release);q.park_service_if_idle();
         assert!(!q.service_runnable());
-        assert_eq!(q.runnableCount(),CAPACITY);
+        assert_eq!(q.runnableCount(),INLINE_CAPACITY);
         event.store(true,Ordering::Release);q.wake_io(&mut frames);
         assert!(q.service_runnable());
         assert_eq!(q.select(0x9000,false),0x8100);q.completeSwitch();
