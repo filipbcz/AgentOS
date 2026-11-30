@@ -141,20 +141,19 @@ static int executeLine(char *aLine) {
         while (*pArgs && !isSpace(*pArgs)) pArgs++;
         if (*pArgs) *pArgs++ = 0;
         pArgs = skipSpaces(pArgs);
-        unsigned pService=equals(pName,"core")?SVC_CORE:
-            equals(pName,"flaky")?SVC_OPTIONAL:SVC_COUNT;
         unsigned pOperation=equals(pVerb,"start")?SVC_OP_START:
             equals(pVerb,"stop")?SVC_OP_STOP:
-            equals(pVerb,"restart")?SVC_OP_RESTART:0;
-        pOk = pService>=SVC_SHELL || !pOperation || *pArgs ?
-            writeText("usage: service start|stop|restart core|flaky\r\n") :
+            equals(pVerb,"restart")?SVC_OP_RESTART:
+            equals(pVerb,"status")?SVC_OP_STATUS:SVC_OP_READY;
+        pOk = !svcNameValid(pName,textLength(pName)) || pOperation==SVC_OP_READY || *pArgs ?
+            writeText("usage: service start|stop|restart|status NAME\r\n") :
             manager_command(pOperation,pName);
     } else if (equals(pCommand, "help") && !*pArgs) {
         pOk = writeText("help       List commands\r\npid        Show process ID\r\n"
                        "echo TEXT  Print text\r\ncat PATH   Read an initramfs file\r\n"
                        "run PATH   Run a native program\r\n"
                        "services   Show service registry\r\n"
-                       "service start|stop|restart core|flaky\r\n"
+                       "service start|stop|restart|status NAME\r\n"
                        "idle       Measure timer wakeups over 5 seconds\r\n"
                        "exit       Close the shell\r\n");
     } else if (equals(pCommand, "pid") && !*pArgs) {

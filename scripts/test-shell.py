@@ -42,6 +42,22 @@ class ShellTests(unittest.TestCase):
         self.assertNotIn(b"ignored", pOutput)
         self.assertEqual(pOutput.count(b"AGENTOS SHELL EXIT\r\n"), 1)
 
+    def test_service_names_and_status_are_parsed_without_a_whitelist(self):
+        name = b"a" * 64
+        pInput = (b"services\nservice start telemetry-2\nservice stop telemetry_2\n"
+                  b"service restart " + name + b"\nservice status shell\n"
+                  b"service status\nservice start Core\nservice start a/b\n"
+                  b"service start " + name + b"x\nservice status shell extra\n"
+                  b"service ready shell\necho recovered\nexit\n")
+        output, _ = self.runShell(pInput, aRead=1, aWrite=2)
+        for expected in (b"mock service 1 (none)\r\n", b"mock service 2 telemetry-2\r\n",
+                         b"mock service 3 telemetry_2\r\n", b"mock service 4 " + name + b"\r\n",
+                         b"mock service 1 shell\r\n"):
+            self.assertIn(expected, output)
+        self.assertEqual(output.count(b"mock service "), 5)
+        self.assertEqual(output.count(b"usage: service start|stop|restart|status NAME\r\n"), 6)
+        self.assertIn(b"recovered\r\n", output)
+
     def test_fragmented_input_and_partial_output(self):
         pInput = b"echo one\npid\necho two\nexit\n"
         pExpected, _ = self.runShell(pInput)

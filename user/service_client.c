@@ -14,11 +14,18 @@ static int write_text(const char *s) {
     unsigned n=length(s);
     return writeAll(s,n);
 }
-static int write_number(unsigned value) {
-    char digits[11];
+static int write_number(unsigned long value) {
+    char digits[20];
     unsigned pos=sizeof(digits);
     do {digits[--pos]=(char)('0'+value%10);value/=10;}while(value);
     return writeAll(digits+pos,sizeof(digits)-pos);
+}
+
+/* Use unsigned magnitude even for LONG_MIN. Negative results are actual
+ * observed errors, not converted into unsigned process exit statuses. */
+static int writeResult(long aResult) {
+    return (aResult>=0 || write_text("-")) &&
+        write_number(aResult<0?-(unsigned long)aResult:(unsigned long)aResult);
 }
 
 static int exchange(unsigned op,const char *aName,struct svc_response *out) {
@@ -52,8 +59,14 @@ int manager_command(unsigned op,const char *aName) {
     static const char *states[]={
         "down","starting","running","backoff","failed","stopped","unavailable","completed"
     };
+    const int pDetail=op==SVC_OP_STATUS && aName;
+    unsigned pLength=pDetail?length(aName):0;
+    if (pDetail && !svcNameValid(aName,pLength))
+        return write_text("service: invalid request\r\n");
     struct svc_response response;
-    if (!exchange(op,aName,&response))
+    /* STATUS is a single authenticated, nameless registry snapshot in
+     * SVC2. Filter that validated snapshot locally, without a second query. */
+    if (!exchange(op,pDetail?0:aName,&response))
         return write_text("service: manager IPC failed\r\n");
     if (response.result!=SVC_OK) {
         const char *message="service: invalid request\r\n";
@@ -68,12 +81,18 @@ int manager_command(unsigned op,const char *aName) {
         return write_text(message);
     }
     for(unsigned i=0;i<SVC_COUNT;i++) {
+        if (pDetail && (response.states[i]==SVC_UNAVAILABLE ||
+            !svcNameEqual(aName,pLength,response.names[i],response.name_lengths[i]))) continue;
         if (!(response.states[i]==SVC_UNAVAILABLE ? write_text("optional") :
               writeAll(response.names[i],response.name_lengths[i])) || !write_text(": ") ||
            !write_text(states[response.states[i]]) ||
            !write_text(" (attempts=") ||
-           !write_number(response.attempts[i]) ||
-           !write_text(")\r\n")) return 0;
+           !write_number(response.attempts[i])) return 0;
+        if (pDetail && (!write_text(", last-result=") ||
+            !(response.last_result_valid[i]?writeResult(response.last_results[i]):write_text("none"))))
+            return 0;
+        if (!write_text(")\r\n")) return 0;
+        if (pDetail) return 1;
     }
-    return 1;
+    return pDetail?write_text("service: unavailable\r\n"):1;
 }

@@ -15,8 +15,10 @@ static long mockCall(long aOp, long aFirst, long aSecond, long aThird);
  * tests and real QEMU guest boots. */
 int manager_connect(void) { return 1; }
 int manager_command(unsigned op, const char *service) {
-    (void)op;(void)service;
-    return 1;
+    /* Report exact arguments from the actual shell's parser. No service
+     * result or kernel success is fabricated by this parsing fixture. */
+    return writeText("mock service ") && writeNumber(op) && writeText(" ") &&
+           writeText(service?service:"(none)") && writeText("\r\n");
 }
 
 static unsigned gReadChunk, gWriteChunk;

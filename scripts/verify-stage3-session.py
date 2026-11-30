@@ -174,12 +174,19 @@ def literal(aText):
             .replace("\\\t", r"\t").replace("\x08", r"\x08"))
 
 
-def steps(aPid, aKeyboard=False):
+SERVICE_CLI_HISTORICAL="fixed-service-cli-v1"
+SERVICE_CLI_NAMED="named-service-cli-v2"
+
+
+def steps(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
+    require(aServiceCli in (SERVICE_CLI_HISTORICAL,SERVICE_CLI_NAMED),"Unknown service CLI contract")
+    pServiceHelp = ("service start|stop|restart|status NAME\r\n" if aServiceCli==SERVICE_CLI_NAMED
+                    else "service start|stop|restart core|flaky\r\n")
     pHelp = ("help       List commands\r\npid        Show process ID\r\n"
              "echo TEXT  Print text\r\ncat PATH   Read an initramfs file\r\n"
              "run PATH   Run a native program\r\n"
              "services   Show service registry\r\n"
-             "service start|stop|restart core|flaky\r\n"
+             +pServiceHelp+
              "idle       Measure timer wakeups over 5 seconds\r\n"
              "exit       Close the shell\r\n")
     pCommands = [
@@ -199,6 +206,15 @@ def steps(aPid, aKeyboard=False):
         ("service stop flaky",registry_text("stopped",0)),
         ("services",registry_text("stopped",0)),
     ]
+    if aServiceCli==SERVICE_CLI_NAMED:
+        # Exercise the actual named CLI, including a non-existing service,
+        # after the boot cap. The historical command and exit evidence stays
+        # byte-for-byte unchanged outside these explicit additions.
+        pCommands[8:8]=[
+            ("service status flaky","flaky: failed (attempts=3, last-result=42)\r\n"),
+            ("service status shell","shell: running (attempts=1, last-result=none)\r\n"),
+            ("service start unavailable-name","service: unavailable\r\n"),
+        ]
     if aKeyboard:
         pCommands.append(("echo ps2-ox\x08k","ps2-ok\r\n"))
     pCommands.append(("exit","AGENTOS SHELL EXIT\r\n"))
@@ -217,9 +233,9 @@ def steps(aPid, aKeyboard=False):
     return pSteps
 
 
-def transmitted_input(aPid, aKeyboard=False):
+def transmitted_input(aPid, aKeyboard=False, *, aServiceCli=SERVICE_CLI_HISTORICAL):
     return b"".join((pStep["command"]+"\r").encode("ascii")
-                    for pStep in steps(aPid,aKeyboard) if pStep["transport"]=="serial")
+                    for pStep in steps(aPid,aKeyboard,aServiceCli=aServiceCli) if pStep["transport"]=="serial")
 
 
 def without_kernel_events(aBytes):
@@ -307,7 +323,7 @@ def verify_idle(aBytes, aCpus=1, aClockMaintenanceMs=1000):
 
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
-           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL):
+           aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL):
     require(aAdoptionContract in (ADOPTION_HISTORICAL,ADOPTION_COVERAGE),"Unknown adoption contract")
     require(not aSmpSoak or aBasicSmp,"SMP soak requires explicit 4/8 CPU session")
     if aBasicSmp:
@@ -493,7 +509,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             "Missing, duplicated or out-of-scenario unmanaged collection")
     pClean = without_kernel_events(pInteractive)
     pExpected = b"".join(
-        pStep["pattern"].encode("ascii") for pStep in steps(pShell,aKeyboard))
+        pStep["pattern"].encode("ascii") for pStep in steps(pShell,aKeyboard,aServiceCli=aServiceCli))
     require(re.fullmatch(pExpected,pClean) is not None,
             "Incorrect extended command echo/response/state sequence")
     pIdle = verify_idle(pClean,pTimerCpus,aClockMaintenanceMs)
@@ -514,7 +530,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
             pPrefix+=ADOPTION_INPUT
             if aSupervisorImage=="test":
                 pPrefix+=adoption_bytes(aCpus,aAdoptionContract)
-        require(aInput==pPrefix+transmitted_input(pShell,aKeyboard),"Captured transmitted UART bytes differ from scenario")
+        require(aInput==pPrefix+transmitted_input(pShell,aKeyboard,aServiceCli=aServiceCli),"Captured transmitted UART bytes differ from scenario")
     pRestart = pInteractive.find(b"service restart flaky\r\n")
     require(pRestart>=0,"No explicit service RESTART command")
     pAfterRestart = pInteractive[pRestart:]
@@ -582,6 +598,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 "Unexpected data after kernel session completion")
     result={"root_pid":pRoot,"shell_pid":pShell,"core_pid":pCorePid,
             "restarted_pids":sorted(int(pMatch[1],16) for pMatch in pExits),"idle":pIdle}
+    if aServiceCli==SERVICE_CLI_NAMED:
+        result["service_cli_contract"]=aServiceCli
     if aSmpSoak:
         result["runtime_smp_soak"]=pSoak
         if aAdoptionContract==ADOPTION_COVERAGE:
@@ -616,11 +634,12 @@ def main():
     pParser.add_argument("--migration-staged",action="store_true",help="Use the explicit foreground migration contract")
     pParser.add_argument("--fault-staged",action="store_true",help="Require the separate syscall/fault locality workload")
     pParser.add_argument("--adoption-contract",choices=(ADOPTION_HISTORICAL,ADOPTION_COVERAGE),default=ADOPTION_HISTORICAL)
+    pParser.add_argument("--service-cli",choices=(SERVICE_CLI_HISTORICAL,SERVICE_CLI_NAMED),default=SERVICE_CLI_HISTORICAL)
     pArgs = pParser.parse_args()
     if pArgs.plan_pid is not None:
         require(not pArgs.runtime_process_regression and pArgs.supervisor_image is None,"Separate process regression uses the QEMU test driver")
         require(pArgs.plan_pid>1,"Invalid shell PID for input plan")
-        print(json.dumps({"steps":steps(pArgs.plan_pid,pArgs.keyboard),
+        print(json.dumps({"steps":steps(pArgs.plan_pid,pArgs.keyboard,aServiceCli=pArgs.service_cli),
                           "kernel_event_pattern":KERNEL_EVENT.pattern.decode(),
                           "worker_exit_pattern":EXIT.pattern.decode(),
                           "stop_pattern":SESSION_STOP.pattern.decode()}))
@@ -631,7 +650,7 @@ def main():
         pResult = verify(pArgs.log.read_bytes(),pArgs.input.read_bytes() if pArgs.input else None,
                          pArgs.keyboard,pArgs.cpus,aRuntimeProcess=pArgs.runtime_process_regression,
                          aSupervisorImage=pArgs.supervisor_image,aMigrationStaged=pArgs.migration_staged,
-                         aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract)
+                         aFaultStaged=pArgs.fault_staged,aAdoptionContract=pArgs.adoption_contract,aServiceCli=pArgs.service_cli)
     except (OSError,VerificationError) as pError:
         print(f"Stage-3 interactive verification failed: {pError}",file=sys.stderr)
         return 1

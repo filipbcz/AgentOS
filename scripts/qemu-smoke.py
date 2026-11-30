@@ -335,7 +335,7 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
                else b"exit status 0\r\nagentos> ")
         wait_session(process,capture,serial,lambda data: reply in data[offset:],
                      session.ADOPTION_COMMAND,30)
-    for step in session.steps(shell, True):
+    for step in session.steps(shell, True, aServiceCli=session.SERVICE_CLI_NAMED):
         if step["screenshot"]:
             qmp.screenshot(destination / "keyboard-before.ppm")
         offset = serial.stat().st_size
@@ -661,7 +661,8 @@ def boot(args):
                                         True, args.cpus,
                                         aRuntimeProcess=getattr(args,"runtime_process_regression",False),
                                         aSupervisorImage=supervisor_image,aMigrationStaged=True,aFaultStaged=True,aOomLayout=oom_layout,
-                                        aBasicSmp=basic_smp,aSmpSoak=smp_soak,aAdoptionContract=session.ADOPTION_COVERAGE)
+                                        aBasicSmp=basic_smp,aSmpSoak=smp_soak,aAdoptionContract=session.ADOPTION_COVERAGE,
+                                        aServiceCli=session.SERVICE_CLI_NAMED)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         if smp_soak:

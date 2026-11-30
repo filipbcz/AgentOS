@@ -99,6 +99,28 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(pResult["restarted_pids"], [11, 12, 13])
             self.assertEqual(pResult["idle"]["timer_irqs"], 5)
 
+    def test_named_cli_contract_is_explicit_and_checks_results(self):
+        old=transcript()
+        new=old.replace(b"service start|stop|restart core|flaky\r\n",
+                        b"service start|stop|restart|status NAME\r\n",1)
+        new=new.replace(b"service start flaky\r\n",
+            b"service status flaky\r\nflaky: failed (attempts=3, last-result=42)\r\nagentos> "
+            b"service status shell\r\nshell: running (attempts=1, last-result=none)\r\nagentos> "
+            b"service start unavailable-name\r\nservice: unavailable\r\nagentos> "
+            b"service start flaky\r\n",1)
+        sent=v.transmitted_input(9,aServiceCli=v.SERVICE_CLI_NAMED)
+        proof=v.verify(new,sent,aServiceCli=v.SERVICE_CLI_NAMED)
+        self.assertEqual(proof["service_cli_contract"],v.SERVICE_CLI_NAMED)
+        self.assertEqual(proof["restarted_pids"],[11,12,13])
+        self.rejected(new,sent)
+        for bad in (old,new.replace(b"last-result=42",b"last-result=0"),
+                    new.replace(b"last-result=none",b"last-result=0"),
+                    new.replace(b"service: unavailable\r\n",b"service: already running\r\n")):
+            with self.assertRaises(v.VerificationError):
+                v.verify(bad,sent,aServiceCli=v.SERVICE_CLI_NAMED)
+        with self.assertRaises(v.VerificationError):
+            v.verify(new,v.transmitted_input(9),aServiceCli=v.SERVICE_CLI_NAMED)
+
     def test_separate_runtime_programs_require_actual_exit_fault_and_same_shell(self):
         # This fixture intentionally uses disjoint PIDs from subsequent
         # service restart events. The real QEMU driver obtains all bytes.

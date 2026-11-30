@@ -80,6 +80,29 @@ int main(void) {
     makeReply("telemetry",SVC_STOPPED,SVC_NO_SLOT);gReply.peer.uid=0;expectError();
     makeReply("telemetry",SVC_STOPPED,SVC_NO_SLOT);gReceiveSize--;expectError();
     makeReply("telemetry",SVC_STOPPED,SVC_SHELL);expectError();
+    makeReply("telemetry",SVC_FAILED,SVC_NO_SLOT);
+    gReply.data.last_result_valid[SVC_OPTIONAL]=1;
+    gReply.data.last_results[SVC_OPTIONAL]=42;
+    assert(manager_command(SVC_OP_STATUS,"telemetry"));
+    assert(gRequest.operation==SVC_OP_STATUS && gRequest.name_length==0);
+    assert(!strcmp(gOutput,"telemetry: failed (attempts=1, last-result=42)\r\n"));
+    makeReply("telemetry",SVC_FAILED,SVC_NO_SLOT);
+    gReply.data.last_result_valid[SVC_OPTIONAL]=1;
+    gReply.data.last_results[SVC_OPTIONAL]=-9223372036854775807L-1;
+    assert(manager_command(SVC_OP_STATUS,"telemetry") &&
+           !strcmp(gOutput,"telemetry: failed (attempts=1, last-result=-9223372036854775808)\r\n"));
+    makeReply("telemetry",SVC_STOPPED,SVC_NO_SLOT);
+    assert(manager_command(SVC_OP_STATUS,"telemetry") &&
+           !strcmp(gOutput,"telemetry: stopped (attempts=0, last-result=none)\r\n"));
+    makeReply("telemetry",SVC_COMPLETED,SVC_NO_SLOT);
+    assert(manager_command(SVC_OP_STATUS,"telemetry") &&
+           !strcmp(gOutput,"telemetry: completed (attempts=1, last-result=0)\r\n"));
+    makeReply("",SVC_UNAVAILABLE,SVC_NO_SLOT);
+    assert(manager_command(SVC_OP_STATUS,"telemetry") && !strcmp(gOutput,"service: unavailable\r\n"));
+    makeReply("telemetry",SVC_STOPPED,SVC_NO_SLOT);
+    unsigned pSends=gSends;
+    assert(manager_command(SVC_OP_STATUS,"Bad name") && gSends==pSends &&
+           !strcmp(gOutput,"service: invalid request\r\n"));
     puts("service client named protocol, states, peer and malformed reply checks PASS");
     return 0;
 }
