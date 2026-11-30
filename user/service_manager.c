@@ -13,18 +13,21 @@
  */
 #define MAX_MS 0x7fffffffffffffffUL
 enum { QUIET_WAKE_MS=60000, READY_TIMEOUT_MS=5000, RESTART_BASE_MS=40, RESTART_WINDOW_MS=5000, MAX_ATTEMPTS=3 };
-enum { stopWaitMs=5000 };
+enum { stopWaitMs=5000, serviceNameMax=64, legacySpawnPathMax=64 };
 struct record {
     const char *name, *elf;
     unsigned name_length, elf_length, dependency;
     unsigned char desired, state, attempts, limit, ready_once;
     long pid, fd, ready_deadline, retry_at, last_status, ready_since;
+    /* The readiness channel may be released after the authenticated ACK,
+     * or kept for lifetime/control. This is service policy, not identity. */
+    unsigned char releaseAfterReady;
 };
 
 static struct record registry[SVC_COUNT] = {
-    { "core", "svc_alive", 4, 9, SVC_COUNT, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1 },
-    { "flaky", "svc_flaky", 5, 9, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1 },
-    { "shell", "shell", 5, 5, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1 }
+    { "core", "svc_alive", 4, 9, SVC_COUNT, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0 },
+    { "flaky", "svc_flaky", 5, 9, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 1 },
+    { "shell", "shell", 5, 5, SVC_CORE, 1, SVC_DOWN, 0, MAX_ATTEMPTS, 0, 0, -1, 0, 0, 0, -1, 0 }
 };
 static long owner_pid;
 static int shell_active, shutdown_requested, fatal_error, online_announced;
@@ -40,6 +43,26 @@ static unsigned text_length(const char *text) {
     unsigned n=0;
     while (text[n]) n++;
     return n;
+}
+
+/* Registry strings are owned, terminated strings. Do not search beyond
+ * their declared bounded length; the legacy spawn ABI accepts 1..64 bytes. */
+static int validRegistryText(const char *aText, unsigned aLength, unsigned aMax) {
+    if (!aText || !aLength || aLength>aMax) return 0;
+    for (unsigned pIndex=0;pIndex<aLength;pIndex++)
+        if (!aText[pIndex]) return 0;
+    return aText[aLength]==0;
+}
+
+static int validServiceName(const struct record *aService) {
+    if (!validRegistryText(aService->name,aService->name_length,serviceNameMax)) return 0;
+    /* Keep diagnostic fields single ASCII tokens, not embedded line breaks
+     * or whitespace. This is an internal registry bound, not a wire ABI. */
+    for (unsigned pIndex=0;pIndex<aService->name_length;pIndex++) {
+        unsigned char pByte=(unsigned char)aService->name[pIndex];
+        if (pByte<33 || pByte>126) return 0;
+    }
+    return 1;
 }
 
 static int put(const char *value, unsigned count) {
@@ -59,20 +82,27 @@ static int manager_event(const char *action, unsigned id) {
      * command echo. While the shell is active, status remains inspectable
      * via the authenticated registry IPC protocol. */
     if (shell_active) return 1;
-    char line[]="AGENTOS MANAGER READY ROOT=0000000000000000 SERVICE=flaky PID=0000000000000000 ATTEMPT=00000000\r\n";
-    unsigned n=text_length(action);
-    if (n!=5) return 0;
-    for (unsigned i=0;i<5;i++) line[sizeof("AGENTOS MANAGER ")-1+i]=action[i];
-    const char *name=registry[id].name;
-    /* Fixed five-byte field avoids modifying the length of the diagnostic. */
-    for (unsigned i=0;i<5;i++) line[sizeof("AGENTOS MANAGER READY ROOT=0000000000000000 SERVICE=")-1+i]=
-        name[i] ? name[i] : ' ';
-    format_hex(line+sizeof("AGENTOS MANAGER READY ROOT=")-1,(unsigned long)owner_pid,16);
-    format_hex(line+sizeof("AGENTOS MANAGER READY ROOT=0000000000000000 SERVICE=flaky PID=")-1,
-               (unsigned long)registry[id].pid,16);
-    format_hex(line+sizeof("AGENTOS MANAGER READY ROOT=0000000000000000 SERVICE=flaky PID=0000000000000000 ATTEMPT=")-1,
-               registry[id].attempts,8);
-    return put(line,sizeof(line)-1);
+    if (id>=SVC_COUNT || !validServiceName(&registry[id])) return 0;
+    const struct record *pService=&registry[id];
+    char pPrefix[]="AGENTOS MANAGER READY ROOT=0000000000000000 SERVICE=";
+    char pSuffix[]=" PID=0000000000000000 ATTEMPT=00000000\r\n";
+    char pLine[sizeof(pPrefix)-1+serviceNameMax+sizeof(pSuffix)-1];
+    if (text_length(action)!=5) return 0;
+    for (unsigned pIndex=0;pIndex<5;pIndex++)
+        pPrefix[sizeof("AGENTOS MANAGER ")-1+pIndex]=action[pIndex];
+    format_hex(pPrefix+sizeof("AGENTOS MANAGER READY ROOT=")-1,(unsigned long)owner_pid,16);
+    format_hex(pSuffix+sizeof(" PID=")-1,(unsigned long)pService->pid,16);
+    format_hex(pSuffix+sizeof(" PID=0000000000000000 ATTEMPT=")-1,pService->attempts,8);
+    unsigned pPos=0;
+    for (unsigned pIndex=0;pIndex<sizeof(pPrefix)-1;pIndex++)
+        pLine[pPos++]=pPrefix[pIndex];
+    for (unsigned pIndex=0;pIndex<pService->name_length;pIndex++)
+        pLine[pPos++]=pService->name[pIndex];
+    /* Preserve the existing minimum-width five-byte diagnostic field. */
+    for (unsigned pIndex=pService->name_length;pIndex<5;pIndex++) pLine[pPos++]=' ';
+    for (unsigned pIndex=0;pIndex<sizeof(pSuffix)-1;pIndex++)
+        pLine[pPos++]=pSuffix[pIndex];
+    return put(pLine,pPos);
 }
 
 static long clock_ms(void) { return os_call(SYS_MONOTONIC_MS,0,0,0); }
@@ -100,9 +130,10 @@ static int reaches(unsigned id, unsigned ancestor) {
 static int registry_valid(void) {
     for (unsigned id=0;id<SVC_COUNT;id++) {
         const struct record *s=&registry[id];
-        if (s->dependency>SVC_COUNT || reaches(id,id)!=0 || s->limit==0 ||
-            s->name_length!=text_length(s->name) ||
-            s->elf_length!=text_length(s->elf)) return 0;
+        if (s->dependency>SVC_COUNT || reaches(id,id)!=0 || !s->limit ||
+            s->limit>MAX_ATTEMPTS || !validServiceName(s) ||
+            !validRegistryText(s->elf,s->elf_length,legacySpawnPathMax) ||
+            s->releaseAfterReady>1 || (id==SVC_SHELL && s->releaseAfterReady)) return 0;
         for (unsigned prev=0;prev<id;prev++)
             if (s->name_length==registry[prev].name_length) {
                 unsigned i=0;
@@ -237,9 +268,9 @@ static int finish_start(unsigned id, long now) {
         shell_active=1;
     } else if (!manager_event("READY",id)) return -1;
     if (!send_response(service->fd,SVC_OK)) return -1;
-    // The stable worker waits on this lifetime channel after READY. Keeping
-    // both endpoints open lets it block on IPC instead of waking periodically.
-    if (id==SVC_FLAKY) finish_endpoint(service);
+    // Some services retain a lifetime/control channel after READY; others
+    // need only the authenticated handshake. The per-entry policy decides.
+    if (service->releaseAfterReady) finish_endpoint(service);
     return 1;
 }
 

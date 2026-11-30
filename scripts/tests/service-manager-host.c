@@ -68,13 +68,13 @@ static void reset(void) {
     owner_pid=0;shell_active=shutdown_requested=fatal_error=online_announced=0;
     registry[SVC_CORE]=(struct record){
         "core","svc_alive",4,9,SVC_COUNT,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1};
+        0,-1,0,0,0,-1,0};
     registry[SVC_FLAKY]=(struct record){
         "flaky","svc_flaky",5,9,SVC_CORE,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1};
+        0,-1,0,0,0,-1,1};
     registry[SVC_SHELL]=(struct record){
         "shell","shell",5,5,SVC_CORE,1,SVC_DOWN,0,MAX_ATTEMPTS,0,
-        0,-1,0,0,0,-1};
+        0,-1,0,0,0,-1,0};
 }
 static struct worker *from_pid(long pid) {
     for(unsigned i=0;i<count;i++) if(workers[i].pid==pid) return &workers[i];
@@ -366,6 +366,85 @@ static void fragmentedManagerOutput(void) {
             "AGENTOS MANAGER SHUTD ROOT=0000000000000064 COUNT=00000003\r\n"
             "AGENTOS MANAGER ENDED ROOT=0000000000000064 COUNT=00000003\r\n"));
     }
+}
+
+/* Exercise the real registry and log writer, without changing the wire
+ * protocol or the existing fixed services' boot policy. */
+static void registryIdentityAndDiagnostics(void) {
+    reset();
+    struct record *pService=&registry[SVC_FLAKY];
+    char pLong[serviceNameMax+1];
+    memset(pLong,'a',serviceNameMax);pLong[serviceNameMax]=0;
+    owner_pid=100;pService->pid=101;pService->attempts=1;
+    pService->name="x";pService->name_length=1;
+    assert(registry_valid() && manager_event("READY",SVC_FLAKY));
+    assert(!strcmp(log_text,"AGENTOS MANAGER READY ROOT=0000000000000064 SERVICE=x     PID=0000000000000065 ATTEMPT=00000001\r\n"));
+    pService->name=pLong;pService->name_length=serviceNameMax;
+    gWriteChunk=7;
+    unsigned pBefore=chars;
+    assert(registry_valid() && manager_event("START",SVC_FLAKY));
+    char pExpected[256];
+    int pLength=snprintf(pExpected,sizeof(pExpected),
+        "AGENTOS MANAGER START ROOT=0000000000000064 SERVICE=%s PID=0000000000000065 ATTEMPT=00000001\r\n",pLong);
+    assert(pLength>0 && (unsigned)pLength<sizeof(pExpected));
+    assert(chars-pBefore==(unsigned)pLength && !strcmp(log_text+pBefore,pExpected));
+
+    pBefore=chars;pService->name_length=serviceNameMax+1;
+    assert(!registry_valid() && !manager_event("READY",SVC_FLAKY) && chars==pBefore);
+    pService->name="";pService->name_length=0;
+    assert(!registry_valid());
+    pService->name="a";pService->name_length=2;
+    assert(!registry_valid());
+    pService->name="abc";pService->name_length=2;
+    assert(!registry_valid());
+    pService->name=NULL;pService->name_length=1;
+    assert(!registry_valid());
+    pService->name="a\nb";pService->name_length=3;
+    assert(!registry_valid() && !manager_event("READY",SVC_FLAKY) && chars==pBefore);
+    pService->name="a b";pService->name_length=3;
+    assert(!registry_valid());
+    pService->name="core";pService->name_length=4;
+    assert(!registry_valid()); // duplicate name
+    pService->name="flaky";pService->name_length=5;
+    assert(registry_valid());
+    pService->elf=pLong;pService->elf_length=legacySpawnPathMax;
+    assert(registry_valid());
+    pService->elf_length=legacySpawnPathMax+1;
+    assert(!registry_valid());
+    pService->elf="";pService->elf_length=0;
+    assert(!registry_valid());
+    pService->elf="svc_flaky";pService->elf_length=9;
+    pService->limit=MAX_ATTEMPTS+1;
+    assert(!registry_valid());
+    pService->limit=MAX_ATTEMPTS;
+    pService->releaseAfterReady=2;
+    assert(!registry_valid());
+    pService->releaseAfterReady=1;
+    registry[SVC_SHELL].releaseAfterReady=1;
+    assert(!registry_valid()); // shell must retain authenticated control
+}
+
+static void readinessChannelPolicy(void) {
+    /* Deliberately exercise each policy on a different registry slot
+     * through the real spawn/READY/ACK path and the descriptor model. */
+    reset();owner_pid=100;
+    registry[SVC_CORE].releaseAfterReady=1;
+    assert(registry_valid() && start_entry(SVC_CORE,0)==1);
+    long pFd=registry[SVC_CORE].fd;
+    ticks=20;
+    assert(finish_start(SVC_CORE,ticks)==1 && workers[0].ack);
+    assert(registry[SVC_CORE].fd==-1 && !openfds[pFd]);
+    assert(kill_and_reap(&registry[SVC_CORE]));
+
+    reset();owner_pid=100;
+    registry[SVC_CORE].state=SVC_RUNNING;
+    registry[SVC_FLAKY].releaseAfterReady=0;
+    assert(registry_valid() && start_entry(SVC_FLAKY,0)==1);
+    pFd=registry[SVC_FLAKY].fd;
+    ticks=20;
+    assert(finish_start(SVC_FLAKY,ticks)==1 && workers[0].ack);
+    assert(registry[SVC_FLAKY].fd==pFd && openfds[pFd]);
+    assert(kill_and_reap(&registry[SVC_FLAKY]) && !openfds[pFd]);
 }
 
 static void normal_session(void) {
@@ -840,7 +919,9 @@ int main(void){
     restartAndRecoveryUseTimeAfterRemoteStop();
     readinessFailureKeepsTheCollectedNaturalStatus();
     fragmentedManagerOutput();
-    puts("Persistent manager fragmented output and bounded write failures passed");
+    registryIdentityAndDiagnostics();
+    readinessChannelPolicy();
+    puts("Persistent manager fragmented output, registry identity and readiness channel policy passed");
     normal_session();
     failure_injection();
     dependency_failure_and_restart_window();
