@@ -50,6 +50,23 @@ def fixture(cpus):
 
 
 class SessionFramesTests(unittest.TestCase):
+    def test_early_arm_without_idle_marker(self):
+        line=b"[INFO] KERNEL IMAGE BASE=000000000d0b5000\r\n"
+        boot=b"[INFO] KERNEL ENTRY\r\n"
+        self.assertIsNone(frames.pre_session_base(boot))
+        self.assertIsNone(frames.pre_session_base(boot+line[:-1]))
+        self.assertEqual(frames.pre_session_base(boot+line),0xd0b5000)
+        for bad in (line+line,line.replace(b"0d0b5000",b"0d0b5001"),
+                    line.replace(b"000000000d0b5000",b"0000008000000000"),
+                    line.replace(b"000000000d0b5000",b"0000000000000000"),
+                    line.replace(b"0d0b5000",b"bad"),
+                    line+b"AGENTOS USER START PID=",
+                    line+b"AGENTOS MANAGER SESSION START",
+                    line+b"AGENTOS SHELL READY",
+                    b"AGENTOS SHELL READY"):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                frames.pre_session_base(bad)
+
     def test_complete_pair(self):
         for cpus in (1,2,4,8):
             with self.subTest(cpus=cpus):

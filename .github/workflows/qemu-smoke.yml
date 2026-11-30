@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            binutils cpio gcc-13 gnu-efi rustc python3 openssl \
+            binutils cpio gcc-13 gnu-efi rustc python3 openssl gdb \
             sbsigntool efitools gdisk mtools qemu-system-x86 ovmf \
             python3-virt-firmware
       - name: Build and verify signed UEFI EFI with pinned toolchain
@@ -55,7 +55,7 @@ jobs:
           CPU_COUNT: ${{ matrix.cpus }}
         run: |
           set -euo pipefail
-          python3 scripts/qemu-smoke.py --cpus "$CPU_COUNT" --session \
+          python3 scripts/qemu-smoke.py --cpus "$CPU_COUNT" --session --session-frames \
             --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
             --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --timeout 720
       - name: Verify absence of historical foreground ELF after real shell readiness
@@ -78,6 +78,11 @@ jobs:
           for field in ("source_commit","signed_efi_sha256","esp_boot_efi_sha256","ovmf_code_sha256","cpus"):
               if normal[field]!=separate[field]:
                   raise SystemExit("Different production image or platform: "+field)
+          frames=normal["session_frames"]
+          if (frames["contract"]!="external-session-frames-v1" or frames["result"]!="pass" or
+              len(frames["apics"])!=int(cpu) or frames["signed_sha256"]!=normal["signed_efi_sha256"] or
+              frames["source_commit"]!=normal["source_commit"]):
+              raise SystemExit("Missing exact external session frame evidence")
           expected=[{"command":cmd,"absent":True} for cmd in ("run /svc_ok","run /svc_fail","run /fault")]
           if separate["runtime_session"]["runtime_process_regression"]!=expected:
               raise SystemExit("Missing actual ENOENT results in the ordinary distribution")
@@ -173,6 +178,8 @@ jobs:
             build/check/qemu-cpu${{ matrix.cpus }}-session-runtime-process-regression/*.ppm
             build/check/qemu-cpu${{ matrix.cpus }}-session-runtime-process-regression/esp-bootx64.efi
             build/check/qemu-cpu${{ matrix.cpus }}-session/com1-input.bin
+            build/check/qemu-cpu${{ matrix.cpus }}-session/frames-*.json
+            build/check/qemu-cpu${{ matrix.cpus }}-session/frames-gdb.log
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/com1.log
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/qemu-stderr.log
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-session/smoke.json

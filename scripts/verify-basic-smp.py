@@ -59,8 +59,8 @@ def host_capacity():
             "cgroup_v2_path":v2[0],"cpu_quotas":quotas,"effective_cpu_capacity":capacity,
             "lscpu":subprocess.check_output(["lscpu"],text=True)}
 
-def qmp_ids(record,cpus):
-    require(cpus in (4,8),"Invalid basic SMP CPU count")
+def qmp_session_ids(record,cpus):
+    require(cpus in (1,2,4,8),"Invalid ordinary session CPU count")
     require(record["kvm"]["enabled"] is False and record["accelerator"]=="tcg",
             "Unexpected actual accelerator")
     actual=record["cpus"]
@@ -75,15 +75,23 @@ def qmp_ids(record,cpus):
             "Missing or repeated actual QOM APIC IDs")
     return set(ids)
 
-def capture_cpus(qmp,cpus,kvm):
+def qmp_ids(record,cpus):
+    require(cpus in (4,8),"Invalid basic SMP CPU count")
+    return qmp_session_ids(record,cpus)
+
+def capture_session_cpus(qmp,cpus,kvm):
     actual=qmp.execute("query-cpus-fast")
     for cpu in actual:
         # Read the actual CPU object's APIC property, not an APIC computed
         # from -smp, cpu-index or a topology assumption.
         cpu["apic-id"]=qmp.execute("qom-get",{"path":cpu["qom-path"],"property":"apic-id"})
     result={"accelerator":"tcg","kvm":kvm,"cpus":actual}
-    qmp_ids(result,cpus)
+    qmp_session_ids(result,cpus)
     return result
+
+def capture_cpus(qmp,cpus,kvm):
+    require(cpus in (4,8),"Invalid basic SMP CPU count")
+    return capture_session_cpus(qmp,cpus,kvm)
 
 def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
     root=Path(root)

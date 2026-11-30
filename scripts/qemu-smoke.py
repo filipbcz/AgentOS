@@ -431,8 +431,12 @@ def boot(args):
     basic_smp=getattr(args,"basic_smp",False)
     smp_soak=getattr(args,"smp_soak",False)
     observe_frames=getattr(args,"session_frames",False)
-    if observe_frames and (not basic_smp or smp_soak):
-        raise ValueError("External frame proof requires the ordinary signed 4/8 CPU profile")
+    if observe_frames and (not args.session or smp_soak or args.memory_mib!=256 or args.no_hpet or
+                           args.accel!="tcg" or getattr(args,"x2apic",False) or
+                           getattr(args,"runtime_process_regression",False) or
+                           getattr(args,"supervisor_image",None) is not None or
+                           getattr(args,"managed_test",None) is not None or getattr(args,"guest_oom",False)):
+        raise ValueError("External frame proof requires an ordinary signed HPET TCG 1/2/4/8 CPU session")
     extended=getattr(args,"x2apic",False)
     managed_test=getattr(args,"managed_test",None)
     if managed_test not in (None,"control","test"):
@@ -556,11 +560,12 @@ def boot(args):
     frame_config=frame_proof=frame_debugger=None
     if observe_frames:
         frames_observer=load("session_frames_evidence","session-frames-evidence.py")
+        frame_basic=basic if basic_smp else load("session_frame_cpu_evidence","verify-basic-smp.py")
         tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],cwd=root,text=True).strip()
         frame_config=frames_observer.prepare(root/"build",commit,tree,image_sha,args.cpus)
         frame_socket=destination/"frames-gdb.sock"
         frame_socket.unlink(missing_ok=True)
-        for name in ("frames-entry.json","frames-returned.json","frames-request.json","frames-gdb.log"):
+        for name in ("frames-entry.json","frames-returned.json","frames-request.json","frames-gdb.log","frames-qmp.json"):
             (destination/name).unlink(missing_ok=True)
         if len(os.fsencode(frame_socket))>=108:
             raise RuntimeError("External frame observer socket path too long")
@@ -659,13 +664,11 @@ def boot(args):
                 if observe_frames:
                     if frame_debugger is not None and frame_debugger.poll() is not None:
                         raise RuntimeError("External frame observer exited before session completion; see frames-gdb.log")
-                    # During the transition the current kernel still has its
-                    # mandatory idle window. Arm before PID1, never after READY.
-                    if frame_debugger is None and b"AGENTOS IDLE BEGIN" in content:
-                        bases=re.findall(rb"(?m)^\[INFO\] KERNEL IMAGE BASE=([0-9a-f]{16})\r?$",content)
-                        if len(bases)!=1 or b"AGENTOS MANAGER SESSION START" in content:
-                            raise RuntimeError("Missed real pre-session debugger boundary")
-                        frame_config["base"]=int(bases[0],16)
+                    # The normal relocation diagnostic precedes the CPU bring-up,
+                    # independent of any boot idle test. Fail if PID1 ran first.
+                    base=frames_observer.pre_session_base(content) if frame_debugger is None else None
+                    if base is not None:
+                        frame_config["base"]=base
                         request=destination/"frames-request.json"
                         frames_observer.save(request,frame_config)
                         script=root/"scripts/session-frames-evidence.py"
@@ -686,6 +689,9 @@ def boot(args):
                     if basic_smp:
                         qmp_roster=basic.capture_cpus(qmp,args.cpus,actual_kvm)
                         (destination/"qmp-basic-smp.json").write_text(json.dumps(qmp_roster,indent=2,sort_keys=True)+"\n")
+                    if observe_frames:
+                        frame_roster=qmp_roster if basic_smp else frame_basic.capture_session_cpus(qmp,args.cpus,actual_kvm)
+                        frames_observer.save(destination/"frames-qmp.json",frame_roster)
                     qmp.screenshot(destination / "shell-screen.ppm")
                     console.verify(destination / "shell-screen.ppm", aLevel="info", aOutput="both")
                     if args.session:
@@ -701,9 +707,10 @@ def boot(args):
                         before_path=destination/"frames-entry.json"
                         after_path=destination/"frames-returned.json"
                         frame_proof=frames_observer.verify_pair(frame_config,json.loads(before_path.read_text()),
-                            json.loads(after_path.read_text()),frame_config["base"],basic.qmp_ids(qmp_roster,args.cpus),int(bsp[0],16))
+                            json.loads(after_path.read_text()),frame_config["base"],frame_basic.qmp_session_ids(frame_roster,args.cpus),int(bsp[0],16))
                         frame_proof.update(request_sha256=evidence.sha256(destination/"frames-request.json"),
-                                           before_sha256=evidence.sha256(before_path),after_sha256=evidence.sha256(after_path))
+                                           before_sha256=evidence.sha256(before_path),after_sha256=evidence.sha256(after_path),
+                                           roster_sha256=evidence.sha256(destination/"frames-qmp.json"))
                         print("Actual external session frame evidence:",json.dumps(frame_proof,sort_keys=True),flush=True)
                     run_succeeded = True
                     break
@@ -714,7 +721,7 @@ def boot(args):
                     raise TimeoutError(
                         "Guest COM1 stopped making progress for 180 seconds "
                         f"(last {len(content)} bytes); inspect firmware/guest screenshot")
-                time.sleep(0.25)
+                time.sleep(0.025 if observe_frames and frame_debugger is None else 0.25)
             if not run_succeeded:
                 raise TimeoutError(f"Guest did not reach shell in {args.timeout} host seconds")
         except Exception as error:

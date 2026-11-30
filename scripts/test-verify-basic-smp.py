@@ -46,6 +46,21 @@ def records(cpus):
     return log,qmp
 
 class BasicSmpTests(unittest.TestCase):
+    def test_session_roster_keeps_basic_gate_strict(self):
+        for cpus in (1,2):
+            _,qmp=records(cpus)
+            self.assertEqual(basic.qmp_session_ids(qmp,cpus),{7+2*i for i in range(cpus)})
+            with self.assertRaises(ValueError):
+                basic.qmp_ids(qmp,cpus)
+            broken=copy.deepcopy(qmp)
+            broken["cpus"][0]["apic-id"]=-1
+            with self.assertRaises(ValueError):
+                basic.qmp_session_ids(broken,cpus)
+            broken=copy.deepcopy(qmp)
+            broken["kvm"]["enabled"]=True
+            with self.assertRaises(ValueError):
+                basic.qmp_session_ids(broken,cpus)
+
     def test_real_evidence_contract_shape(self):
         for cpus in (4,8):
             log,qmp=records(cpus)

@@ -30,6 +30,24 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def pre_session_base(log):
+    """Arm on the normal early relocation diagnostic, never on a test window."""
+    require(not any(marker in log for marker in (b"AGENTOS USER START PID=",
+                b"AGENTOS MANAGER SESSION START", b"AGENTOS SHELL READY")),
+            "Missed real pre-session debugger boundary")
+    prefix=b"[INFO] KERNEL IMAGE BASE="
+    # An incomplete serial write is not a complete diagnostic yet.
+    rows=[row for row in log.split(b"\n")[:-1] if row.startswith(prefix)]
+    if not rows:
+        return None
+    require(len(rows)==1,"Repeated kernel image base diagnostic")
+    match=re.fullmatch(rb"\[INFO\] KERNEL IMAGE BASE=([0-9a-f]{16})\r",rows[0])
+    require(match is not None,"Malformed kernel image base diagnostic")
+    base=int(match[1],16)
+    require(4096<=base<1<<39 and base%4096==0,"Invalid kernel image base")
+    return base
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
