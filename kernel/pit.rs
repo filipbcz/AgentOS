@@ -171,9 +171,26 @@ pub(crate) fn measure(allowed: bool, io: &mut impl Ports, max_polls: u32,
     measure_detailed(allowed,io,max_polls,timestamp,maintain).map_err(MeasureFailure::error)
 }
 
+#[cfg(test)]
 pub(crate) fn measure_detailed(allowed: bool, io: &mut impl Ports, max_polls: u32,
+                      timestamp: impl FnMut() -> u64,
+                      maintain: impl FnMut()) -> Result<Observation, MeasureFailure> {
+    measure_edge(allowed,io,max_polls,timestamp,maintain).map(|m|m.observation)
+}
+
+/// Preserve the actual accepted edge operands for failure diagnosis.
+/// A long gap between reads is not proof of a clock fault by itself.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct EdgeMeasurement {
+    observation:Observation,
+    max_gap:u64,
+    max_read:u64,
+    polls:u32,
+}
+
+fn measure_edge(allowed: bool, io: &mut impl Ports, max_polls: u32,
                       mut timestamp: impl FnMut() -> u64,
-                      mut maintain: impl FnMut()) -> Result<Observation, MeasureFailure> {
+                      mut maintain: impl FnMut()) -> Result<EdgeMeasurement, MeasureFailure> {
     use Stage::*;
     let fail=MeasureFailure::new;
     if !allowed { return Err(fail(NotDeclared,[0;4])); }
@@ -192,6 +209,8 @@ pub(crate) fn measure_detailed(allowed: bool, io: &mut impl Ports, max_polls: u3
         }
         let mut previous = after_start;
         let mut last_low = None;
+        let mut max_gap=0;
+        let mut max_read=0;
         for poll in 0..max_polls {
             // Keeping an existing independent epoch sampled may take
             // time. Include any such delay in the terminal-edge bracket.
@@ -202,6 +221,8 @@ pub(crate) fn measure_detailed(allowed: bool, io: &mut impl Ports, max_polls: u3
             if before < previous || after < before {
                 return Err(fail(PollRaw,[previous,before,after,poll as u64]));
             }
+            max_gap=max_gap.max(before-previous);
+            max_read=max_read.max(after-before);
             previous = after;
             if state & (GATE_ENABLE | SPEAKER_ENABLE) != GATE_ENABLE {
                 return Err(fail(PollGate,[state as u64,poll as u64,before,after]));
@@ -230,7 +251,7 @@ pub(crate) fn measure_detailed(allowed: bool, io: &mut impl Ports, max_polls: u3
                 if lower == 0 || (upper-lower)*PPM > middle*MAX_EDGE_UNCERTAINTY_PPM {
                     return Err(fail(EdgeUncertain,operands));
                 }
-                return Ok(o);
+                return Ok(EdgeMeasurement{observation:o,max_gap,max_read,polls:poll+1});
             }
             last_low = Some(before);
             spin_loop();
@@ -439,9 +460,10 @@ pub(crate) struct AcquisitionEvidence {
     entries:[Option<DiscardedWindow>;MAX_DISCARDED],
     len:usize,
     count_samples:[Option<(u8,CountMeasurement)>;3],
+    edge_samples:[Option<(u8,EdgeMeasurement)>;3],
 }
 impl AcquisitionEvidence {
-    pub const fn new()->Self {Self{entries:[None;MAX_DISCARDED],len:0,count_samples:[None;3]}}
+    pub const fn new()->Self {Self{entries:[None;MAX_DISCARDED],len:0,count_samples:[None;3],edge_samples:[None;3]}}
     #[cfg(test)]
     pub(crate) fn len(&self)->usize {self.len}
     #[cfg(test)]
@@ -454,6 +476,28 @@ impl AcquisitionEvidence {
     }
     pub(crate) fn iter(&self)->impl Iterator<Item=DiscardedWindow>+'_ {
         self.entries[..self.len].iter().flatten().copied()
+    }
+    /// Accepted terminal-edge intervals were previously absent from a
+    /// RateSpread report. Emit only after rejection and release of the PIT
+    /// owner, without new reads or changes to any qualification threshold.
+    pub(crate) fn report_failed_edges(&self,cpu:u32,phase:&str,mut emit:impl FnMut(&[u8])) {
+        for (i,sample) in self.edge_samples.iter().enumerate() {
+            if let Some((attempt,m))=sample {
+                let line=tsc::Diagnostic::formatted(format_args!(
+                    "PIT TSC APIC={} PHASE={} WINDOW={} ATTEMPT={} EDGE TICKS={}",
+                    cpu,phase,i+1,attempt,DIVISOR));
+                emit(line.bytes());
+                let o=m.observation;
+                let line=tsc::Diagnostic::formatted(format_args!(
+                    "PIT TSC APIC={} A={:016x} B={:016x} C={:016x} D={:016x}",
+                    cpu,o.before_start,o.after_start,o.before_end,o.after_end));
+                emit(line.bytes());
+                let line=tsc::Diagnostic::formatted(format_args!(
+                    "PIT TSC APIC={} GAP={:016x} READ={:016x} POLLS={}",
+                    cpu,m.max_gap,m.max_read,m.polls));
+                emit(line.bytes());
+            }
+        }
     }
     pub(crate) fn report(&self,cpu:u32,phase:&str,mut emit:impl FnMut(&[u8])) {
         for entry in self.iter() {
@@ -502,12 +546,12 @@ pub(crate) fn qualify_samples(caps: tsc::Capabilities, io: &mut impl Ports, max_
         let window=i as u8+1;
         let result=if latched {
             measure_latched(true,io,max_polls,&mut timestamp,&mut maintain)
-                .map(|m|(m.observation,m.span_start,m.span_end,Some(m)))
+                .map(|m|(m.observation,m.span_start,m.span_end,Some(m),None))
         } else {
-            measure_detailed(true,io,max_polls,&mut timestamp,&mut maintain)
-                .map(|o|(o,o.before_start,o.after_end,None))
+            measure_edge(true,io,max_polls,&mut timestamp,&mut maintain)
+                .map(|m|(m.observation,m.observation.before_start,m.observation.after_end,None,Some(m)))
         };
-        let (observation,span_start,span_end,count_proof)=match result {
+        let (observation,span_start,span_end,count_proof,edge_proof)=match result {
             Ok(o)=>o,
             Err(fault) if fault.imprecise_window()=>{
                 let [a,_,_,_]=fault.values;
@@ -558,6 +602,7 @@ pub(crate) fn qualify_samples(caps: tsc::Capabilities, io: &mut impl Ports, max_
         // Retain actual accepted latch measurements even on a subsequent
         // conflict, so the rejection can be diagnosed from the operands.
         if let Some(m)=count_proof {evidence.count_samples[i]=Some((attempt,m));}
+        if let Some(m)=edge_proof {evidence.edge_samples[i]=Some((attempt,m));}
         if let Some(entry)=evidence.iter().find(|entry|!entry.compatible_with(rates[i])) {
             return Err(QualificationFailure {reason:DiscardedRangeConflict,window:entry.window,
                 values:entry.values,rates,nominal:caps.nominal_hz,cleanup_state:None,

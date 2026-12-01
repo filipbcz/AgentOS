@@ -351,6 +351,53 @@ fn rejected_calibration_preserves_prior_rates_and_disagrees_with_nominal() {
 }
 
 #[test]
+fn conflicting_precise_edge_rates_retain_operands_without_retrying() {
+    let hz=2_700_000_000u64;
+    let ticks=Cell::new(1_000_000);
+    let attempts=Cell::new(0);
+    let offset=Cell::new(0u64);
+    let mut model=Model::new(&ticks,hz,Fault::None);
+    model.attempts=Some(&attempts);
+    let caps=tsc::Capabilities{available:true,invariant:true,nominal_hz:None};
+    let mut evidence=pit::AcquisitionEvidence::new();
+    // Model a raw TSC discontinuity inside the first measured span, not
+    // at an endpoint. This is a synthetic regression, not a diagnosis
+    // of the actual host. Three individually precise rates disagree.
+    let fault=pit::qualify_samples(caps,&mut model,30_000,||ticks.get()+offset.get(),||{
+        ticks.set(ticks.get()+hz/250_000);
+        if attempts.get()==1 && ticks.get()>=1_000_000+hz/50 && offset.get()==0 {
+            offset.set(hz/50);
+        }
+    },&mut evidence).unwrap_err();
+    assert_eq!(fault.reason,pit::QualificationReason::Calibration(tsc::CalibrationFault::RateSpread));
+    assert_eq!(attempts.get(),3);
+    assert_eq!(evidence.len(),0);
+    assert_eq!(evidence.count_len(),0);
+    assert!(fault.rates[0].abs_diff(hz*14/10)<hz/1000);
+    assert!(fault.rates[1..].iter().all(|&rate|rate.abs_diff(hz)<hz/1000));
+    assert_eq!(model.control&3,0);
+    let mut regular=Vec::new();
+    evidence.report(0,"bsp-start",|line|regular.push(line.to_vec()));
+    assert!(regular.is_empty());
+    let mut lines=Vec::new();
+    evidence.report_failed_edges(0,"bsp-start",|line|lines.push(String::from_utf8(line.to_vec()).unwrap()));
+    assert_eq!(lines.len(),9);
+    for (i,record) in lines.chunks_exact(3).enumerate() {
+        assert!(record[0].ends_with(&format!("WINDOW={} ATTEMPT={} EDGE TICKS=59660",i+1,i+1)));
+        let values:Vec<_>=record[1].split_whitespace().skip(3).map(|word|
+            u64::from_str_radix(word.split_once('=').unwrap().1,16).unwrap()).collect();
+        assert_eq!(values.len(),4);
+        let o=tsc::Observation{before_start:values[0],after_start:values[1],
+            before_end:values[2],after_end:values[3],reference_ns:59_660u64*1_000_000_000/1_193_182};
+        assert_eq!(tsc::measured_rate(o),Some(fault.rates[i]));
+        let gap=record[2].split_whitespace().find(|word|word.starts_with("GAP=")).unwrap();
+        let gap=u64::from_str_radix(&gap[4..],16).unwrap();
+        if i==0 {assert!(gap>=hz/50);} else {assert!(gap<hz/1000);}
+    }
+    assert!(lines.iter().all(|line|line.len()<=96));
+}
+
+#[test]
 fn actual_rejected_bsp_and_ap_brackets_require_fresh_precise_windows() {
     // Actual COM1 endpoints, diagnostic CI 45903433211. These are evidence
     // of an excessive bracket width, NOT fabricated successful rates.

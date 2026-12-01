@@ -103,8 +103,11 @@ unsafe fn pit_diagnostic(cpu:u32,mandatory:bool,level:crate::log_policy::Level,l
 unsafe fn report_pit_failure(cpu: u32, phase: &str, mandatory: bool, fault: crate::pit::QualificationFailure) {
     fault.report(cpu,phase,|line|pit_diagnostic(cpu,mandatory,crate::log_policy::Level::Error,line));
 }
-unsafe fn report_pit_acquisition(cpu:u32,phase:&str,mandatory:bool,discarded:&crate::pit::AcquisitionEvidence) {
+unsafe fn report_pit_acquisition(cpu:u32,phase:&str,mandatory:bool,discarded:&crate::pit::AcquisitionEvidence,failed:bool) {
     discarded.report(cpu,phase,|line|pit_diagnostic(cpu,mandatory,crate::log_policy::Level::Info,line));
+    if failed {
+        discarded.report_failed_edges(cpu,phase,|line|pit_diagnostic(cpu,mandatory,crate::log_policy::Level::Error,line));
+    }
 }
 
 unsafe fn registeredCpus() -> impl Iterator<Item = &'static Cpu> {
@@ -378,7 +381,7 @@ impl Cpu {
         }
         let mut discarded=crate::pit::AcquisitionEvidence::new();
         let result=crate::pit::qualify(self.legacy_pit_probe,&mut maintain,&mut discarded);
-        report_pit_acquisition(self.expected_id,phase,mandatory,&discarded);
+        report_pit_acquisition(self.expected_id,phase,mandatory,&discarded,result.is_err());
         match result {
             Ok(rate)=>Some(rate),
             Err(fault)=>{
@@ -1268,7 +1271,7 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
         // platform, but cannot authorize a public epoch by itself.
         let mut discarded=crate::pit::AcquisitionEvidence::new();
         let result=crate::pit::qualify(platform.legacy_pit_probe,||{},&mut discarded);
-        report_pit_acquisition(apic.id(),"bsp-start",true,&discarded);
+        report_pit_acquisition(apic.id(),"bsp-start",true,&discarded,result.is_err());
         let rate=result.map_err(|fault| {
                 report_pit_failure(apic.id(),"bsp-start",true,fault);
                 if crate::tsc::detect().nominal_hz.is_some() {
