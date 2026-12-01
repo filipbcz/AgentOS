@@ -43,6 +43,19 @@ def require(condition, description):
         raise RuntimeError(description)
 
 
+def poll_session_frames(profile, log, observer):
+    # A live GDB connection is all-stop, even before installing a breakpoint.
+    # Wait until all independent BSP/AP PIT/TSC qualifications and alignment
+    # have completed and the real TSC epoch has been published. Keep the
+    # existing observer and its fail-closed pre-PID1 boundary unchanged.
+    if profile != "chain" and observer.process is None:
+        published = re.findall(rb"(?m)^\[INFO\] SYSTEM CLOCK: TSC \(qualified invariant clocksource\)\r?\n", log)
+        require(len(published) <= 1, "Repeated TSC publication before frame observer attachment")
+        if not published:
+            return
+    observer.poll(log)
+
+
 def uint(data, offset, width):
     require(0 <= offset <= len(data)-width, "Truncated firmware field")
     return int.from_bytes(data[offset:offset+width], "little")
@@ -546,7 +559,7 @@ def scenario(args):
                         raise RuntimeError(f"UART capture stopped: {capture.error}")
                     if re.search(rb"SMP FAILED|FATAL VECTOR|SHELL FAILED|AGENTOS KERNEL PANIC",data):
                         raise RuntimeError("Guest reported kernel failure")
-                    frame_observer.poll(data)
+                    poll_session_frames(args.profile, data, frame_observer)
                     if b"AGENTOS SHELL READY\r\nagentos> " in data:
                         qmp=smoke.Qmp(qmp_socket)
                         frame_observer.ready(qmp)

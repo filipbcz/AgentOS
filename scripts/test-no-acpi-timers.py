@@ -86,6 +86,39 @@ class Memory:
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_frame_observer_never_attaches_during_pit_qualification(self):
+        class Observer:
+            def __init__(self):
+                self.process = None
+                self.calls = []
+
+            def poll(self, log):
+                self.calls.append(log)
+                self.process = object()
+
+        boot = (b"[INFO] KERNEL IMAGE BASE=000000000d074000\r\n"
+                b"[INFO] SYSTEM CLOCK: physical references unavailable; awaiting SMP qualification\r\n")
+        ready = b"[INFO] SYSTEM CLOCK: TSC (qualified invariant clocksource)\r\n"
+        for profile in ("hidden", "disabled", "deferred"):
+            with self.subTest(profile=profile):
+                observer = Observer()
+                for log in (boot, boot + b"PIT TSC APIC=0 PHASE=bsp-start\r\n",
+                            boot + ready[:-1], boot + b"not a publication " + ready):
+                    poll = mod.poll_session_frames
+                    poll(profile, log, observer)
+                    self.assertEqual(observer.calls, [])
+                with self.assertRaisesRegex(RuntimeError, "Repeated TSC publication"):
+                    mod.poll_session_frames(profile, boot + ready + ready, observer)
+                self.assertEqual(observer.calls, [])
+                mod.poll_session_frames(profile, boot + ready, observer)
+                self.assertEqual(observer.calls, [boot + ready])
+                later = boot + ready + b"AGENTOS IDLE BEGIN TSC-HZ=000000009abbd210\r\n"
+                mod.poll_session_frames(profile, later, observer)
+                self.assertEqual(observer.calls, [boot + ready, later])
+        control = Observer()
+        mod.poll_session_frames("chain", boot, control)
+        self.assertEqual(control.calls, [boot])
+
     def test_actual_valid_tables_require_two_enabled_cpus(self):
         m=Memory()
         result=m.inspect()
