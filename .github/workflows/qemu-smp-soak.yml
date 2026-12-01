@@ -75,6 +75,11 @@ jobs:
                   raise SystemExit("Incomplete sustained SMP proof")
               print("Actual sustained SMP evidence:",json.dumps({k:s[k] for k in ("root_pid","worker_pids","duration_ms","samples","payload_bytes","windows","finish_ms")},sort_keys=True))
           PY
+      - name: Fresh signed runtime register and IRQ preemption proof on 1, 2, 4 and 8 CPUs
+        run: |
+          python3 scripts/qemu-preemption.py \
+            --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+            --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd
       - name: Preserve actual ESP, signatures, host and guest evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4
@@ -102,3 +107,17 @@ jobs:
             build/check/qemu-cpu*-session-basic-smp-soak/*.ppm
             build/check/qemu-cpu*-session-basic-smp-soak/*.fd
             build/check/qemu-cpu*-session-basic-smp-soak/esp.raw
+            build/check/preemption-sequence.json
+            build/check/preemption-*cpu/*.json
+            build/check/preemption-*cpu/*.jsonl
+            build/check/preemption-*cpu/*.log
+            build/check/preemption-*cpu/*.bin
+            build/check/preemption-*cpu/*.elf
+            build/check/preemption-*cpu/*.efi
+            build/check/preemption-*cpu/*.cpio
+            build/check/preemption-*cpu/*.pem
+            build/check/preemption-*cpu/*.txt
+            build/check/preemption-*cpu/*.ppm
+            build/check/preemption-*cpu/*.fd
+            build/check/preemption-*cpu/preempt-runner
+            build/check/preemption-*cpu/esp.raw

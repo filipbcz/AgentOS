@@ -273,8 +273,9 @@ def replay(root, destination, commit, signed_sha, cpus, accel, signed_image, uns
 
 class SessionObserver:
     """One read-only host observer, shared by all interactive QEMU drivers."""
-    def __init__(self,root,destination,commit,signed_sha,cpus,accel,signed_image,unsigned_image,*,ram=256*1024*1024,socket_name="frames-gdb.sock"):
+    def __init__(self,root,destination,commit,signed_sha,cpus,accel,signed_image,unsigned_image,*,ram=256*1024*1024,socket_name="frames-gdb.sock",preemption=False):
         self.root=Path(root); self.destination=Path(destination); self.cpus=cpus; self.accel=accel
+        self.preemption=preemption
         tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],cwd=self.root,text=True).strip()
         self.config=prepare(self.root/"build",commit,tree,signed_sha,cpus,signed_image=signed_image,unsigned_image=unsigned_image,ram=ram)
         self.socket=self.destination/socket_name
@@ -302,12 +303,16 @@ class SessionObserver:
         save(request,self.config)
         script=self.root/"scripts/session-frames-evidence.py"
         expression="exec(compile(open("+repr(str(script))+").read(), 'session-frames-evidence.py', 'exec'), {'__name__':'__session_frames_gdb__'})"
+        environment=dict(os.environ,AGENTOS_FRAME_REQUEST=str(request))
+        environment.pop("AGENTOS_PREEMPTION_OBSERVER",None)
+        if self.preemption:
+            environment["AGENTOS_PREEMPTION_OBSERVER"]=str(self.root/"scripts/preemption-observer.py")
         with (self.destination/"frames-gdb.log").open("wb") as debug_log:
             self.process=subprocess.Popen(["gdb","-nx","-nh","-batch",
                 "-ex","set pagination off","-ex","set confirm off","-ex","set non-stop off",
                 "-ex","set architecture i386:x86-64","-ex",f"target remote {self.socket}",
                 "-ex","python "+expression],cwd=self.root,stdout=debug_log,stderr=subprocess.STDOUT,
-                env=dict(os.environ,AGENTOS_FRAME_REQUEST=str(request)))
+                env=environment)
 
     def ready(self,qmp):
         require(self.process is not None and self.process.poll() is None and
@@ -365,6 +370,13 @@ def capture_gdb():
         bp=gdb.Breakpoint(f"*{base+sites[point]:#x}",type=gdb.BP_HARDWARE_BREAKPOINT,internal=True)
         gdb.execute("continue",to_string=True)
         snapshot(point); bp.delete()
+        # The ordinary observer remains unchanged. Only the separately staged
+        # preemption driver may request an additional read-only runtime proof.
+        if point=="entry" and os.environ.get("AGENTOS_PREEMPTION_OBSERVER"):
+            script=Path(os.environ["AGENTOS_PREEMPTION_OBSERVER"])
+            spec=importlib.util.spec_from_file_location("runtime_preemption_observer",script)
+            observer=importlib.util.module_from_spec(spec); spec.loader.exec_module(observer)
+            observer.observe_gdb(config,out)
     gdb.execute("detach",to_string=True)
 
 
