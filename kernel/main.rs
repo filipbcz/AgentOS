@@ -24,7 +24,6 @@ mod xhci;
 mod block_acceptance;
 mod smp;
 mod scheduler;
-mod stress;
 mod process;
 mod lifecycle;
 mod hpet;

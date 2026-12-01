@@ -143,6 +143,7 @@ receipt = {
     "initramfs_contract": "optional-service-system-identity-v6",
     "boot_process_contract": "pid1-direct-v3",
     "session_frame_contract": "external-session-frames-v1",
+    "boot_stress_contract": "external-runtime-stress-v1",
     "artifacts": {
         name: digest(out / name)
         for name in ("agentos.unsigned.efi", "agentos.efi", "db.cer", "db.esl")

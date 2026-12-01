@@ -27,7 +27,11 @@ def require(condition, description):
         raise VerificationError(description)
 
 
-def verify(log, level, output, *, physical_oom_dir=None, source_commit=None, historical_boot_oom=False):
+def verify(log, level, output, *, physical_oom_dir=None, source_commit=None, historical_boot_oom=False, external_stress=False):
+    if external_stress:
+        require(not historical_boot_oom, "External stress cannot be claimed for historical evidence")
+        require(b"AGENTOS FRAME STRESS" not in log and b"AGENTOS SCHED " not in log,
+                "Historical stress workload in the ordinary kernel")
     if historical_boot_oom:
         require(physical_oom_dir is None and source_commit is None, "Historical boot inspection cannot claim current OOM proof")
     else:

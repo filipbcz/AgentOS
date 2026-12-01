@@ -1,6 +1,6 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 use crate::{acpi::Platform, exceptions::{hex, Descriptors}, frames::{Frames, SharedFrames},
-            halt, out, process::Programs, scheduler::{Context, Queue}, serial, stress::{self, Load}};
+            halt, out, process::Programs, scheduler::{Context, Queue}, serial};
 use crate::{bringup_clock::BringupClock, reference_clock::{ReferenceClock, WaitError},
             cpu_topology::{CpuRoster, CpuSlot, LegacyDestination, MAX_CPUS}};
 use core::{arch::{asm, x86_64::__cpuid}, cell::UnsafeCell, hint::spin_loop, ptr,
@@ -23,12 +23,9 @@ const TIMER: u32 = 0xe0;
 const MASK: u32 = 1 << 16;
 const WAKEUPS: u32 = 3;
 const AP_INITIALIZED: u32 = 1;
-const BOOT_QUEUE_HANDED_OFF: u32 = 2;
 const AP_FAILED: u32 = 3;
-const QUEUE_RETURN_PHASE: u32 = 2;
 const IDLE_PHASE: u32 = 3;
 const IDLE_FINISHED: u32 = 5;
-const QUEUE_RETURNED: u32 = 6;
 const RUNTIME_PHASE: u32 = 4;
 const RESCHEDULE: u32 = 0xe3;
 const EMPTY_CPU: AtomicUsize = AtomicUsize::new(0);
@@ -270,11 +267,9 @@ impl Lapic {
     }
 }
 
-// Permanent SMP storage. The allocator and the remaining boot workload are
-// independent objects in the same reserved frame; neither owns the other.
+// Permanent shared allocator storage in a reserved frame.
 struct SmpStorage {
     frames: SharedFrames,
-    load: Load,
 }
 
 #[repr(C)]
@@ -312,8 +307,6 @@ struct Cpu {
     queue: UnsafeCell<Queue>,
     terminal: UnsafeCell<*mut crate::tty::Terminal>,
     shared_frames: &'static SharedFrames,
-    load: &'static Load,
-    released: [AtomicUsize; stress::TASKS],
 }
 
 // Queue state is protected by its per-CPU gate with local IRQs disabled.
@@ -348,7 +341,7 @@ impl Cpu {
     unsafe fn create(frames: &mut Frames<'_>, apic: Lapic, roster: &CpuRoster, id: u32, interval: u32, tsc_hz: u64,
                      reference: BringupClock, legacy_pit_probe: bool,
                      descriptors: Option<Descriptors>, shared_frames: &'static SharedFrames,
-                     load: &'static Load, programs: &'static Programs,
+                     programs: &'static Programs,
                      rsp0: usize) -> Result<&'static Self, Error> {
         let slot = roster.slot(id).ok_or(b"CPU absent or disabled in MADT" as Error)?;
         let legacy_target = roster.legacy_target(id)?;
@@ -366,11 +359,7 @@ impl Cpu {
                          fHasSlot: AtomicBool::new(true), runtime_idle_irqs: AtomicUsize::new(0),
                          interrupts: AtomicU32::new(0), hlt_wakes: AtomicU32::new(0),
                          complete: AtomicU32::new(0), phase: AtomicU32::new(0), terminal: UnsafeCell::new(ptr::null_mut()),
-                         idle: UnsafeCell::new(IdleSample::default()), descriptors, shared_frames, load, queue: UnsafeCell::new(Queue::new()),
-                         released: core::array::from_fn(|_| AtomicUsize::new(0)) });
-        for i in 0..stress::TASKS {
-            (*(*cpu).queue.get()).spawn(frames, allocation_task, i).ok_or(b"task stack" as Error)?;
-        }
+                         idle: UnsafeCell::new(IdleSample::default()), descriptors, shared_frames, queue: UnsafeCell::new(Queue::new()) });
         Ok(&*cpu)
     }
 
@@ -459,59 +448,6 @@ impl Cpu {
         serial(b"\r\n");
         if id != self.expected_id { return Err(b"wrong executing APIC ID"); }
         crate::pci_irq::exercise(self.legacy_target,self.local_reference().ok_or(b"unqualified local TSC" as Error)?)
-    }
-
-    unsafe fn schedule(&self) {
-        (*self.queue.get()).active = true;
-        // The first quantum enters the run queue from the kernel caller.
-        // Subsequent arms are one-shot: runnable quantum, earliest deadline,
-        // or a sparse independent-clock watchdog when every task is asleep.
-        self.apic.write(0x320, MASK | TIMER);
-        self.apic.write(0x380, 0);
-        let now = crate::system_clock::millis();
-        (*self.timer_policy.get()).reset(now);
-        self.arm_timer(true, None, now.unwrap_or(0));
-        while ptr::addr_of!((*self.queue.get()).active).read_volatile() { wait_for_irq(); }
-        self.apic.write(0x320, MASK | TIMER);
-        self.apic.write(0x380, 0);
-    }
-
-    /// Transfer the boot queue to the BSP until QUEUE_RETURN_PHASE is published.
-    /// Called on this AP's original startup stack, after schedule returns
-    /// through wait_for_irq's CLI and the restore path acknowledges retirement.
-    unsafe fn handoffBootQueue(&self) -> Result<(), Error> {
-        let flags: usize;
-        asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
-        if flags & (1 << 9) != 0 { return Err(b"AP boot queue handoff with IRQs enabled"); }
-        // Remote queue acquisition is disabled before runtime publication.
-        // The BSP may not touch this queue until our Release below; with IF
-        // clear there is no local IRQ owner. Do not clear or wait on a held gate.
-        if gRuntimeEnabled.load(Ordering::Acquire) ||
-           self.fRuntimeReady.load(Ordering::Acquire) ||
-           self.fQueueLocked.load(Ordering::Acquire) ||
-           self.complete.load(Ordering::Acquire) != AP_INITIALIZED ||
-           self.phase.load(Ordering::Acquire) != 0 {
-            return Err(b"AP boot queue ownership not exclusive");
-        }
-        if !(&*self.queue.get()).bootHandoffReady() {
-            return Err(b"AP boot queue not quiescent");
-        }
-        self.complete.store(BOOT_QUEUE_HANDED_OFF, Ordering::Release);
-        // No access to the queue (including IRQ-driven access) until the BSP
-        // has finished its raw accesses and publishes the next phase.
-        while self.phase.load(Ordering::Acquire) < QUEUE_RETURN_PHASE { spin_loop(); }
-        Ok(())
-    }
-
-    /// BSP acquires the AP's boot queue, or refuses to proceed on failure.
-    fn acquireBootQueue(&self) -> Result<(), Error> {
-        loop {
-            match self.complete.load(Ordering::Acquire) {
-                BOOT_QUEUE_HANDED_OFF => return Ok(()),
-                AP_INITIALIZED => { let _ = crate::system_clock::millis(); spin_loop(); }
-                _ => return Err(b"AP boot queue handoff failed"),
-            }
-        }
     }
 
     unsafe fn runtimeWorker(&self) -> ! {
@@ -649,7 +585,7 @@ impl Cpu {
         }
     }
 
-    unsafe fn switch(&self, outgoing: usize, timer: bool) -> usize {
+    unsafe fn switch(&self, outgoing: usize) -> usize {
         let mut pGuard = self.lockQueue();
         let queue = &mut *pGuard;
         let scheduled = queue.active;
@@ -666,7 +602,7 @@ impl Cpu {
                 queue.wake_timed(pFrames, now, clock_error);
             });
         }
-        let next = queue.select(outgoing, timer);
+        let next = queue.select(outgoing);
         if scheduled { self.arm_timer(queue.running(), queue.next_deadline(), now); }
         let root = if let Some(p) = queue.process() {
             let top = queue.user_stack_top().unwrap();
@@ -801,13 +737,6 @@ extern "C" fn screen_worker(arg:usize) {
     }
 }
 
-extern "C" fn allocation_task(slot: usize) {
-    let cpu = unsafe { current_cpu() };
-    let worker = cpu.slot.index() * stress::TASKS + slot;
-    let pages = cpu.load.exercise(cpu.shared_frames, worker, &cpu.interrupts);
-    cpu.released[slot].store(pages, Ordering::Release);
-}
-
 #[no_mangle]
 unsafe extern "C" fn finish_task() -> ! {
     asm!("cli", options(nostack));
@@ -840,7 +769,7 @@ unsafe extern "C" fn timer_interrupt(context: *mut Context) -> usize {
     if (*context).user() && (*context).rsp >= (1usize << 47) {
         return user_fault(13, 0, 0);
     }
-    cpu.switch(context as usize, true)
+    cpu.switch(context as usize)
 }
 
 #[no_mangle]
@@ -868,7 +797,7 @@ unsafe extern "C" fn keyboard_interrupt(context: *mut Context) -> usize {
     // Device state is committed and its TTY gate released before queue/frame
     // readiness checks. Pending IPI closes the check-to-block race remotely.
     notifyRemote();
-    cpu.switch(context as usize, false)
+    cpu.switch(context as usize)
 }
 
 #[no_mangle]
@@ -884,7 +813,7 @@ unsafe extern "C" fn serial_interrupt(context: *mut Context) -> usize {
     // Device state is committed and its TTY gate released before queue/frame
     // readiness checks. Pending IPI closes the check-to-block race remotely.
     notifyRemote();
-    cpu.switch(context as usize, false)
+    cpu.switch(context as usize)
 }
 
 #[no_mangle]
@@ -900,7 +829,7 @@ unsafe extern "C" fn reschedule_interrupt(aContext: *mut Context) -> usize {
     }
     gIpiHandled[pCpu.slot.index()].fetch_add(1,Ordering::Release);
     if (*aContext).user() && (*aContext).rsp >= 1usize << 47 { return user_fault(13, 0, 0); }
-    pCpu.switch(aContext as usize, false)
+    pCpu.switch(aContext as usize)
 }
 
 #[no_mangle]
@@ -944,7 +873,7 @@ pub unsafe fn user_fault(vector: u64, error: u64, addr: u64) -> usize {
     pLine.field(b" ERROR=", error); pLine.field(b" ADDRESS=", addr); pLine.publish(cpu);
     cpu.shared_frames.with(|f| q.terminate(256 + vector as usize, f));
     drop(pGuard); notifyRemote();
-    cpu.switch(0, false)
+    cpu.switch(0)
 }
 
 #[no_mangle]
@@ -959,7 +888,7 @@ unsafe extern "C" fn dispatch_syscall(ctx: &mut Context) -> usize {
         pKilled | (q.collectRetired(pFrames) != 0)
     });
     if q.process().map_or(false, |pProcess| pProcess.status.is_some()) {
-        drop(pGuard); notifyRemote(); return cpu.switch(0, false);
+        drop(pGuard); notifyRemote(); return cpu.switch(0);
     }
     let p = q.process_mut().unwrap();
     let pid = p.pid;
@@ -971,7 +900,7 @@ unsafe extern "C" fn dispatch_syscall(ctx: &mut Context) -> usize {
             let pOutgoing = $pOutgoing;
             drop(pGuard);
             if pNotify { notifyRemote(); }
-            return cpu.switch(pOutgoing, false);
+            return cpu.switch(pOutgoing);
         }};
     }
     let result: isize = match ctx.registers[14] {
@@ -1197,7 +1126,7 @@ unsafe extern "C" fn dispatch_syscall(ctx: &mut Context) -> usize {
     // A lifecycle operation may also have consumed a remote stop request for
     // its caller. A published zombie must never return to user instructions.
     if q.process().map_or(false, |pProcess| pProcess.status.is_some()) {
-        drop(pGuard); notifyRemote(); return cpu.switch(0, false);
+        drop(pGuard); notifyRemote(); return cpu.switch(0);
     }
     ctx.registers[14] = result as usize;
     drop(pGuard);
@@ -1235,15 +1164,7 @@ unsafe extern "C" fn ap_main(cpu: &'static Cpu) -> ! {
                 cpu.tsc.respond(|| crate::tsc::read());
                 spin_loop();
             }
-            cpu.schedule();
-            if let Err(reason) = cpu.handoffBootQueue() {
-                // Publish failure even if diagnostics cannot make progress.
-                // Never make a failed ownership check look like a handoff.
-                asm!("cli", options(nostack));
-                cpu.complete.store(AP_FAILED, Ordering::Release);
-                serial(b"SMP FAILED: "); serial(reason); serial(b"\r\n"); halt();
-            }
-            cpu.complete.store(QUEUE_RETURNED, Ordering::Release);
+            // The AP retains exclusive ownership of its initially empty queue.
             while cpu.phase.load(Ordering::Acquire) < IDLE_PHASE { spin_loop(); }
             match cpu.measure_idle() {
                 Ok(()) => {
@@ -1353,11 +1274,10 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     let programs = frames.alloc().ok_or(b"program storage" as Error)?.into_address() as *mut Programs;
     programs.write(Programs::new(archive, root));
     let programs = &*programs;
-    storage.write(SmpStorage { frames: SharedFrames::new(frames), load: Load::new(ids.len()) });
+    storage.write(SmpStorage { frames: SharedFrames::new(frames) });
     let storage = &*storage;
     let shared_frames = &storage.frames;
-    let load = &storage.load;
-    let boot_cpu = shared_frames.with(|f| Cpu::create(f, apic, roster, bsp, interval, tsc_hz, clock, platform.legacy_pit_probe, None, shared_frames, load, programs, bsp_rsp0))?;
+    let boot_cpu = shared_frames.with(|f| Cpu::create(f, apic, roster, bsp, interval, tsc_hz, clock, platform.legacy_pit_probe, None, shared_frames, programs, bsp_rsp0))?;
     gCpus[bsp_slot.index()].store(boot_cpu.self_address, Ordering::Release);
     if let Some(rate)=boot_rate { boot_cpu.tsc.publish_rate(Some(rate)); }
     boot_cpu.initialize_local_cpu()?;
@@ -1380,7 +1300,7 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
         let cpu = shared_frames.with(|f| {
             let descriptors = Descriptors::new(f).ok_or(b"AP descriptors" as Error)?;
             let rsp0 = descriptors.rsp0_slot();
-            Cpu::create(f, apic, roster, id, interval, tsc_hz, clock, platform.legacy_pit_probe, Some(descriptors), shared_frames, load, programs, rsp0)
+            Cpu::create(f, apic, roster, id, interval, tsc_hz, clock, platform.legacy_pit_probe, Some(descriptors), shared_frames, programs, rsp0)
         })?;
         let stack = shared_frames.with(crate::stack::KernelStack::allocate)
             .ok_or(b"AP stack" as Error)?.into_top();
@@ -1421,44 +1341,15 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     // before releasing the scheduler and user tasks.
     shared_frames.with(initialize_timed_devices)?;
     if crate::system_clock::millis().is_none() { return Err(b"system clock unavailable before scheduler"); }
-    let baseline = shared_frames.with(|f| f.snapshot()).ok_or(b"bitmap snapshot" as Error)?;
+    // Release initialized APs after the clock and timed devices are ready.
+    // Every CPU enters runtime with its own queue; no boot stress ownership transfer.
     gStartupReady.store(true, Ordering::Release);
-    boot_cpu.schedule();
-    // Acquire every AP queue independently of what the BSP will do with it.
-    // Ownership remains with the BSP until QUEUE_RETURN_PHASE below.
-    for cpu in cpus.iter().flatten().filter(|cpu| cpu.expected_id != bsp) {
-        cpu.acquireBootQueue()?;
-    }
-    for cpu in cpus.iter().flatten() {
-        for slot in 0..stress::TASKS {
-            let switches = (*cpu.queue.get()).preemptions(slot);
-            let pages = cpu.released[slot].load(Ordering::Acquire);
-            if switches < 2 || pages != stress::BATCH * stress::BATCHES { return Err(b"preemption or page stress"); }
-            serial(b"AGENTOS SCHED APIC="); hex(cpu.expected_id as u64);
-            serial(b" TASK="); hex(slot as u64);
-            serial(b" PREEMPTIONS="); hex(switches as u64);
-            serial(b" PAGES="); hex(pages as u64); serial(b"\r\n");
-        }
-    }
-    if !shared_frames.with(|f| baseline.matches(f)) { return Err(b"free bitmap changed"); }
-    serial(b"AGENTOS FRAME STRESS BITMAP OK HELD="); hex(load.overlapping_pages() as u64);
-    serial(b" FREE-BEFORE="); hex(baseline.count as u64);
-    serial(b" FREE-AFTER="); hex(shared_frames.with(|f| f.available()) as u64); serial(b"\r\n");
-    shared_frames.with(|f| {
-        baseline.release(f);
-        for cpu in cpus.iter().flatten() { (*cpu.queue.get()).reap(f); }
-    });
-    for cpu in cpus.iter().flatten().filter(|c| c.expected_id != bsp) {
-        cpu.phase.store(QUEUE_RETURN_PHASE, Ordering::Release);
-        while cpu.complete.load(Ordering::Acquire) == BOOT_QUEUE_HANDED_OFF { let _ = crate::system_clock::millis(); spin_loop(); }
-        if cpu.complete.load(Ordering::Acquire) != QUEUE_RETURNED { return Err(b"AP boot queue return"); }
-    }
     serial(b"AGENTOS IDLE BEGIN TSC-HZ="); hex(tsc_hz); serial(b"\r\n");
     for cpu in cpus.iter().flatten() { cpu.phase.store(IDLE_PHASE, Ordering::Release); }
     boot_cpu.measure_idle()?;
     for cpu in cpus.iter().flatten() {
         if cpu.expected_id != bsp {
-            while cpu.complete.load(Ordering::Acquire) == QUEUE_RETURNED { let _ = crate::system_clock::millis(); spin_loop(); }
+            while cpu.complete.load(Ordering::Acquire) == AP_INITIALIZED { let _ = crate::system_clock::millis(); spin_loop(); }
             if cpu.complete.load(Ordering::Acquire) != IDLE_FINISHED { return Err(b"AP idle sample"); }
         }
         let sample = &*cpu.idle.get();

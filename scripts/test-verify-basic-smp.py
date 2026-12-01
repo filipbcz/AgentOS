@@ -3,6 +3,8 @@ import importlib.util
 from pathlib import Path
 import copy
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 def load(name):
     spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name))
@@ -114,6 +116,43 @@ class BasicSmpTests(unittest.TestCase):
                     basic.verify_progress(bad,cpus,qmp,**flags)
             with self.assertRaises(ValueError):
                 basic.verify_progress(current,cpus,qmp,historical_boot_oom=True,boot_contract="pid1-start-v2")
+
+    def test_external_stress_rejects_historic_boot_workload(self):
+        # Synthetic parser inputs only: actual allocator and preemption evidence
+        # is independently required by the signed QEMU workflow.
+        for cpus in (4,8):
+            old,qmp=records(cpus)
+            first=old.index("[INFO] STARTING USER PROCESSES")
+            idle=old.index("AGENTOS IDLE BEGIN")
+            start=old.index("AGENTOS MANAGER SESSION START")
+            created="AGENTOS USER START PID=0000000000000001 CR3=0000000000400000\n"
+            current=old[:first]+old[idle:start]+"[INFO] STARTING USER PROCESSES\n"+created+old[start:]
+            retired=("AGENTOS FRAME STRESS ","AGENTOS SCHED ","AGENTOS OOM OK ")
+            current="".join(row for row in current.splitlines(keepends=True)
+                            if not row.startswith(retired)).replace(" FRAMES=OK","")
+            flags=dict(boot_contract="pid1-direct-v3",external_frames=True,external_stress=True,
+                       physical_oom_dir=Path("synthetic"),source_commit="synthetic")
+            real_load=basic.load
+            def fixture_load(name):
+                if name=="physical_oom_evidence.py":
+                    return SimpleNamespace(verify_boot=lambda *a: {"contract":"host-shared-allocator-v2"})
+                return real_load(name)
+            with patch.object(basic,"load",side_effect=fixture_load):
+                proof=basic.verify_progress(current,cpus,qmp,**flags)
+                self.assertTrue(proof["final_shutdown"])
+                self.assertEqual(proof["frame_accounting"]["contract"],"external-runtime-stress-v1")
+                self.assertTrue(all(not cpu["tasks"] for cpu in proof["cpus"]))
+                for bad in (current.replace("[INFO] PROCESSORS ONLINE\n",
+                            "[INFO] PROCESSORS ONLINE\nAGENTOS FRAME STRESS forged\n"),
+                            current+"AGENTOS SCHED forged\n",
+                            current.replace(created,""),
+                            current.replace("TIMERS=0000000000000001","TIMERS=0000000000000000",1)):
+                    with self.assertRaises(ValueError):
+                        basic.verify_progress(bad,cpus,qmp,**flags)
+                with self.assertRaises(ValueError):
+                    basic.verify_progress(current,cpus,qmp,**{**flags,"external_frames":False})
+                with self.assertRaises(ValueError):
+                    basic.verify_progress(current,cpus,qmp,**{**flags,"external_stress":False})
 
     def test_missing_duplicate_and_invalid_progress(self):
         for cpus in (4,8):

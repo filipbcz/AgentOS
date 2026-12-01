@@ -411,7 +411,8 @@ def scenario(args):
     commit=subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
     image=smoke.evidence.verify_build(ROOT,commit)
     require(image.get("boot_process_contract")=="pid1-direct-v3" and
-            image.get("session_frame_contract")=="external-session-frames-v1","Missing direct PID1/external frame build contract")
+            image.get("session_frame_contract")=="external-session-frames-v1" and
+            image.get("boot_stress_contract")=="external-runtime-stress-v1","Missing direct PID1/external frame and stress contracts")
     require(image.get("profile","default")=="default","Only the ordinary signed EFI is permitted")
     digest=image["artifacts"]["agentos.efi"]
     image_path=ROOT/"build/agentos.efi"
@@ -428,7 +429,8 @@ def scenario(args):
     require(baseline["result"]=="pass" and baseline["source_commit"]==commit and
             baseline["signed_efi_sha256"]==digest and baseline["esp_boot_efi_sha256"]==digest and
             baseline["cpus"]==args.cpus and baseline["hpet_enabled"] and
-            baseline["interactive_com1_manager_session"] and baseline.get("supervisor_image")==variant,
+            baseline["interactive_com1_manager_session"] and baseline.get("supervisor_image")==variant and
+            baseline.get("boot_stress_contract")=="external-runtime-stress-v1",
             "Missing ordinary interactive boot of the exact same signed EFI")
     require(baseline.get("physical_oom")==smoke.physical_oom.verify_boot(
         (baseline_path.parent/"com1.log").read_bytes(),ROOT,baseline_path.parent,commit),
@@ -568,7 +570,7 @@ def scenario(args):
                 require(args.profile!="deferred" or deferred_done,"No completed post-EBS removal")
                 data=serial.read_bytes()
                 text=data.decode("ascii",errors="replace")
-                smoke.boot_log.verify(data,"info","both",physical_oom_dir=dest,source_commit=commit)
+                smoke.boot_log.verify(data,"info","both",physical_oom_dir=dest,source_commit=commit,external_stress=True)
                 clocks=re.findall(r"(?m)^\[INFO\] SYSTEM CLOCK: (HPET64|HPET32|ACPI PM24|ACPI PM32|TSC \(qualified invariant clocksource\))\r?$",text)
                 expected=("ACPI PM24","ACPI PM32") if args.profile=="chain" else ("TSC (qualified invariant clocksource)",)
                 require(len(clocks)==1 and clocks[0] in expected,
@@ -596,6 +598,7 @@ def scenario(args):
                     allow_ipc_workload=variant=="test",pid1_direct_v3=True,require_shutdown=True,external_frames=True)
                 receipt["boot_process_contract"]="pid1-direct-v3"
                 receipt["session_frame_contract"]="external-session-frames-v1"
+                receipt["boot_stress_contract"]="external-runtime-stress-v1"
                 if variant!="test":
                     smoke.supervisor.verify_absent(text)
                 # Staged proof is mandatory in the full runtime session below.

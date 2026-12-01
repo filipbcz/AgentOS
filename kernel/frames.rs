@@ -286,25 +286,6 @@ impl Frames<'_> {
         self.kernel_root = root;
     }
 
-    // Allocate all snapshot pages before copying so their own bits are included.
-    pub fn snapshot(&mut self) -> Option<BitmapSnapshot> {
-        let mut snapshot = BitmapSnapshot { first: 0, count: 0 };
-        for _ in 0..self.free.len().div_ceil(SNAPSHOT_WORDS) {
-            let Some(frame) = self.alloc() else { snapshot.release(self); return None; };
-            let page = frame.into_address();
-            unsafe { (page as *mut usize).write(snapshot.first); }
-            snapshot.first = page;
-        }
-        let mut page = snapshot.first as *mut usize;
-        for chunk in self.free.chunks(SNAPSHOT_WORDS) {
-            unsafe {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), page.add(1), chunk.len());
-                page = page.read() as *mut usize;
-            }
-        }
-        snapshot.count = self.available;
-        Some(snapshot)
-    }
     /// The caller owns the final version-1 firmware map after ExitBootServices
     /// and guarantees that its conventional RAM is writable and identity
     /// mapped. Preflight already checked geometry, address width and GOP
@@ -505,58 +486,6 @@ impl Frames<'_> {
         distinct && same && initial == self.available
     }
 }
-
-const SNAPSHOT_WORDS: usize = PAGE / size_of::<usize>() - 1;
-pub struct BitmapSnapshot { first: usize, pub count: usize }
-
-impl BitmapSnapshot {
-    /// Extend an earlier snapshot by one frame proven reachable from the
-    /// retained process. It must have been free at snapshot time and now have
-    /// exactly one owner. Duplicate, old, free or shared frames are rejected.
-    /// The caller establishes process ownership by walking its actual PTEs;
-    /// matches() still checks every other bit and the exact free-frame count.
-    #[allow(non_snake_case)]
-    pub fn includeAllocatedFrame(&mut self, aFrames: &Frames<'_>, aAddress: usize) -> bool {
-        if aFrames.references(aAddress) != Some(1) { return false; }
-        let pIndex = aAddress / PAGE;
-        let pWord = pIndex / WORD_BITS;
-        let pMask = 1usize << (pIndex % WORD_BITS);
-        if aFrames.free[pWord] & pMask != 0 { return false; }
-        let Some(pCount) = self.count.checked_sub(1) else { return false; };
-        let mut pPage = self.first as *mut usize;
-        for _ in 0..pWord / SNAPSHOT_WORDS {
-            if pPage.is_null() { return false; }
-            pPage = unsafe { pPage.read() as *mut usize };
-        }
-        if pPage.is_null() { return false; }
-        let pSaved = unsafe { pPage.add(1+pWord % SNAPSHOT_WORDS) };
-        if unsafe { pSaved.read() } & pMask == 0 { return false; }
-        unsafe { pSaved.write(pSaved.read() & !pMask); }
-        self.count = pCount;
-        true
-    }
-
-    pub fn matches(&self, frames: &Frames<'_>) -> bool {
-        let mut page = self.first as *const usize;
-        for chunk in frames.free.chunks(SNAPSHOT_WORDS) {
-            for (i, word) in chunk.iter().enumerate() {
-                if *word != unsafe { page.add(i+1).read() } { return false; }
-            }
-            page = unsafe { page.read() as *const usize };
-        }
-        frames.available == self.count
-    }
-
-    pub fn release(self, frames: &mut Frames<'_>) {
-        let mut page = self.first;
-        while page != 0 {
-            let next = unsafe { (page as *const usize).read() };
-            frames.release(Frame(page));
-            page = next;
-        }
-    }
-}
-
 
 // Host-only tests live outside the production implementation.
 #[cfg(test)]

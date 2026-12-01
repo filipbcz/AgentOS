@@ -122,8 +122,10 @@ def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
             "kernel_sha256":hashlib.sha256(kernel).hexdigest(),"initramfs_sha256":build["initramfs_sha256"],
             "db_cer_sha256":build["artifacts"]["db.cer"],"entries":sorted(entries),"signature_verified":True}
 
-def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1",external_frames=False):
+def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1",external_frames=False,external_stress=False):
     require(boot_contract in ("root-orphan-v1","pid1-start-v2","pid1-direct-v3"),"Unknown explicit boot contract")
+    require(not external_stress or (boot_contract=="pid1-direct-v3" and external_frames and not historical_boot_oom),
+            "External stress requires the current direct PID1 and allocator contracts")
     expected=qmp_ids(qmp,cpus)
     lines=text.splitlines()
     def records(prefix,pattern):
@@ -161,10 +163,16 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
             all(i<online and int(m[3],16)==3 for i,m in roster),
             "Actual BSP/AP timer roster differs from QOM APIC identities")
     by_cpu={int(m[2],16):{"role":m[1],"timer_wakes":int(m[3],16),"tasks":[]} for _,m in roster}
-    frame_at,(held,before,after)=one("AGENTOS FRAME STRESS ",FRAME)
-    require(online<frame_at<users and held==16*cpus and before==after and before>0,
-            "Incomplete boot stress frame accounting")
-    frame_accounting={"held":held,"free_before":before,"free_after":after}
+    if external_stress:
+        require("AGENTOS FRAME STRESS" not in text and "AGENTOS SCHED " not in text,
+                "Historical stress workload in the ordinary kernel")
+        frame_at=online
+        frame_accounting={"contract":"external-runtime-stress-v1"}
+    else:
+        frame_at,(held,before,after)=one("AGENTOS FRAME STRESS ",FRAME)
+        require(online<frame_at<users and held==16*cpus and before==after and before>0,
+                "Incomplete boot stress frame accounting")
+        frame_accounting={"held":held,"free_before":before,"free_after":after}
     if historical_boot_oom:
         require(physical_oom_dir is None and source_commit is None,"Historical boot inspection cannot claim current OOM proof")
         # Historical archives retain the original per-guest-CPU proof.
@@ -176,17 +184,21 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
         require(physical_oom_dir is not None and source_commit is not None,"Missing separate OOM proof context")
         frame_accounting["physical_oom"]=load("physical_oom_evidence.py").verify_boot(
             text.encode("ascii"),ROOT,physical_oom_dir,source_commit)
-    sched=records("AGENTOS SCHED ",SCHED)
-    seen=set()
-    for i,m in sched:
-        cpu,slot,preemptions,pages=(int(x,16) for x in m.groups())
-        require(online<i<frame_at and cpu in expected and slot in (0,1) and
-                (cpu,slot) not in seen and preemptions>=2 and pages==4096,
-                "Missing, repeated or non-progressing CPU task")
-        seen.add((cpu,slot))
-        by_cpu[cpu]["tasks"].append({"slot":slot,"preemptions":preemptions,"pages":pages})
-    require(seen=={(cpu,slot) for cpu in expected for slot in (0,1)},
-            "Incomplete actual per-CPU scheduler work")
+    if external_stress:
+        require(frame_accounting["physical_oom"]["contract"]=="host-shared-allocator-v2",
+                "Missing independent concurrent allocator workload")
+    else:
+        sched=records("AGENTOS SCHED ",SCHED)
+        seen=set()
+        for i,m in sched:
+            cpu,slot,preemptions,pages=(int(x,16) for x in m.groups())
+            require(online<i<frame_at and cpu in expected and slot in (0,1) and
+                    (cpu,slot) not in seen and preemptions>=2 and pages==4096,
+                    "Missing, repeated or non-progressing CPU task")
+            seen.add((cpu,slot))
+            by_cpu[cpu]["tasks"].append({"slot":slot,"preemptions":preemptions,"pages":pages})
+        require(seen=={(cpu,slot) for cpu in expected for slot in (0,1)},
+                "Incomplete actual per-CPU scheduler work")
     idle_at,(hz,)=one("AGENTOS IDLE BEGIN",IDLE_BEGIN)
     require(hz>0,"Invalid boot idle clock")
     if boot_contract=="pid1-direct-v3":

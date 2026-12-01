@@ -334,10 +334,19 @@ def prepare(build):
     link = debug.verify_signed(build)
     require(receipt["source_clean"] is True and receipt["kernel_link"] == "canonical-dwarf-split-v1" and
             receipt["kernel_link_sha256"] == hashlib.sha256(link_path.read_bytes()).hexdigest() and link == json.loads(link_path.read_text()),"Wrong canonical signed build")
+    stress_contract=receipt.get("boot_stress_contract")
+    require(stress_contract in (None,"external-runtime-stress-v1"),"Unknown stress contract")
+    if stress_contract is not None:
+        binary=(build/"kernel.elf").read_bytes()
+        require(not any(marker in binary for marker in (b"AGENTOS FRAME STRESS",b"AGENTOS SCHED APIC=")),
+                "Historical boot stress markers linked into the kernel")
+        symbols=subprocess.check_output(["nm","-C",str(build/"kernel.elf")],text=True)
+        require(not any(name in symbols for name in ("allocation_task","check_preempted_registers","main::stress::")),
+                "Historical boot stress code linked into the kernel")
     full = build/"debug/kernel.full.elf"
     layout = layout_from_dwarf(subprocess.check_output(["readelf","--debug-dump=info",str(full)],text=True,env=dict(os.environ,LC_ALL="C")))
     rx = one([p for p in link["segments"] if p["kind"]==1 and p["flags"]==5],"RX segment")
-    return dict(contract="preemption-layout-v1", source_commit=receipt["source_commit"],source_tree=receipt["source_tree"],
+    return dict(contract="preemption-layout-v1", boot_stress_contract=stress_contract, source_commit=receipt["source_commit"],source_tree=receipt["source_tree"],
                 kernel_sha256=link["distribution_sha256"],full_sha256=link["full_sha256"],signed_sha256=link["signed_sha256"],
                 rx=rx,layout=layout,sites=timer_sites(build/"kernel.elf",rx))
 

@@ -162,23 +162,6 @@ task_return:
     call finish_task
     ud2
 
-.global check_preempted_registers
-check_preempted_registers:
-    mov r10, rsi
-    movq xmm0, rsi
-    mov ecx, [rdi]
-1:
-    pause
-    mov eax, [rdi]
-    sub eax, ecx
-    cmp eax, 8
-    jb 1b
-    movq rax, xmm0
-    cmp rax, r10
-    je 2f
-    xor eax, eax
-2:
-    ret
 spurious_gate:
     timestamp_idle_irq
     // IRETQ must not consume a noncanonical user RSP in kernel mode.

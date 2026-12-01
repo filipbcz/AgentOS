@@ -464,7 +464,9 @@ def boot(args):
     commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"],
                                      cwd=root, text=True).strip()
     image = evidence.verify_build(root, commit)
-    if image.get("boot_process_contract")!="pid1-direct-v3" or image.get("session_frame_contract")!="external-session-frames-v1":
+    if (image.get("boot_process_contract")!="pid1-direct-v3" or
+            image.get("session_frame_contract")!="external-session-frames-v1" or
+            image.get("boot_stress_contract")!="external-runtime-stress-v1"):
         raise RuntimeError("Missing direct PID1/external frame build contract")
     image_path = "build/agentos.efi"
     image_sha = image["artifacts"]["agentos.efi"]
@@ -740,7 +742,7 @@ def boot(args):
     if not guest_oom and managed_oom_layout is None and ("AGENTOS PAGE OOM" in text or "AGENTOS TEST OOM " in text):
         raise RuntimeError("Unexpected runtime OOM outside explicit pressure scenario")
     boot_log.verify(text.encode("ascii", errors="replace"), "info", "both",
-                    physical_oom_dir=destination, source_commit=commit)
+                    physical_oom_dir=destination, source_commit=commit, external_stress=True)
     if text.splitlines().count("AGENTOS KERNEL STACK GUARD OK") != 1:
         raise RuntimeError("Missing actual guarded kernel stack fault-probe evidence")
     marker = re.compile(r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) "
@@ -821,6 +823,7 @@ def boot(args):
         "runtime_session": session_result,
         "boot_process_contract": "pid1-direct-v3",
         "session_frame_contract": "external-session-frames-v1",
+        "boot_stress_contract": "external-runtime-stress-v1",
         "boot_roots": boot_roots,
         "migration_contract": "managed-v1" if managed_test=="test" else "foreground-v1",
         "migration": migration_result,
@@ -850,7 +853,7 @@ def boot(args):
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
         progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-direct-v3",
-                                       physical_oom_dir=destination,source_commit=commit,external_frames=True)
+                                       physical_oom_dir=destination,source_commit=commit,external_frames=True,external_stress=True)
         if progress["boot_roots"]!=boot_roots:
             raise RuntimeError("Basic SMP boot root replay differs")
         receipt["basic_smp"]={"contract":"staged-smp-soak-adoption-v2" if smp_soak else "ordinary-smp-v1","host":host,"qmp":qmp_roster,

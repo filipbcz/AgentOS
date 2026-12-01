@@ -670,6 +670,9 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
     frame_contract=build.get("session_frame_contract")
     require(frame_contract in (None,"external-session-frames-v1"),"Unknown explicit frame contract")
     external_frames=frame_contract=="external-session-frames-v1"
+    stress_contract=build.get("boot_stress_contract")
+    require(stress_contract in (None,"external-runtime-stress-v1"),"Unknown explicit stress contract")
+    require(stress_contract is None or external_frames,"External stress requires independent frame proof")
     require(not external_frames or boot_contract=="pid1-direct-v3","External frames require direct PID1")
     oom_layout=identity["oom_layout"] if guest_oom else None
     session=load(root,"verify-stage3-session.py")
@@ -699,6 +702,10 @@ def verify_pair(root, cpus, no_hpet=False, guest_oom=False, *, contract=PID1_ONL
                     "::EFI/BOOT/BOOTX64.EFI",str(extracted))
             require(sha(extracted)==expected,"Actual ESP signed image differs: "+variant)
         log=(folder/"com1.log").read_bytes()
+        if stress_contract is not None:
+            require(receipt.get("boot_stress_contract")==stress_contract and
+                    b"AGENTOS FRAME STRESS" not in log and b"AGENTOS SCHED " not in log,
+                    "Historical stress workload or missing explicit contract: "+variant)
         require(receipt.get("physical_oom")==load(root,"physical_oom_evidence.py").verify_boot(
             log,root,folder,identity["source_commit"]),"Missing current physical allocator OOM evidence: "+variant)
         sent=(folder/"com1-input.bin").read_bytes()

@@ -30,7 +30,6 @@ struct Task {
     waiting: Option<crate::files::Wait>,
     timed: Option<TimedWait>,
     clock_error: bool,
-    preemptions: usize,
     fHasRun: bool,
     fMigrations: usize,
     process: Option<Process>,
@@ -215,14 +214,6 @@ impl Queue {
         Self { tasks: TaskSlots::new(), fServiceEvent: ptr::null(), count: 0, current: None, fRetiring: None, fRuntimeIdle: false, fPrograms: ptr::null(), caller: 0, active: false }
     }
 
-    pub fn spawn(&mut self, frames: &mut Frames<'_>, entry: extern "C" fn(usize), arg: usize) -> Option<()> {
-        if self.active { return None; }
-        let pSlot = self.tasks.reserve(frames).ok()?;
-        let pResult = self.spawn_kernel_at(frames,pSlot,entry,arg);
-        if pResult.is_none() { self.tasks.trim(frames); }
-        pResult
-    }
-
     /// Install a normal sleeping kernel service before runtime starts.
     /// Event storage must outlive its queue entry and retirement.
     pub unsafe fn spawn_service(&mut self,frames:&mut Frames<'_>,entry:extern "C" fn(usize),arg:usize,
@@ -251,7 +242,7 @@ impl Queue {
             ((top - 8) as *mut usize).write(task_return as usize);
         }
         self.tasks[slot] = Some(Task { stack, context: context as usize, runnable: true, waiting: None, timed: None,
-                                          clock_error: false, preemptions: 0, fHasRun: false, fMigrations: 0, process: None });
+                                          clock_error: false, fHasRun: false, fMigrations: 0, process: None });
         self.count = self.count.max(slot+1);
         Some(())
     }
@@ -301,7 +292,7 @@ impl Queue {
         let pid = process.pid;
         self.fPrograms = programs;
         self.tasks[slot] = Some(Task { stack, context: context as usize, runnable: true, waiting: None, timed: None,
-                                      clock_error: false, preemptions: 0, fHasRun: false, fMigrations: 0, process: Some(process) });
+                                      clock_error: false, fHasRun: false, fMigrations: 0, process: Some(process) });
         self.count = self.count.max(slot+1);
         Ok(pid)
     }
@@ -361,7 +352,7 @@ impl Queue {
         (*context).registers[14] = 0; // child SYS_FORK return value
         self.tasks[slot] = Some(Task {
             stack, context: context as usize, runnable: true,
-            waiting: None, timed: None, clock_error: false, preemptions: 0, fHasRun: false, fMigrations: 0,
+            waiting: None, timed: None, clock_error: false, fHasRun: false, fMigrations: 0,
             process: Some(child),
         });
         self.count = self.count.max(slot + 1);
@@ -371,13 +362,6 @@ impl Queue {
     pub fn process(&self) -> Option<&Process> { self.tasks[self.current?].as_ref()?.process.as_ref() }
     pub fn process_mut(&mut self) -> Option<&mut Process> { self.tasks[self.current?].as_mut()?.process.as_mut() }
     pub fn running(&self) -> bool { self.current.is_some() }
-    /// Read-only check under exclusive boot ownership. Finished tasks may
-    /// remain resident for normal reap; an executing or retiring stack may not.
-    pub fn bootHandoffReady(&self) -> bool {
-        !self.active && self.current.is_none() && self.fRetiring.is_none() &&
-            !self.fRuntimeIdle && self.tasks.iter().flatten()
-                .all(|task| !task.runnable && task.waiting.is_none() && task.timed.is_none())
-    }
     pub fn all_blocked(&self) -> bool {
         self.active && !self.tasks.iter().flatten().any(|task| task.runnable)
     }
@@ -672,7 +656,7 @@ impl Queue {
         Ok(pInfo)
     }
 
-    pub fn select(&mut self, outgoing: usize, timer: bool) -> usize {
+    pub fn select(&mut self, outgoing: usize) -> usize {
         if !self.active { return outgoing; }
         assert!(self.fRetiring.is_none(), "switch completion not acknowledged");
         let pPrevious = self.current;
@@ -690,8 +674,6 @@ impl Queue {
             .map(|(pIndex,_)| pIndex);
         if let Some(next) = pNext {
             if let Some(prev) = pPrevious {
-                let previous = self.tasks[prev].as_mut().unwrap();
-                if timer && prev != next && previous.runnable { previous.preemptions += 1; }
                 if prev != next { self.fRetiring = Some(prev); }
             }
             self.current = Some(next);
@@ -708,10 +690,6 @@ impl Queue {
 
     pub fn finish_current(&mut self) {
         self.tasks[self.current.unwrap()].as_mut().unwrap().runnable = false;
-    }
-
-    pub fn preemptions(&self, i: usize) -> usize {
-        self.tasks[i].as_ref().unwrap().preemptions
     }
 
     pub fn reap(&mut self, frames: &mut Frames<'_>) {
@@ -759,7 +737,7 @@ mod timed_tests {
             pQueue.tasks[pSlot] = Some(Task {
                 stack: KernelStack::test_dummy(), context: pPid * 4096,
                 runnable: true, waiting: None, timed: None, clock_error: false,
-                preemptions: 0, fHasRun: true, fMigrations: 0,
+                fHasRun: true, fMigrations: 0,
                 process: Some(Process { pid: pPid, parent: aParent, status: None,
                     credentials: crate::process::Credentials::BOOT_USER, entry: 0,
                     space: pSpace, files: crate::files::Descriptors::test_dummy(), fLifecycle: pEntry }),
@@ -767,8 +745,8 @@ mod timed_tests {
             pQueue.count = pQueue.count.max(pSlot + 1);
             pPid
         }
-        fn select(&mut self, aCpu: usize, aOutgoing: usize, aTimer: bool) -> usize {
-            let pContext = self.fQueues[aCpu].select(aOutgoing, aTimer);
+        fn select(&mut self, aCpu: usize, aOutgoing: usize) -> usize {
+            let pContext = self.fQueues[aCpu].select(aOutgoing);
             self.fQueues[aCpu].completeSwitch();
             pContext
         }
@@ -801,12 +779,12 @@ mod timed_tests {
         let mut p = Harness::new(true);
         p.fQueues[0].tasks[1].as_mut().unwrap().runnable = false;
         p.fQueues[0].block_sleep(125, 100);
-        assert_eq!(p.select(0, 77, false), 10);
+        assert_eq!(p.select(0, 77), 10);
         assert!(p.fQueues[0].active && !p.fQueues[0].running());
         p.fQueues[0].wake_timed(&mut p.fFrames, 124, false);
         assert!(p.fQueues[0].has_timed_waiters());
         p.fQueues[0].wake_timed(&mut p.fFrames, 125, false);
-        assert_eq!(p.select(0, 11, true), 77);
+        assert_eq!(p.select(0, 11), 77);
         assert!(!p.fQueues[0].take_clock_error());
     }
 
@@ -815,7 +793,7 @@ mod timed_tests {
         let mut p = Harness::new(true);
         assert_eq!(p.moveTask(0).unwrap().fPid, 2);
         p.fQueues[0].block_child(2, 900, 100);
-        assert_eq!(p.select(0, 99, false), 10);
+        assert_eq!(p.select(0, 99), 10);
         p.fQueues[0].wake_timed(&mut p.fFrames, 101, false);
         p.fQueues[0].wake_io(&mut p.fFrames);
         assert!(p.fQueues[0].has_timed_waiters() && !p.fQueues[0].running());
@@ -828,16 +806,16 @@ mod timed_tests {
         let mut p = Harness::new(true);
         p.moveTask(0).unwrap();
         p.fQueues[0].block_child(2, 900, 100);
-        p.select(0, 99, false);
-        assert_eq!(p.select(1, 200, false), 8192);
+        p.select(0, 99);
+        assert_eq!(p.select(1, 200), 8192);
         p.fQueues[1].terminate(42, &mut p.fFrames);
         p.fQueues[0].wake_io(&mut p.fFrames);
         assert!(!p.fQueues[0].has_timed_waiters());
-        assert_eq!(p.select(0, 11, false), 99);
+        assert_eq!(p.select(0, 11), 99);
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames, 1, 2), Ok(42));
         // The child still owns its outgoing kernel stack on CPU1.
         assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames), 0);
-        p.select(1, 0, false);
+        p.select(1, 0);
         assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames), 1);
         assert_eq!(p.fFrames.used(), 1);
     }
@@ -847,7 +825,7 @@ mod timed_tests {
         let mut p = Harness::new(true);
         assert_eq!(p.moveTask(0).unwrap().fPid, 2);
         p.fQueues[0].block_child_exit(2);
-        assert_eq!(p.select(0, 99, false), 10);
+        assert_eq!(p.select(0, 99), 10);
         assert_eq!(p.fQueues[0].next_deadline(), None);
         assert!(!p.fQueues[0].has_timed_waiters());
         assert!(p.fQueues[0].active && !p.fQueues[0].running());
@@ -855,14 +833,14 @@ mod timed_tests {
         p.fQueues[0].wake_io(&mut p.fFrames);
         assert!(!p.fQueues[0].tasks[0].as_ref().unwrap().runnable);
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames, 1, 2), Err(-11));
-        assert_eq!(p.select(1, 200, false), 8192);
+        assert_eq!(p.select(1, 200), 8192);
         p.fQueues[1].terminate(42, &mut p.fFrames);
         p.fQueues[0].wake_io(&mut p.fFrames);
-        assert_eq!(p.select(0, 11, false), 99);
+        assert_eq!(p.select(0, 11), 99);
         assert!(!p.fQueues[0].take_clock_error());
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames, 1, 2), Ok(42));
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames, 1, 2), Err(-10));
-        p.select(1, 0, false);
+        p.select(1, 0);
         assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames), 1);
     }
 
@@ -872,21 +850,21 @@ mod timed_tests {
         assert_eq!(p.addScoped(0,1,true),2);
         assert_eq!(p.add(1,2),3);
         p.fQueues[1].active=true;
-        assert_eq!(p.select(1,200,false),3*4096);
+        assert_eq!(p.select(1,200),3*4096);
         assert_eq!(p.fQueues[0].kill_child(&mut p.fFrames,1,2),Ok(0));
         assert_eq!(p.state(2).fStatus,Some(137));
         assert!(p.state(3).fKillPending && p.state(3).fCollected);
         assert!(!p.fQueues[0].has_exited_child(&mut p.fFrames,1));
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Err(-11));
         p.fQueues[0].block_child_exit(2);
-        assert_eq!(p.select(0,99,false),10);
+        assert_eq!(p.select(0,99),10);
         p.fQueues[0].wake_io(&mut p.fFrames);
         assert!(!p.fQueues[0].tasks[0].as_ref().unwrap().runnable);
 
         assert!(p.fQueues[1].processPendingKills(&mut p.fFrames));
         assert_eq!(p.state(3).fStatus,Some(137));
         assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames),0);
-        assert_eq!(p.fQueues[1].select(0,false),200);
+        assert_eq!(p.fQueues[1].select(0),200);
         assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames),0);
         p.fQueues[0].wake_io(&mut p.fFrames);
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Err(-11));
@@ -895,7 +873,7 @@ mod timed_tests {
         assert_eq!(p.fQueues[1].collectRetired(&mut p.fFrames),1);
         assert!(p.fQueues[0].has_exited_child(&mut p.fFrames,1));
         p.fQueues[0].wake_io(&mut p.fFrames);
-        assert_eq!(p.select(0,11,false),99);
+        assert_eq!(p.select(0,11),99);
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Ok(137));
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames,1,2),Err(-10));
         assert_eq!(p.fFrames.used(),1);
@@ -905,7 +883,7 @@ mod timed_tests {
     fn permanentlyFrozenClockReturnsErrorRatherThanTimeout() {
         let mut p = Harness::new(false);
         p.fQueues[0].block_sleep(10_000, 100);
-        p.select(0, 77, false);
+        p.select(0, 77);
         let mut pTimer = crate::timer::Timer::new(1000, None);
         pTimer.reset(Some(100));
         for pSecond in 1..=5 {
@@ -913,7 +891,7 @@ mod timed_tests {
             p.fQueues[0].wake_timed(&mut p.fFrames, 100, pTimer.sample(0, Some(100)));
             assert_eq!(p.fQueues[0].has_timed_waiters(), pSecond < 5);
         }
-        assert_eq!(p.select(0, 11, true), 77);
+        assert_eq!(p.select(0, 11), 77);
         assert!(p.fQueues[0].take_clock_error());
         assert!(!p.fQueues[0].take_clock_error());
     }
@@ -922,7 +900,7 @@ mod timed_tests {
     fn advancingClockDoesNotBecomeAFalseFailure() {
         let mut p = Harness::new(false);
         p.fQueues[0].block_sleep(20_000, 0);
-        p.select(0, 77, false);
+        p.select(0, 77);
         for pNow in 1..=1000 { p.fQueues[0].wake_timed(&mut p.fFrames, pNow, false); }
         assert!(p.fQueues[0].has_timed_waiters());
         assert!(!p.fQueues[0].tasks[0].as_ref().unwrap().clock_error);
@@ -933,7 +911,7 @@ mod timed_tests {
         let mut p = Harness::new(true);
         p.moveTask(0).unwrap();
         p.fQueues[0].block_child(2, 200, 100);
-        p.select(0, 99, false);
+        p.select(0, 99);
         p.fQueues[0].wake_timed(&mut p.fFrames, 200, false);
         assert!(!p.fQueues[0].has_timed_waiters());
         assert_eq!(p.state(2).fStatus, None);
@@ -944,7 +922,7 @@ mod timed_tests {
     fn remoteKillChecksOwnershipAndWaitsForOwnerAcknowledgement() {
         let mut p = Harness::new(true);
         p.moveTask(0).unwrap();
-        p.select(1, 200, false);
+        p.select(1, 200);
         assert_eq!(p.fQueues[0].kill_child(&mut p.fFrames, 3, 2), Err(-1));
         assert_eq!(p.fQueues[0].kill_child(&mut p.fFrames, 1, 1), Err(-22));
         assert_eq!(p.fQueues[0].kill_child(&mut p.fFrames, 1, 999), Err(-3));
@@ -967,7 +945,7 @@ mod timed_tests {
         assert_eq!(p.fQueues[0].kill_child(&mut p.fFrames, 2, 3), Ok(0));
         assert_eq!(p.fQueues[0].process().unwrap().status, Some(137));
         assert_eq!(p.fPrograms.fRegistry.parentOf(&mut p.fFrames, 3), Some(1));
-        assert_eq!(p.select(0, 0, false), 4096);
+        assert_eq!(p.select(0, 0), 4096);
         assert_eq!(p.fQueues[0].process().unwrap().pid, 1);
     }
 
@@ -984,7 +962,7 @@ mod timed_tests {
         assert_eq!(p.moveTask(0), Err(-3)); // never-run process cannot migrate
         assert_eq!(p.fQueues[0].terminal(1, terminal), Ok(0x101000));
         p.fQueues[0].active = true;
-        assert_eq!(p.select(0, 10, false), 4096);
+        assert_eq!(p.select(0, 10), 4096);
         assert_eq!(p.fQueues[0].process().unwrap().pid, 1);
         assert_eq!(p.fQueues[0].terminal(1, terminal), Err(-16));
     }
@@ -994,11 +972,11 @@ mod timed_tests {
         let mut p = Harness::new(true);
         p.moveTask(0).unwrap();
         p.fQueues[0].block_events(0, 900, 100);
-        p.select(0, 77, false);
-        p.select(1, 200, false);
+        p.select(0, 77);
+        p.select(1, 200);
         p.fQueues[1].terminate(42, &mut p.fFrames);
         p.fQueues[0].wake_timed(&mut p.fFrames, 100, true);
-        assert_eq!(p.select(0, 11, false), 77);
+        assert_eq!(p.select(0, 11), 77);
         assert!(!p.fQueues[0].take_clock_error());
         assert!(p.fQueues[0].has_exited_child(&mut p.fFrames, 1));
         assert!(!p.fQueues[0].has_exited_child(&mut p.fFrames, 2));
@@ -1008,15 +986,15 @@ mod timed_tests {
     fn nearestDeadlineTracksSleepAndEventWaiters() {
         let mut p = Harness::new(true);
         p.fQueues[0].block_sleep(900, 100);
-        p.select(0, 77, false);
+        p.select(0, 77);
         p.fQueues[0].block_events(0, 250, 100);
         assert_eq!(p.fQueues[0].next_deadline(), Some(250));
-        p.select(0, 88, false);
+        p.select(0, 88);
         p.fQueues[0].wake_timed(&mut p.fFrames, 249, false);
         assert_eq!(p.fQueues[0].next_deadline(), Some(250));
         p.fQueues[0].wake_timed(&mut p.fFrames, 250, false);
         assert_eq!(p.fQueues[0].next_deadline(), Some(900));
-        assert_eq!(p.select(0, 99, true), 88);
+        assert_eq!(p.select(0, 99), 88);
         p.fQueues[0].wake_timed(&mut p.fFrames, 900, false);
         assert_eq!(p.fQueues[0].next_deadline(), None);
         assert!(!p.fQueues[0].has_exited_child(&mut p.fFrames, 1));
@@ -1026,9 +1004,9 @@ mod timed_tests {
     fn untrustedExpiredTimeCannotOverrideClockFailure() {
         let mut p = Harness::new(false);
         p.fQueues[0].block_events(0, 200, 100);
-        p.select(0, 77, false);
+        p.select(0, 77);
         p.fQueues[0].wake_timed(&mut p.fFrames, 999, true);
-        assert_eq!(p.select(0, 88, false), 77);
+        assert_eq!(p.select(0, 88), 77);
         assert!(p.fQueues[0].take_clock_error());
     }
 
@@ -1040,9 +1018,9 @@ mod timed_tests {
         assert_eq!(p.add(0, 3), 5);
         p.fQueues[0].current = Some(2); // grandchild5 exits before parent3
         p.fQueues[0].terminate(19, &mut p.fFrames);
-        p.select(0, 0, false);
+        p.select(0, 0);
         p.fQueues[1].active = true;
-        p.select(1, 200, false); // intermediate parent3
+        p.select(1, 200); // intermediate parent3
         p.fQueues[1].terminate(0, &mut p.fFrames);
         assert_eq!(p.fPrograms.fRegistry.parentOf(&mut p.fFrames, 4), Some(1));
         assert_eq!(p.fPrograms.fRegistry.parentOf(&mut p.fFrames, 5), Some(1));
@@ -1078,7 +1056,7 @@ mod timed_tests {
         p.add(1, 1); //3
         p.add(1, 3); //4
         p.fQueues[1].active = true;
-        p.select(1, 200, false);
+        p.select(1, 200);
         p.fQueues[0].terminate(7, &mut p.fFrames);
         assert_eq!(p.state(1).fStatus, Some(7));
         assert!(p.state(3).fKillPending && p.state(4).fKillPending);
@@ -1088,9 +1066,9 @@ mod timed_tests {
         assert_eq!(p.state(4).fStatus, Some(137));
         p.fQueues[1].collectRetired(&mut p.fFrames);
         assert!(!p.fPrograms.fRegistry.sessionEmpty(&mut p.fFrames, 1));
-        p.select(1, 0, false);
+        p.select(1, 0);
         p.fQueues[1].collectRetired(&mut p.fFrames);
-        p.select(0, 0, false);
+        p.select(0, 0);
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames, 0, 1), Ok(7));
         assert!(p.fPrograms.fRegistry.sessionEmpty(&mut p.fFrames, 1));
         assert_eq!(p.fFrames.used(), 0);
@@ -1107,7 +1085,7 @@ mod timed_tests {
         assert_eq!(p.state(1).fStatus, Some(137));
         assert_eq!(p.state(2).fStatus, Some(137));
         assert_eq!(p.fQueues[0].runnableCount(), 0);
-        assert_eq!(p.select(0, 0, false), 10);
+        assert_eq!(p.select(0, 0), 10);
         assert_eq!(p.fQueues[0].collect(&mut p.fFrames, 0, 1), Ok(137));
         assert_eq!(p.fFrames.used(), 0);
     }
@@ -1137,13 +1115,13 @@ mod timed_tests {
     #[test]
     fn outgoingStackCannotMoveOrBeReapedBeforeSwitchAcknowledgement() {
         let mut p = Harness::new(true);
-        assert_eq!(p.fQueues[0].select(77, false), 8192);
+        assert_eq!(p.fQueues[0].select(77), 8192);
         assert_eq!(p.moveTask(0), Err(-3)); // current child and retiring parent
         p.fQueues[0].completeSwitch();
         assert_eq!(p.moveTask(0).unwrap().fPid, 1);
         p.fQueues[0].terminate(42, &mut p.fFrames);
         assert_eq!(p.fPrograms.fRegistry.collect(&mut p.fFrames, 1, 2), Ok(42));
-        assert_eq!(p.fQueues[0].select(0, false), 10);
+        assert_eq!(p.fQueues[0].select(0), 10);
         assert_eq!(p.fQueues[0].collectRetired(&mut p.fFrames), 0); // retiring child
         p.fQueues[0].completeSwitch();
         assert_eq!(p.fQueues[0].collectRetired(&mut p.fFrames), 1);
@@ -1242,8 +1220,7 @@ mod timed_tests {
         p.fQueues[0].collect(&mut p.fFrames, 1, 2).unwrap();
         p.fQueues[0].tasks[1] = Some(Task {
             stack: KernelStack::test_dummy(), context: 99, runnable: true,
-            waiting: None, timed: None, clock_error: false, preemptions: 0,
-            fHasRun: true, fMigrations: 0, process: None,
+            waiting: None, timed: None, clock_error: false, fHasRun: true, fMigrations: 0, process: None,
         });
         p.fQueues[0].count = 2;
         assert_eq!(p.moveTask(0), Err(-3));
@@ -1253,74 +1230,61 @@ mod timed_tests {
     fn persistentEmptyRuntimeQueueKeepsItsKernelIdleCaller() {
         let mut pQueue = Queue::new();
         pQueue.setRuntimeIdle(true);
-        assert_eq!(pQueue.select(77, false), 77);
+        assert_eq!(pQueue.select(77), 77);
         assert!(pQueue.active && pQueue.all_blocked());
         assert_eq!(pQueue.next_deadline(), None);
         assert_eq!(pQueue.runnableCount(), 0);
         pQueue.completeSwitch();
         pQueue.setRuntimeIdle(false);
-        assert_eq!(pQueue.select(88, false), 88);
+        assert_eq!(pQueue.select(88), 88);
         assert!(!pQueue.active);
     }
 
     #[test]
     fn exitedStatusCanOnlyBeConsumedOnceWhileZombieStillHasAStack() {
         let mut p = Harness::new(true);
-        p.select(0, 77, false);
+        p.select(0, 77);
         p.fQueues[0].terminate(42, &mut p.fFrames);
         assert_eq!(p.fPrograms.fRegistry.collect(&mut p.fFrames, 1, 2), Ok(42));
         assert_eq!(p.fPrograms.fRegistry.collect(&mut p.fFrames, 1, 2), Err(-10));
         assert!(!p.fQueues[0].has_exited_child(&mut p.fFrames, 1));
         assert!(p.fPrograms.fRegistry.sessionChildrenRemain(&mut p.fFrames, 1));
         assert_eq!(p.fQueues[0].collectRetired(&mut p.fFrames), 0);
-        p.select(0, 0, false);
+        p.select(0, 0);
         assert_eq!(p.fQueues[0].collectRetired(&mut p.fFrames), 1);
     }
 
     #[test]
-    fn bootHandoffRequiresActualSwitchCompletionButAllowsUnreapedTasks() {
+    fn reapRequiresActualSwitchCompletion() {
         let mut q = Queue::new();
-        assert!(q.bootHandoffReady());
         q.tasks[0] = Some(Task { stack: KernelStack::test_dummy(), context: 0x2000,
             runnable: true, waiting: None, timed: None, clock_error: false,
-            preemptions: 0, fHasRun: false, fMigrations: 0, process: None });
+            fHasRun: false, fMigrations: 0, process: None });
         q.count = 1;
-        assert!(!q.bootHandoffReady()); // runnable even before activation
         q.active = true;
-        assert!(!q.bootHandoffReady());
-        assert_eq!(q.select(0x1000, true), 0x2000);
+        assert_eq!(q.select(0x1000), 0x2000);
         q.completeSwitch();
-        assert!(!q.bootHandoffReady()); // executing task
         q.finish_current();
-        assert!(!q.bootHandoffReady()); // finished but still on its stack
-        assert_eq!(q.select(0x3000, true), 0x1000);
+        assert_eq!(q.select(0x3000), 0x1000);
         assert!(!q.active && q.current.is_none());
         assert_eq!(q.fRetiring, Some(0));
-        assert!(!q.bootHandoffReady()); // returned context selected, not restored
         q.completeSwitch();
-        assert!(q.bootHandoffReady());
-        assert_eq!(q.taskCount(), 1); // no state cleared by the predicate
         q.reap(&mut Frames::test_dummy());
         assert_eq!(q.taskCount(), 0);
-        assert!(q.bootHandoffReady());
     }
 
     #[test]
-    fn bootHandoffRejectsActiveCurrentRetiringAndRuntimeIdleIndependently() {
-        let mut q = Queue::new();
-        q.active = true;
-        assert!(!q.bootHandoffReady());
-        q.active = false;
-        q.current = Some(0);
-        assert!(!q.bootHandoffReady());
-        q.current = None;
-        q.fRetiring = Some(0);
-        assert!(!q.bootHandoffReady());
-        q.fRetiring = None;
-        q.fRuntimeIdle = true;
-        assert!(!q.bootHandoffReady());
-        q.fRuntimeIdle = false;
-        assert!(q.bootHandoffReady());
+    fn reapRejectsActiveCurrentAndRetiringQueues() {
+        for state in 0..3 {
+            let mut q = Queue::new();
+            match state {
+                0 => q.active = true,
+                1 => q.current = Some(0),
+                _ => q.fRetiring = Some(0),
+            }
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || q.reap(&mut Frames::test_dummy()))).is_err());
+        }
     }
 
     #[test]
@@ -1336,7 +1300,7 @@ mod timed_tests {
         for slot in 0..INLINE_SLOTS {
             q.tasks[slot]=Some(Task{stack:KernelStack::test_dummy(),context:0x1000+slot*0x100,
                 runnable:slot<INLINE_CAPACITY,waiting:None,timed:None,clock_error:false,
-                preemptions:0,fHasRun:false,fMigrations:0,process:None});
+                fHasRun:false,fMigrations:0,process:None});
         }
         q.count=INLINE_SLOTS;q.fServiceEvent=&event;q.setRuntimeIdle(true);
         assert_eq!(q.runnableCount(),INLINE_CAPACITY);assert!(!q.hasFreeSlot());
@@ -1344,7 +1308,7 @@ mod timed_tests {
         // All process slots permanently runnable: existing round robin
         // still selects the kernel owner without returning to idle.
         for i in 0..INLINE_SLOTS {
-            assert_eq!(q.select(0x8000+i*0x100,true),0x1000+i*0x100);
+            assert_eq!(q.select(0x8000+i*0x100),0x1000+i*0x100);
             q.completeSwitch();
         }
         event.store(false,Ordering::Release);q.park_service_if_idle();
@@ -1352,7 +1316,7 @@ mod timed_tests {
         assert_eq!(q.runnableCount(),INLINE_CAPACITY);
         event.store(true,Ordering::Release);q.wake_io(&mut frames);
         assert!(q.service_runnable());
-        assert_eq!(q.select(0x9000,false),0x8100);q.completeSwitch();
+        assert_eq!(q.select(0x9000),0x8100);q.completeSwitch();
         q.tasks[SERVICE_SLOT]=None;
         q.fServiceEvent=ptr::null();
         assert!(!q.hasFreeSlot());

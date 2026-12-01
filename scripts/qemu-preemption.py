@@ -197,7 +197,7 @@ def run(cpus,preflight,code,variables):
     dest=BUILD/"check"/f"preemption-{cpus}cpu"
     require(not dest.exists(),"Stale proof directory; no repeated guest")
     dest.mkdir(parents=True)
-    result=dict(result="fail",cpus=cpus,source_commit=preflight["source_commit"],source_tree=preflight["source_tree"],guests=0)
+    result=dict(result="fail",cpus=cpus,source_commit=preflight["source_commit"],source_tree=preflight["source_tree"],boot_stress_contract=preflight["boot_stress_contract"],guests=0)
     process=uart=qmp=frame=None
     try:
         bootstrap=stage(dest,cpus,preflight)
@@ -276,7 +276,7 @@ def run(cpus,preflight,code,variables):
             frame_proof=frame.finish(log)
             apics=set(observer.qmp_map(frame.roster,cpus).values())
             require(apics==set(frame_proof["apics"]),"Changed actual CPU roster")
-            smoke.boot_log.verify(log,"info","both",physical_oom_dir=dest,source_commit=preflight["source_commit"])
+            smoke.boot_log.verify(log,"info","both",physical_oom_dir=dest,source_commit=preflight["source_commit"],external_stress=True)
             roots=smoke.processes.verify(log.decode("ascii"),sorted(apics),ipc_staged=True,pid1_direct_v3=True,
                                          require_shutdown=True,external_frames=True)
             require(roots["shutdown_verified"],"Missing real PID1 cleanup")
@@ -329,6 +329,7 @@ def main():
     args=parser.parse_args()
     require(args.ovmf_code.is_file() and args.ovmf_vars.is_file(),"Missing actual OVMF files")
     preflight=observer.layout.prepare(BUILD)
+    require(preflight["boot_stress_contract"]=="external-runtime-stress-v1","Missing stress-free signed build")
     require(preflight==json.loads((BUILD/"check/preemption-layout.json").read_text()) and
             preflight["source_commit"]==capture("git","rev-parse","HEAD") and
             preflight["source_tree"]==capture("git","rev-parse","HEAD^{tree}") and
