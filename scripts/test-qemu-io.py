@@ -32,7 +32,9 @@ class QmpStream:
 
 class QemuIoTests(unittest.TestCase):
     def qmp(self, aResponses):
-        pStream = QmpStream([{"QMP": {"version": {}}}] + aResponses)
+        pGreeting = {"QMP": {"version": {"qemu": {"major": 8, "minor": 2, "micro": 2},
+                                         "package": ""}, "capabilities": ["oob"]}}
+        pStream = QmpStream([pGreeting] + aResponses)
         pSocket = mock.Mock()
         pSocket.makefile.return_value = pStream
         with mock.patch.object(v.socket, "socket", return_value=pSocket):
@@ -40,7 +42,7 @@ class QemuIoTests(unittest.TestCase):
         return pClient, pStream
 
     def test_qmp_negotiates_and_matches_ids_while_ignoring_events(self):
-        pClient, pStream = self.qmp([{"event": "RESUME"}, {"id": 1, "return": {}},
+        pClient, pStream = self.qmp([{"id": 1, "return": {}}, {"event": "RESUME"},
                                     {"id": 2, "return": {"status": "running"}}])
         self.assertEqual(pClient.execute("query-status"), {"status": "running"})
         self.assertEqual(pStream.fSent, [{"execute": "qmp_capabilities", "id": 1},
