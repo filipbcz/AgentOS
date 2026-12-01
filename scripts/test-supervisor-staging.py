@@ -784,9 +784,9 @@ def supervisor_transcript(shell=9,runner=20,apics=(7,),moving=False,skipping=Fal
                         original=pid+11
                         count=1
                     else:
-                        block=load("test-verify-demand-paging.py").block(pid)
+                        block=load("test-verify-demand-paging.py").block(pid,runtime=True)
                         original=pid+12
-                        count=4
+                        count=6
                     # Rewrite synthetic fixture descendant identities to the
                     # real allocation ordering expected by the protocol.
                     mapping={f"{original+i:016x}":f"{child+i:016x}" for i in range(count)}
@@ -1749,7 +1749,10 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(result,json.loads(json.dumps(result)))
                 self.assertEqual(len(result["intervals"]),len(apics))
                 for proof in result["intervals"]:
-                    self.assertEqual(proof["child_statuses"],[0] if kind=="cow" else [0,270,270,270])
+                    self.assertEqual(proof["child_statuses"],[0] if kind=="cow" else [0,270,270,270,270,270])
+                    if kind=="demand":
+                        self.assertEqual(proof["return_stack_contract"],"invalid-rsp-demand-cow-v1")
+                        self.assertEqual(proof["protection_errors"],[4,20,6,4,7])
                     self.assertEqual(proof["before"]["total"],proof["after"]["total"])
                     self.assertEqual(proof["before"]["moves"],proof["after"]["moves"])
                     self.assertIn(proof["pid"],seen)
@@ -1774,7 +1777,12 @@ class RuntimeTests(unittest.TestCase):
                 with self.subTest(kind=kind,field=old),self.assertRaises(session.VerificationError):
                     verify(data.replace(old,new,1))
             if kind=="demand":
+                # A noncanonical-RSP demand fault and a COW write must be
+                # independently attributed to their actual children/addresses.
                 for old,new in ((b"ERROR=0000000000000014",b"ERROR=0000000000000004"),
+                                (b"ERROR=0000000000000007",b"ERROR=0000000000000006"),
+                                (b"AGENTOS DEMAND BADRSP-DEMAND ",b"AGENTOS DEMAND GUARD "),
+                                (b"ADDRESS=0000008000400000",b"ADDRESS=0000008000401000"),
                                 (b"RESIDENT=0000000000000024",b"RESIDENT=0000000000000020")):
                     self.assertIn(old,data)
                     with self.assertRaises(session.VerificationError):

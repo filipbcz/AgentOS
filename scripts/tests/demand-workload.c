@@ -172,8 +172,30 @@ static int checkFork(unsigned long aRoot) {
     return 0;
 }
 
+/* A noncanonical RSP can be loaded without touching memory. Align the
+ * complete challenge so instruction fetch cannot cross a page boundary
+ * while RSP is invalid. The test uses only the normal CPL3 fault path.
+ * Restore RSP immediately if the unauthorized retry unexpectedly returns,
+ * then exit with failure rather than reporting a fabricated fault. */
+static void badRspRead(unsigned long aAddress) {
+    __asm__ volatile (
+        ".p2align 5\n\tmovq %%rsp, %%r11\n\t"
+        "movabsq $0x0000800000000000, %%rsp\n\t"
+        "movb (%%rdi), %%al\n\tmovq %%r11, %%rsp"
+        :: "D"(aAddress) : "rax", "r11", "memory");
+}
+
+static void badRspWrite(unsigned long aAddress) {
+    __asm__ volatile (
+        ".p2align 5\n\tmovq %%rsp, %%r11\n\t"
+        "movabsq $0x0000800000000000, %%rsp\n\t"
+        "movb $0x5a, (%%rdi)\n\tmovq %%r11, %%rsp"
+        :: "D"(aAddress) : "r11", "memory");
+}
+
 static int checkProtection(unsigned long aRoot, unsigned aKind, unsigned long aAddress) {
-    const char *pEvent = aKind == 0 ? "GUARD" : aKind == 1 ? "NX" : "RO";
+    const char *pEvent = aKind == 0 ? "GUARD" : aKind == 1 ? "NX" :
+        aKind == 2 ? "RO" : aKind == 3 ? "BADRSP-DEMAND" : "BADRSP-COW";
     if (!writePhase(pEvent, aRoot, 0, aAddress)) return 136;
     long pChild = os_call(SYS_FORK, 0, 0, 0);
     if (pChild < 0) return 137;
@@ -182,8 +204,12 @@ static int checkProtection(unsigned long aRoot, unsigned aKind, unsigned long aA
             __asm__ volatile ("movb (%0), %%al" :: "r"(aAddress) : "rax", "memory");
         } else if (aKind == 1) {
             __asm__ volatile ("call *%0" :: "r"(aAddress) : "memory");
-        } else {
+        } else if (aKind == 2) {
             __asm__ volatile ("movb $0x5a, (%0)" :: "r"(aAddress) : "memory");
+        } else if (aKind == 3) {
+            badRspRead(aAddress);
+        } else {
+            badRspWrite(aAddress);
         }
         childDone(138);
     }
@@ -214,5 +240,14 @@ __attribute__((aligned(4096))) int runDemandPaging(void) {
     if (pStatus != 0) return pStatus;
     pStatus = checkProtection(pRoot, 2, (unsigned long)(gDemandImage + 2 * pPageSize + 9));
     if (pStatus != 0) return pStatus;
+    /* The 13 MiB page has not been accessed by this address space.
+     * The first page is resident and writable before the child fork,
+     * which converts it into an explicit read-only COW mapping. */
+    pStatus = checkProtection(pRoot, 3, (unsigned long)(gDemandZero + 13 * pMiB));
+    if (pStatus != 0) return pStatus;
+    pStatus = checkProtection(pRoot, 4, (unsigned long)gDemandZero);
+    if (pStatus != 0) return pStatus;
+    if (gDemandZero[0] != 0x11 || gDemandZero[13 * pMiB] != 0 ||
+        os_call(SYS_CHILD_AFTER, 0, 0, 0) != -10) return 141;
     return writePhase("ENDED", pRoot, 0, 0) ? 0 : 140;
 }

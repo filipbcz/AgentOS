@@ -16,7 +16,7 @@ class VerificationError(ValueError):
 
 gHex = r"[0-9a-f]{16}"
 gPhase = re.compile(
-    rf"AGENTOS DEMAND (BEGIN|IO|CHILD|REAPS|GUARD|NX|RO|FAULT|ENDED) "
+    rf"AGENTOS DEMAND (BEGIN|IO|CHILD|REAPS|GUARD|NX|RO|BADRSP-DEMAND|BADRSP-COW|FAULT|ENDED) "
     rf"ROOT=({gHex}) CHILD=({gHex}) ADDRESS=({gHex})")
 gStats = re.compile(
     rf"AGENTOS DEMAND (BASE|TOUCH) ROOT=({gHex}) RESERVED=({gHex}) "
@@ -31,6 +31,9 @@ gCowEnd = re.compile(rf"AGENTOS COW ENDED ROOT=({gHex}) CHILD=({gHex})")
 gExpected = ("BASE", "TOUCH", "IO", "CHILD", "exit", "REAPS",
              "GUARD", "fault", "FAULT", "NX", "fault", "FAULT",
              "RO", "fault", "FAULT", "ENDED")
+# Explicit current staged contract, separate from historical boot replay.
+gRuntimeExpected = gExpected[:-1] + (
+    "BADRSP-DEMAND", "fault", "FAULT", "BADRSP-COW", "fault", "FAULT", "ENDED")
 
 
 def require(aCondition, aMessage):
@@ -42,9 +45,10 @@ def verify_absent(text):
     require("AGENTOS DEMAND " not in text, "Historical demand workload present in ordinary boot/session")
 
 
-def verify_interval(pRoot, pEvents, pSeenPids):
+def verify_interval(pRoot, pEvents, pSeenPids, *, runtime=False):
     """Validate lazy statistics, kernel-buffer access and exact protection faults."""
-    require(tuple(pKind for pKind, _ in pEvents) == gExpected,
+    expected = gRuntimeExpected if runtime else gExpected
+    require(tuple(pKind for pKind, _ in pEvents) == expected,
             f"Missing, duplicated or reordered demand event for root {pRoot}")
     pFields = [pData for _, pData in pEvents]
     pBase, pTouch, pIo, pChild, pExit, pReaps = pFields[:6]
@@ -70,7 +74,10 @@ def verify_interval(pRoot, pEvents, pSeenPids):
             pReaps == pChild,
             "Fork did not preserve lazy reservations and isolate resident/COW writes")
     pSeenPids.add(pChildPid)
-    for pOffset, pKind, pError in ((6, "GUARD", 4), (9, "NX", 20), (12, "RO", 6)):
+    protections = [(6, "GUARD", 4), (9, "NX", 20), (12, "RO", 6)]
+    if runtime:
+        protections += [(15, "BADRSP-DEMAND", 4), (18, "BADRSP-COW", 7)]
+    for pOffset, pKind, pError in protections:
         pStart, pFault, pReaped = pFields[pOffset:pOffset + 3]
         pAddress = pStart[2]
         require(pStart[:2] == (pRoot, 0) and pAddress != 0 and
@@ -84,14 +91,25 @@ def verify_interval(pRoot, pEvents, pSeenPids):
         else:
             require(0x8000000000 <= pAddress < 0x10000000000 - 5 * 4096,
                     "Protection probe address is outside the user image")
+        if pKind.startswith("BADRSP-"):
+            require(pAddress % 4096 == 0, "Bad-RSP target is not a whole-page fixture")
         pSeenPids.add(pFault[0])
+    if runtime:
+        # The two new challenges address the untouched 13 MiB page and
+        # first resident COW page in the same aligned BSS object.
+        require(pFields[15][2] - pFields[18][2] == 13 * 1024 * 1024 and
+                pFields[9][2] - pFields[18][2] == 14 * 1024 * 1024,
+                "Wrong bad-RSP demand/COW addresses relative to the existing NX probe")
     require(pFields[-1] == (pRoot, 0, 0), "Demand scenario did not end cleanly")
     children=[[pChildPid,pExit[1],0]]
-    for pOffset in (6,9,12):
+    for pOffset, _, _ in protections:
         pFault=pFields[pOffset+1]
         children.append([pFault[0],pFault[2],270])
-    return {"base":list(pBase),"touch":list(pTouch),"children":children,
-            "protection_errors":[4,20,6]}
+    result = {"base":list(pBase),"touch":list(pTouch),"children":children,
+              "protection_errors":[error for _, _, error in protections]}
+    if runtime:
+        result["return_stack_contract"] = "invalid-rsp-demand-cow-v1"
+    return result
 
 
 def verify(aText, aCpus):

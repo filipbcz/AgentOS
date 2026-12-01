@@ -40,7 +40,7 @@ def verify_interval(line, pid, before, seen, supervisor, require, kind):
             require(first is not None and first[1]=="BEGIN" and
                     tuple(int(v,16) for v in first.groups()[1:])==(pid,0,0),
                     "Wrong demand foreground owner")
-            for event in demand.gExpected:
+            for event in demand.gRuntimeExpected:
                 pattern={"BASE":demand.gStats,"TOUCH":demand.gStats,
                          "exit":demand.gExit,"fault":demand.gFault}.get(event,demand.gPhase)
                 match=pattern.fullmatch(line())
@@ -50,7 +50,7 @@ def verify_interval(line, pid, before, seen, supervisor, require, kind):
                     require(groups[0]==event,"Wrong demand event order")
                     groups=groups[1:]
                 records.append((event,tuple(int(v,16) for v in groups)))
-            result=demand.verify_interval(pid,records,set(seen))
+            result=demand.verify_interval(pid,records,set(seen),runtime=True)
             descendants=result["children"]
         else:
             require(False,"Unknown memory workload")
