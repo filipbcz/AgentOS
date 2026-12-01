@@ -1,7 +1,15 @@
 //! Host-only synthetic register models; no privileged instruction runs here.
 #![allow(dead_code)]
 #[path="../../kernel/cpu_memory.rs"] mod cpu_memory;
-use cpu_memory::{observe,transition,SLOTS};
+use cpu_memory::{observe,transition,validate_restore,program_types,SLOTS};
+mod tsc {
+    pub struct Diagnostic;
+    impl Diagnostic {
+        pub fn formatted(_:core::fmt::Arguments<'_>)->Self {Self}
+        pub fn bytes(&self)->&[u8] {b""}
+    }
+}
+unsafe fn serial(_: &[u8]) {panic!("host model must not execute hardware initialization");}
 use std::collections::BTreeMap;
 
 const MSR:u32=1<<5;
@@ -66,4 +74,77 @@ fn active_policy_compares_pat_default_fixed_and_valid_variable_ranges() {
     }
     ap.insert(0xfe,3);
     assert!(capture(MSR|MTRR|PAT,&ap).is_err());
+}
+
+#[test]
+fn startup_restores_active_bsp_policy_and_disables_extra_ap_ranges() {
+    let mut bsp=BTreeMap::from([
+        (0x277,0x0007040600070406),(0x2ff,0xc06),(0xfe,0x502),
+        (0x200,6),(0x201,0x000f_ffff_8000_0800),(0x203,0),
+    ]);
+    for i in [0x250,0x258,0x259,0x268,0x269,0x26a,0x26b,0x26c,0x26d,0x26e,0x26f] {
+        bsp.insert(i,0x0606060606060606);
+    }
+    let features=MSR|MTRR|PAT;
+    let target=capture(features,&bsp).unwrap();
+    let cap=0x503;
+    // Synthetic reset-like AP: disabled default, different PAT and
+    // extra valid range. This is not a claim about the failing VM's MSRs.
+    let mut ap=BTreeMap::from([(0xfe,cap),(0x2ff,0),(0x277,0),
+        (0x200,0),(0x201,0),(0x202,0),(0x203,0),
+        (0x204,0x80000006),(0x205,0x000f_ffff_8000_0800)]);
+    validate_restore(features,52,cap,|i|target[i]).unwrap();
+    let mut writes=Vec::new();
+    program_types(features,52,cap,ap[&0x2ff],true,true,|i|target[i],|index,value|{
+        writes.push((index,value));
+        ap.insert(index,value);
+    }).unwrap();
+    assert_eq!(writes[0],(0x2ff,0));
+    assert_eq!(writes.last(),Some(&(0x277,target[1])));
+    assert_eq!(&writes[12..15],&[(0x201,0),(0x200,6),(0x201,target[15])]);
+    assert_eq!(ap[&0x205],0);
+    assert_eq!(ap[&0x2ff]&0x800,0);
+    // Caller flushes before and after the final default-enable write.
+    ap.insert(0x2ff,target[2]);
+    assert_eq!(capture(features,&ap).unwrap(),target);
+}
+
+#[test]
+fn startup_preflight_rejects_unsupported_msr_values_before_programming() {
+    let features=MSR|MTRR|PAT;
+    let mut target=vec![0;SLOTS];
+    target[0]=u64::from(MTRR|PAT);
+    target[1]=0x0007040600070406;
+    target[2]=0x806;
+    target[14]=6;
+    target[15]=0x000f_ffff_8000_0800;
+    assert!(validate_restore(features,52,1,|i|target[i]).is_ok());
+    for (width,cap) in [(36,1),(52,0),(52,41)] {
+        assert!(validate_restore(features,width,cap,|i|target[i]).is_err());
+    }
+    assert!(validate_restore(MSR|MTRR,52,1,|i|target[i]).is_err());
+    for (slot,value) in [(1,2),(2,0x802),(14,0x1006),
+                          (15,0x000f_ffff_a000_0800),(15,0x000f_ffff_8000_0801)] {
+        let mut invalid=target.clone();
+        invalid[slot]=value;
+        assert!(validate_restore(features,52,1,|i|invalid[i]).is_err());
+        assert!(program_types(features,52,1,0,true,true,|i|invalid[i],|_,_|panic!("invalid target wrote an MSR")).is_err());
+    }
+}
+
+#[test]
+fn independent_pat_change_never_disables_matching_mtrrs() {
+    let features=MSR|MTRR|PAT;
+    let mut target=vec![0;SLOTS];
+    target[0]=u64::from(MTRR|PAT);
+    target[1]=0x0007040600070406;
+    target[2]=0x806;
+    let mut writes=Vec::new();
+    program_types(features,52,1,target[2],false,true,|i|target[i],
+                  |index,value|writes.push((index,value))).unwrap();
+    assert_eq!(writes,vec![(0x277,target[1])]);
+    writes.clear();
+    program_types(features,52,1,0,true,false,|i|target[i],
+                  |index,value|writes.push((index,value))).unwrap();
+    assert_eq!(writes,vec![(0x2ff,0),(0x201,0)]);
 }
