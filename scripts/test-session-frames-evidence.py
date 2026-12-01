@@ -144,5 +144,157 @@ class SessionFramesTests(unittest.TestCase):
             frames.verify_pair(c,b,a,base,[0,1,2,3],bsp)
 
 
+def protected_fixture(cpus):
+    # Synthetic physical RAM only. Model the complete actual production
+    # stack pool, three ELF segments, bootstrap guard and per-CPU TSS.
+    # The ordinary allocator tests above retain their small fixtures.
+    c,b,_,base,apics,bsp=fixture(cpus)
+    c["base"]=base
+    c["protection_contract"]=frames.PROTECTION_CONTRACT
+    c["kernel_segments"]=[dict(flags=5,va=0,memsz=0x1001),
+                          dict(flags=4,va=0x2000,memsz=0x1000),
+                          dict(flags=6,va=0x3000,memsz=0x2800)]
+    c["layout"]["BootInfo"]={"size":136,"version":0,"image_base":104,
+                            "image_size":112,"stack_base":120}
+    c["layout"]["Cpu"]["rsp0"]=32
+    page=frames.PAGE; address=frames.ADDRESS; nx=frames.NX
+    flags=frames.PRESENT|frames.WRITE
+    root=b["cr3"]
+    refs=bytearray(2048)
+    tables={root:[0]*512}
+    next_table=0x200000
+    first,end=0x100,0x500
+    def own(physical):
+        assert first<=physical//page<end
+        put(refs,2*(physical//page-first),1,2)
+    own(root)
+    def new_table():
+        nonlocal next_table
+        physical=next_table
+        next_table+=page
+        tables[physical]=[0]*512
+        own(physical)
+        return physical
+    def entry_address(virtual,ancestor):
+        node=root
+        for shift in (39,30,21):
+            index=(virtual>>shift)&511
+            if not tables[node][index]:
+                tables[node][index]=new_table()|ancestor
+            node=tables[node][index]&address
+        return node,(virtual>>12)&511
+    def map_page(virtual,physical,leaf_flags,ancestor=flags):
+        node,index=entry_address(virtual,ancestor)
+        assert tables[node][index]==0
+        tables[node][index]=physical|leaf_flags|frames.PRESENT
+    for i in range(6):
+        map_page(base+i*page,base+i*page,0 if i<2 else nx if i==2 else flags|nx)
+    boot=0x810000
+    info_address=0x800080
+    map_page(info_address&~(page-1),info_address&~(page-1),nx)
+    for i in range(1,8):
+        map_page(boot+i*page,boot+i*page,flags|nx)
+    info=bytearray(c["layout"]["BootInfo"]["size"])
+    for key,value in (("version",3),("image_base",0x800000),
+                      ("image_size",page),("stack_base",boot)):
+        put(info,c["layout"]["BootInfo"][key],value)
+    # Materialize all 48 leaf tables, even if no live stack uses a slot.
+    stack_base=frames.STACK_BASE
+    for i in range(48):
+        entry_address(stack_base+i*512*page,flags|nx)
+    physical=0x300000
+    slot=0
+    def allocate_stack():
+        nonlocal slot,physical
+        start=stack_base+(slot*6+1)*page
+        for i in range(4):
+            own(physical)
+            map_page(start+i*page,physical,flags|nx,flags|nx)
+            map_page(physical,physical,flags|nx)
+            physical+=page
+        slot+=1
+        return start+4*page
+    controls=[]; tss={}
+    for i,(pointer,raw) in enumerate(b["cpus"].items()):
+        pointer=int(pointer)
+        image=bytearray.fromhex(raw)
+        gdt=0x170000+i*page
+        own(gdt)
+        map_page(gdt,gdt,flags|nx)
+        put(image,c["layout"]["Cpu"]["rsp0"],gdt+68)
+        b["cpus"][str(pointer)]=image.hex()
+        record=bytearray(104)
+        put(record,36,allocate_stack()); put(record,44,allocate_stack())
+        tss[str(pointer)]=record.hex()
+        rsp=boot+7*page+128 if i==0 else allocate_stack()-128
+        controls.append(dict(thread=b["threads"][i],gs=pointer,rsp=rsp,
+                             cs=8,cr3=root,cr0=0x80010033,cr4=0x620,efer=0xd01))
+    b["sp"]=controls[0]["rsp"]
+    f=c["layout"]["Frames"]
+    shared=bytearray.fromhex(b["shared"])
+    for name,kind,physical,count in (("free","&mut [usize]",0x140000,16),
+                   ("refs","&mut [u16]",0x140080,1024),
+                   ("regions","&mut [usize]",0x140880,3)):
+        put(shared,f[name]+c["layout"][kind]["data_ptr"],physical)
+        put(shared,f[name]+c["layout"][kind]["length"],count)
+    b.update(shared=shared.hex(),refs=refs.hex(),bitmap=(3).to_bytes(128,"little").hex(),
+             regions=struct.pack("<3Q",first,end,0).hex())
+    b["protection"]=dict(contract=frames.PROTECTION_CONTRACT,physical_mode=["0","OK","1","OK","0"],
+        controls=controls,boot_info_address=info_address,boot_info=info.hex(),tss=tss,
+        tables={str(p):struct.pack("<512Q",*entries).hex() for p,entries in tables.items()})
+    a=copy.deepcopy(b)
+    a.update(pc=base+c["sites"]["returned"],sp=b["sp"]+8,host_ns=2)
+    a["protection"]["controls"][0]["rsp"]=a["sp"]
+    return c,b,a,base,apics,bsp
+
+
+def replace_leaf(raw,va,change):
+    tables=raw["protection"]["tables"]
+    node=raw["cr3"]
+    for shift in (39,30,21):
+        data=bytes.fromhex(tables[str(node)])
+        index=(va>>shift)&511
+        node=int.from_bytes(data[index*8:index*8+8],"little")&frames.ADDRESS
+    data=bytearray.fromhex(tables[str(node)])
+    index=(va>>12)&511
+    old=int.from_bytes(data[index*8:index*8+8],"little")
+    put(data,index*8,change(old))
+    tables[str(node)]=data.hex()
+
+
+class SupervisorProtectionTests(unittest.TestCase):
+    def test_live_supervisor_mapping_proof(self):
+        for cpus in (1,2,4,8):
+            with self.subTest(cpus=cpus):
+                proof=frames.verify_pair(*protected_fixture(cpus))["supervisor_protection"]
+                self.assertEqual(proof["kernel_pages"],6)
+                self.assertEqual(proof["live_stacks"],3*cpus-1)
+                self.assertEqual(proof["dynamic_guards"],2*(3*cpus-1))
+                self.assertEqual(len(proof["owners"]),cpus)
+
+    def test_reject_missing_or_weakened_real_protection_fields(self):
+        for name,change in (
+            ("missing capture",lambda r:r.pop("protection")),
+            ("missing physical mode",lambda r:r["protection"].update(physical_mode=["0"])),
+            ("WP disabled",lambda r:r["protection"]["controls"][1].update(cr0=0x80000033)),
+            ("NX disabled",lambda r:r["protection"]["controls"][1].update(efer=0x501)),
+            ("cache disabled",lambda r:r["protection"]["controls"][1].update(cr0=0xe0010013)),
+            ("wrong CR3",lambda r:r["protection"]["controls"][1].update(cr3=r["cr3"]+4096)),
+            ("writable text",lambda r:replace_leaf(r,0x1000000,lambda e:e|2)),
+            ("executable data",lambda r:replace_leaf(r,0x1003000,lambda e:e&~frames.NX)),
+            ("present bootstrap guard",lambda r:replace_leaf(r,0x810000,lambda e:0x810000|3|frames.NX)),
+            ("present lower stack guard",lambda r:replace_leaf(r,frames.STACK_BASE,lambda e:0x300000|3|frames.NX)),
+            ("present upper stack guard",lambda r:replace_leaf(r,frames.STACK_BASE+5*4096,lambda e:0x300000|3|frames.NX)),
+            ("partial stack",lambda r:replace_leaf(r,frames.STACK_BASE+4096,lambda e:0)),
+            ("aliased stack",lambda r:replace_leaf(r,frames.STACK_BASE+2*4096,lambda e:0x300000|3|frames.NX)),
+            ("wrong TSS",lambda r:r["protection"]["tss"].update({next(iter(r["cpus"])):"00"*104})),
+            ("missing root",lambda r:r["protection"]["tables"].pop(str(r["cr3"]))),
+        ):
+            with self.subTest(name=name),self.assertRaises(ValueError):
+                c,b,a,base,apics,bsp=protected_fixture(2)
+                change(a)
+                frames.verify_pair(c,b,a,base,apics,bsp)
+
+
 if __name__=="__main__":
     unittest.main()

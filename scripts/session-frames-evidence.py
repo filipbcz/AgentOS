@@ -13,8 +13,16 @@ import time
 sys.dont_write_bytecode = True
 CONTRACT = "external-session-frames-v1"
 ALLOCATOR_LAYOUT = "packed-physical-regions-v1"
+PROTECTION_CONTRACT = "live-supervisor-page-tables-v1"
+PAGE = 4096
+ADDRESS = 0x000ffffffffff000
+PRESENT, WRITE, USER, ACCESSED, DIRTY, LARGE, NX = 1,2,4,32,64,128,1<<63
+AD = ACCESSED | DIRTY
+STACK_BASE = 0xffff800000000000
+STACK_SLOTS, SLOT_PAGES, DATA_PAGES = 4096,6,4
 FIELDS = {
-    "Cpu": {"self_address": 8, "expected_id": 4, "shared_frames": 8, "fRuntimeReady": 1},
+    "Cpu": {"self_address": 8, "expected_id": 4, "shared_frames": 8, "fRuntimeReady": 1, "rsp0":8},
+    "BootInfo": {"version":8, "image_base":8, "image_size":8, "stack_base":8},
     "SharedFrames": {"locked": 1, "frames": 0},
     "SmpStorage": {"frames": 0},
     "Frames": {"free": 16, "refs": 16, "regions": 16, "available": 8, "next_word": 8, "kernel_root": 8},
@@ -167,8 +175,11 @@ def prepare(build, commit, tree, signed_sha, cpus, *, signed_image=None, unsigne
     sites=elf_sites(elf)
     rx=[p for p in proof["segments"] if p["kind"]==1 and p["flags"]==5]
     require(len(rx)==1 and all(rx[0]["va"] <= sites[key] < rx[0]["va"]+rx[0]["filesz"] for key in ("entry","call","returned")),"Invalid executable session range")
+    segments=[p for p in proof["segments"] if p["kind"]==1]
+    require([p["flags"] for p in segments]==[5,4,6],"Unexpected signed kernel segment permissions")
     return dict(contract=CONTRACT,allocator_layout=ALLOCATOR_LAYOUT,commit=commit,tree=tree,signed_sha256=signed_sha,cpus=cpus,
-                kernel_sha256=proof["distribution_sha256"],layout=layout,sites=sites,rx=rx[0],ram=ram)
+                kernel_sha256=proof["distribution_sha256"],layout=layout,sites=sites,rx=rx[0],ram=ram,
+                protection_contract=PROTECTION_CONTRACT,kernel_segments=segments)
 
 
 def field(raw, layout, name, width=8):
@@ -196,6 +207,214 @@ def geometry(shared, config):
             c==(b+m*2+7)&~7 and k%3==0,"Invalid complete bitmap/refcount/region geometry")
     result.update({key:field(raw,f,key) for key in ("available","next_word","kernel_root")})
     require(0<result["kernel_root"]<config["ram"] and result["kernel_root"]%4096==0,"Invalid kernel CR3")
+    return result
+
+
+def inspect_protection(raw,config,read_page):
+    """Walk actual physical tables from the live CR3. This is a mapping
+    and control-register proof, not a claim to have executed a fault.
+    No address, permission bit, register or instruction is changed.
+    """
+    p=raw["protection"]
+    require(config.get("protection_contract")==p["contract"]==PROTECTION_CONTRACT,
+            "Wrong supervisor protection contract")
+    root=raw["cr3"]
+    limit=config["ram"]
+    layout=config["layout"]
+    pointers={int(key) for key in raw["cpus"]}
+    refs=bytes.fromhex(raw["refs"])
+    bits=int.from_bytes(bytes.fromhex(raw["bitmap"]),"little")
+    spans=list(struct.iter_unpack("<QQQ",bytes.fromhex(raw["regions"])))
+    def owned(address):
+        require(0<address<limit and address%PAGE==0,"Invalid owned physical page")
+        page=address//PAGE
+        owners=[offset+page-first for first,end,offset in spans if first<=page<end]
+        require(len(owners)==1 and owners[0]*2+2<=len(refs),"Page absent from allocator")
+        index=owners[0]
+        require(not (bits>>index)&1 and int.from_bytes(refs[index*2:index*2+2],"little")==1,
+                "Supervisor page lacks exclusive physical ownership")
+        return address
+
+    tables={}
+    words={}
+    def table(address):
+        if address not in words:
+            owned(address)
+            image=read_page(address,PAGE)
+            require(len(image)==PAGE,"Truncated physical page table")
+            tables[str(address)]=image.hex()
+            words[address]=struct.unpack("<512Q",image)
+        return words[address]
+
+    def branch(entry,stack=False):
+        flags=entry&~(ADDRESS|AD)
+        require(flags in (PRESENT|WRITE,PRESENT|WRITE|NX) and
+                (not stack or flags==PRESENT|WRITE|NX),
+                "Invalid supervisor page-table ancestor")
+        return owned(entry&ADDRESS)
+
+    def leaf(address):
+        node=root
+        noexec=False
+        for shift in (39,30,21):
+            entry=table(node)[(address>>shift)&511]
+            if entry==0:
+                return 0,noexec
+            node=branch(entry)
+            noexec|=bool(entry&NX)
+        return table(node)[(address>>12)&511],noexec
+
+    def unmapped(address):
+        entry,_=leaf(address)
+        require(entry==0,f"Supervisor guard/null page mapped: {address:#x}")
+
+    def identity(address,flags):
+        entry,ancestor_nx=leaf(address)
+        require(entry&~AD==address|flags|PRESENT and (flags&NX or not ancestor_nx),
+                f"Wrong supervisor identity mapping: {address:#x}")
+
+    # Every CPU is stopped at an ordinary, quiescent session boundary.
+    # CR0.WP and EFER.NXE must be effective, not merely set in a PTE.
+    controls=p["controls"]
+    require(len(controls)==config["cpus"] and {v["gs"] for v in controls}==pointers and
+            sorted(v["thread"] for v in controls)==raw["threads"],
+            "Incomplete actual CPU protection state")
+    for row in controls:
+        require(row["cr3"]==root and row["cs"]==8 and
+                row["cr0"]&0xe0010001==0x80010001 and
+                row["cr4"]&(1<<5)!=0 and row["cr4"]&((1<<7)|(1<<12)|(1<<17))==0 and
+                row["efer"]&0xd00==0xd00,
+                "CPU lacks active WP/NX/cache or four-level kernel address space")
+    selected=[v for v in controls if v["thread"]==raw["thread"]]
+    require(len(selected)==1 and selected[0]["gs"]==raw["gs"] and selected[0]["rsp"]==raw["sp"],
+            "Wrong stopped BSP protection context")
+
+    # Signed PT_LOAD extents, not hardcoded addresses or a test marker.
+    segments=config["kernel_segments"]
+    require([v["flags"] for v in segments]==[5,4,6] and segments[0]["va"]==0,
+            "Wrong kernel segment identity")
+    kernel_pages=0
+    prior=0
+    for segment,flags in zip(segments,(0,NX,WRITE|NX)):
+        offset=segment["va"]
+        size=(segment["memsz"]+PAGE-1)//PAGE*PAGE
+        require(offset==prior and size>0 and offset+size<=16*1024*1024,
+                "Invalid signed kernel segment geometry")
+        for address in range(config["base"]+offset,config["base"]+offset+size,PAGE):
+            identity(address,flags)
+            kernel_pages+=1
+        prior=offset+size
+    unmapped(0)
+
+    # The actual shell(info) argument retains the immutable UEFI handoff.
+    # Check the real eight-page bootstrap allocation, not a guessed RSP mask.
+    info=bytes.fromhex(p["boot_info"])
+    b=layout["BootInfo"]
+    address=p["boot_info_address"]
+    image=field(info,b,"image_base")
+    image_size=field(info,b,"image_size")
+    boot=field(info,b,"stack_base")
+    require(len(info)==b["size"] and field(info,b,"version")==3 and
+            0<image<=address<address+len(info)<=image+image_size<=limit and
+            0<boot<boot+8*PAGE<=limit and boot%PAGE==0,
+            "Invalid actual loader stack handoff")
+    for page in range(address&~(PAGE-1),(address+len(info)+PAGE-1)&~(PAGE-1),PAGE):
+        identity(page,NX)
+    unmapped(boot)
+    for i in range(1,8):
+        identity(boot+i*PAGE,WRITE|NX)
+    require(boot+PAGE<=selected[0]["rsp"]<=boot+8*PAGE,"BSP not on guarded bootstrap stack")
+
+    # The production stack pool reserves one complete PD and 48 PT pages.
+    # Inspect every guard and every allocated leaf, including slots crossing
+    # PT boundaries. No guest test allocation is needed for this evidence.
+    # Each private stack table must have its own physical frame. A
+    # repeated empty table is still an invalid alias even if no stack
+    # is currently allocated in either of its virtual ranges.
+    stack_tables=set()
+    def stack_table(entry):
+        address=branch(entry,True)
+        require(str(address) not in tables and address not in stack_tables,
+                "Aliased supervisor stack table")
+        stack_tables.add(address)
+        return table(address)
+    pdpt=stack_table(table(root)[256])
+    require(not any(pdpt[1:]),"Unexpected stack PDPT branches")
+    pd=stack_table(pdpt[0])
+    count=STACK_SLOTS*SLOT_PAGES//512
+    require(not any(pd[count:]),"Unexpected stack directory branches")
+    leaves=[]
+    for entry in pd[:count]:
+        leaves.extend(stack_table(entry))
+    live={}
+    used=set()
+    for slot in range(STACK_SLOTS):
+        lower,*data,upper=leaves[slot*SLOT_PAGES:(slot+1)*SLOT_PAGES]
+        require(lower==upper==0,"Mapped dynamic kernel stack guard")
+        if not any(data):
+            continue
+        pages=[]
+        for entry in data:
+            require(entry&~(ADDRESS|AD)==PRESENT|WRITE|NX,
+                    "Partial or non-RW/NX kernel stack")
+            physical=owned(entry&ADDRESS)
+            require(physical not in used,"Aliased physical kernel stacks")
+            used.add(physical)
+            pages.append(physical)
+            # The allocator's physical alias must not widen permissions.
+            identity(physical,WRITE|NX)
+        live[STACK_BASE+(slot*SLOT_PAGES+1+DATA_PAGES)*PAGE]=pages
+    # Bind the actual TSS IST1/IST2 to two distinct guarded slots per CPU.
+    # RSP0 may name a retired process stack when runtime is disabled; it is
+    # the address of the TSS field, not that stale value, that we consume.
+    require(set(p["tss"])==set(raw["cpus"]),"Incomplete actual TSS capture")
+    claimed=set()
+    tss_pages=set()
+    owners=[]
+    for row in controls:
+        cpu=row["gs"]
+        image=bytes.fromhex(raw["cpus"][str(cpu)])
+        tss_addr=field(image,layout["Cpu"],"rsp0")-4
+        tss=bytes.fromhex(p["tss"][str(cpu)])
+        require(len(tss)==104 and tss_addr%PAGE==64,"Invalid CPU TSS location")
+        tss_page=owned(tss_addr&~(PAGE-1))
+        require(tss_page not in tss_pages and tss_page not in used,
+                "Aliased physical TSS/stack")
+        tss_pages.add(tss_page)
+        identity(tss_page,WRITE|NX)
+        ist1=int.from_bytes(tss[36:44],"little")
+        ist2=int.from_bytes(tss[44:52],"little")
+        tops=[ist1,ist2]
+        if cpu!=raw["gs"]:
+            sp=row["rsp"]
+            top=STACK_BASE+((sp-STACK_BASE-1)//(SLOT_PAGES*PAGE)*SLOT_PAGES+1+DATA_PAGES)*PAGE
+            require(top-DATA_PAGES*PAGE<=sp<=top,"AP not on a live guarded stack")
+            tops.append(top)
+        require(len(set(tops))==len(tops) and all(t in live and t not in claimed for t in tops),
+                "Missing or shared emergency/AP kernel stack")
+        claimed.update(tops)
+        owners.append({"apic":field(image,layout["Cpu"],"expected_id",4),
+                       "ist1":ist1,"ist2":ist2,"ap_stack":tops[2] if len(tops)==3 else None})
+
+    require(not (used|tss_pages).intersection(int(key) for key in tables),
+            "Kernel stack or TSS aliases page table")
+    summary=dict(contract=PROTECTION_CONTRACT,kernel_pages=kernel_pages,
+                 boot_stack=boot,live_stacks=len(live),dynamic_guards=2*len(live),
+                 stack_map_sha256=sha(json.dumps(live,sort_keys=True).encode()),
+                 owners=sorted(owners,key=lambda v:v["apic"]))
+    return summary,tables
+
+
+def verify_protection(raw,config):
+    p=raw["protection"]
+    require(p["physical_mode"]==["0","OK","1","OK","0"],
+            "Missing physical-memory capture mode transitions")
+    pages=p["tables"]
+    def read(address,length):
+        require(length==PAGE and str(address) in pages,"Missing physical table capture")
+        return bytes.fromhex(pages[str(address)])
+    result,used=inspect_protection(raw,config,read)
+    require(used==pages,"Unexpected or inconsistent captured physical tables")
     return result
 
 
@@ -244,8 +463,15 @@ def decode(raw, config):
             not any(bitmap[:g["next_word"]*8]),"Invalid allocator count/cursor/tail")
     for i,(n,) in enumerate(struct.iter_unpack("<H",refs)):
         require(not n or not (bitmap[i//8] & (1<<(i%8))),"A free frame has a live reference")
-    return dict(apics=sorted(apics.values()),bsp=apics[raw["gs"]],allocator=raw["allocator"],geometry=g,
+    result=dict(apics=sorted(apics.values()),bsp=apics[raw["gs"]],allocator=raw["allocator"],geometry=g,
                 bitmap_sha256=sha(bitmap),refs_sha256=sha(refs),regions_sha256=sha(regions))
+    # Historical synthetic allocator fixtures do not advertise a mapping
+    # proof. Every new exact-source prepare() requires it at both stops.
+    if "protection_contract" in config or "protection" in raw:
+        require(config.get("protection_contract")==PROTECTION_CONTRACT and "protection" in raw,
+                "Missing current supervisor protection evidence")
+        result["protection"]=verify_protection(raw,config)
+    return result
 
 
 def verify_pair(config, before, after, base, apics, bsp):
@@ -255,14 +481,23 @@ def verify_pair(config, before, after, base, apics, bsp):
             before["host_ns"]<after["host_ns"] and before["threads"]==after["threads"] and len(before["threads"])==config["cpus"] and
             len({tuple(t) for t in before["threads"]})==config["cpus"] and before["thread"]==after["thread"] and
             before["thread"] in before["threads"],"Wrong actual session boundary or thread set")
+    require(config.get("base",base)==base,"Wrong protection relocation base")
+    config=dict(config,base=base)
     a,b=decode(before,config),decode(after,config)
     require(a["apics"]==b["apics"]==sorted(apics) and a["bsp"]==b["bsp"]==bsp and a["allocator"]==b["allocator"],"Changed hardware/allocator identity")
     require({k:v for k,v in a["geometry"].items() if k!="next_word"}=={k:v for k,v in b["geometry"].items() if k!="next_word"} and
             before["bitmap"]==after["bitmap"] and before["refs"]==after["refs"] and
             before["regions"]==after["regions"],"Physical frame/reference leak, changed region map or unexpected free across session")
-    return dict(contract=CONTRACT,result="pass",source_commit=config["commit"],source_tree=config["tree"],signed_sha256=config["signed_sha256"],
+    result=dict(contract=CONTRACT,result="pass",source_commit=config["commit"],source_tree=config["tree"],signed_sha256=config["signed_sha256"],
                 allocator_layout=ALLOCATOR_LAYOUT,apics=a["apics"],bsp=bsp,available=a["geometry"]["available"],
                 bitmap_sha256=a["bitmap_sha256"],refs_sha256=a["refs_sha256"],regions_sha256=a["regions_sha256"])
+    if "protection_contract" in config:
+        require(a["protection"]==b["protection"] and
+                before["protection"]["boot_info_address"]==after["protection"]["boot_info_address"] and
+                before["protection"]["boot_info"]==after["protection"]["boot_info"],
+                "Changed permanent supervisor mappings or boot handoff")
+        result["supervisor_protection"]=a["protection"]
+    return result
 
 
 def read_proof(destination, config, roster, cpu_ids, bsp):
@@ -374,7 +609,9 @@ def capture_gdb():
         return bytes(gdb.selected_inferior().read_memory(addr,length))
     def reg(name):
         return int(gdb.parse_and_eval("$"+name)) & ((1<<64)-1)
+    boot_info_address=None
     def snapshot(point):
+        nonlocal boot_info_address
         threads=gdb.selected_inferior().threads()
         require(len(threads)==config["cpus"] and all(t.is_stopped() for t in threads),"Not an all-stop guest capture")
         pc,sp,gs=reg("rip"),reg("rsp"),reg("gs_base")
@@ -392,7 +629,61 @@ def capture_gdb():
                  rx_sha256=sha(read(base+config["rx"]["va"],config["rx"]["filesz"])),
                  bitmap=read(g["free"][0],g["free"][1]*8).hex(),refs=read(g["refs"][0],g["refs"][1]*2).hex(),
                  regions=read(g["regions"][0],g["regions"][1]*8).hex())
-        if point=="entry": raw["return_pc"]=int.from_bytes(read(sp,8),"little")
+        if point=="entry":
+            raw["return_pc"]=int.from_bytes(read(sp,8),"little")
+            # shell(platform, info) has two reference arguments in the
+            # native x86-64 Rust call. Validate the actual second argument
+            # against the complete handoff and active bootstrap stack.
+            boot_info_address=reg("rsi")
+        selected=gdb.selected_thread()
+        controls=[]
+        try:
+            for thread in threads:
+                thread.switch()
+                controls.append(dict(thread=list(thread.ptid),gs=reg("gs_base"),rsp=reg("rsp"),
+                    cs=reg("cs"),cr0=reg("cr0"),cr3=reg("cr3"),cr4=reg("cr4"),efer=reg("efer")))
+        finally:
+            selected.switch()
+        p=dict(contract=PROTECTION_CONTRACT,boot_info_address=boot_info_address,controls=controls,
+               physical_mode=[],tss={})
+        raw["protection"]=p
+        require(0<boot_info_address<=config["ram"]-l["BootInfo"]["size"],"Invalid shell BootInfo argument")
+        def packet(command,expected):
+            reply=gdb.execute("maintenance packet "+command,to_string=True)
+            match=re.search(r'(?m)^received:\s*"([^"]+)"\s*
+        save(out/("frames-"+point+".json"),raw)
+    for point in ("entry","returned"):
+        bp=gdb.Breakpoint(f"*{base+sites[point]:#x}",type=gdb.BP_HARDWARE_BREAKPOINT,internal=True)
+        gdb.execute("continue",to_string=True)
+        snapshot(point); bp.delete()
+        # The ordinary observer remains unchanged. Only the separately staged
+        # preemption driver may request an additional read-only runtime proof.
+        if point=="entry" and os.environ.get("AGENTOS_PREEMPTION_OBSERVER"):
+            script=Path(os.environ["AGENTOS_PREEMPTION_OBSERVER"])
+            spec=importlib.util.spec_from_file_location("runtime_preemption_observer",script)
+            observer=importlib.util.module_from_spec(spec); spec.loader.exec_module(observer)
+            observer.observe_gdb(config,out)
+    gdb.execute("detach",to_string=True)
+
+
+if __name__=="__session_frames_gdb__":
+    capture_gdb()
+,reply)
+            require(match is not None and match[1]==expected,"Unexpected QEMU physical-memory mode response")
+            p["physical_mode"].append(match[1])
+        packet("qqemu.PhyMemMode","0")
+        packet("Qqemu.PhyMemMode:1","OK")
+        try:
+            packet("qqemu.PhyMemMode","1")
+            p["boot_info"]=read(boot_info_address,l["BootInfo"]["size"]).hex()
+            for pointer in pointers:
+                tss=field(bytes.fromhex(cpus[str(pointer)]),c,"rsp0")-4
+                require(0<tss<=config["ram"]-104,"Invalid physical TSS")
+                p["tss"][str(pointer)]=read(tss,104).hex()
+            _,p["tables"]=inspect_protection(raw,config,read)
+        finally:
+            packet("Qqemu.PhyMemMode:0","OK")
+            packet("qqemu.PhyMemMode","0")
         decode(raw,config)
         save(out/("frames-"+point+".json"),raw)
     for point in ("entry","returned"):
