@@ -535,3 +535,34 @@ fn count_latch_never_qualifies_stale_wrapped_increasing_or_unloaded_values() {
     assert_eq!(error.stage,pit::Stage::LatchStartLate);
     assert_eq!(model.control&3,0);
 }
+
+#[test]
+fn actual_conflicting_accepted_edge_and_wide_window_must_fail_closed() {
+    // No-ACPI KVM 2 CPU, job 142420088953, 2026-12-01. The first
+    // individually precise observation is incompatible with the second
+    // and the third wide physical interval. A long internal read does not
+    // authorize subtracting time, discarding a precise result or retrying.
+    let rows = [
+        [0x443d1fc8d,0x443d26a22,0x44f786237,0x44f792916],
+        [0x44f7d4c6c,0x44f7dba63,0x456c6c507,0x456c789cb],
+        [0x456cbaaa4,0x456cc67d9,0x45e15370e,0x45e164fa8],
+    ];
+    let ns=59_660u64*1_000_000_000/1_193_182;
+    let caps=tsc::Capabilities{available:true,invariant:true,nominal_hz:None};
+    let mut rates=[0u64;3];
+    for (i,[a,b,c,d]) in rows.into_iter().enumerate() {
+        let lo=c-b; let hi=d-a;
+        let width=(hi-lo) as u128*1_000_000;
+        let limit=((hi+lo)/2) as u128*960;
+        assert_eq!(width<=limit,i<2);
+        rates[i]=tsc::measured_rate(tsc::Observation{
+            before_start:a,after_start:b,before_end:c,after_end:d,reference_ns:ns,
+        }).unwrap();
+    }
+    assert_eq!(rates[..2],[3_909_257_188,2_445_295_624]);
+    let discarded=pit::DiscardedWindow{window:3,attempt:3,values:rows[2],
+        reference_ticks:59_660,stage:pit::Stage::EdgeUncertain};
+    assert!(!discarded.compatible_with(rates[0]));
+    assert!(discarded.compatible_with(rates[1]));
+    assert_eq!(tsc::qualified_rate_checked(caps,rates),Err(tsc::CalibrationFault::RateSpread));
+}

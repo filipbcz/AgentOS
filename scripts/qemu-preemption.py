@@ -85,8 +85,11 @@ def load_segments(data):
 
 def client_windows(symbol_file,client,cpus):
     symbols={}
+    failed=[]
     for line in capture("nm","-n",symbol_file).splitlines():
         fields=line.split()
+        if len(fields)==3 and fields[2]=="failed":
+            failed.append(int(fields[0],16))
         if len(fields)==3 and fields[2].startswith("window_"):
             require(fields[2] not in symbols,"Duplicate user window symbol")
             symbols[fields[2]]=int(fields[0],16)
@@ -99,6 +102,13 @@ def client_windows(symbol_file,client,cpus):
         require(len(values)==1,"Worker window outside actual executable segment")
         return values[0]
     tags,iterations=observer.profile(cpus)
+    require(len(failed)==1,"Missing actual worker failure target")
+    def failure_branch(address):
+        op=at(address,2)
+        if op[0]==0x74:
+            return address+2+int.from_bytes(op[1:],"little",signed=True)
+        require(op==bytes.fromhex("0f84"),"Missing actual AC failure branch")
+        return address+6+int.from_bytes(at(address+2,4),"little",signed=True)
     require(set(symbols)=={"window_"+label+"_"+end for label in tags for end in ("begin","end")},
             "Missing actual compiled worker window")
     windows={}
@@ -106,8 +116,11 @@ def client_windows(symbol_file,client,cpus):
         lo,hi=(symbols["window_"+label+"_"+end] for end in ("begin","end"))
         require(hi-lo==7 and lo//4096==(hi-1)//4096 and at(lo,7).hex()=="f39048ffc975f9","Wrong syscall-free loop bytes")
         setup=(bytes.fromhex("49ba")+struct.pack("<Q",a)+bytes.fromhex("49be")+struct.pack("<Q",b)+
-               bytes.fromhex("66490f6ec266490f6ece660f6cc1664d0f6efe66490f6eca66440f6cf9b9")+struct.pack("<I",iterations))
-        require(at(lo-len(setup),len(setup))==setup,"Wrong actual GPR/XMM/RCX setup: "+label)
+               bytes.fromhex("66490f6ec266490f6ece660f6cc1664d0f6efe66490f6eca66440f6cf9"+
+                             "9c48810c24000004009db9")+struct.pack("<I",iterations))
+        require(at(lo-len(setup),len(setup))==setup,"Wrong actual GPR/XMM/AC/RCX setup: "+label)
+        require(at(hi,7)==bytes.fromhex("9c58a900000400") and failure_branch(hi+7)==failed[0],
+                "Wrong actual post-window AC verification: "+label)
         windows[label]=[lo,lo+2,lo+5]
     require(len({pc for pcs in windows.values() for pc in pcs})==3*len(tags),"Worker windows overlap")
     return windows

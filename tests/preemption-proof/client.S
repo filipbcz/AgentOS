@@ -360,6 +360,12 @@ worker_\label:
      * test. Its host verifier authenticates this exact immediate and
      * requires all six consecutive local timer switches and real exits.
      * Keep historical builds without the explicit profile unchanged. */
+    /* AC is user-modifiable. Keep it set during the whole aligned,
+     * syscall-free register loop. The real timer must save it for CPL3
+     * but must clear live AC before running supervisor code. */
+    pushfq
+    orq $0x40000,(%rsp)
+    popfq
     mov $PREEMPT_RUNTIME_ITERATIONS,%ecx
 #elif defined(PREEMPT_CPUS) && (PREEMPT_CPUS == 4 || PREEMPT_CPUS == 8)
     mov $0x100000,%ecx
@@ -372,6 +378,12 @@ window_\label\()_begin:
     dec %rcx
     jnz window_\label\()_begin
 window_\label\()_end:
+#ifdef PREEMPT_RUNTIME_ITERATIONS
+    pushfq
+    pop %rax
+    test $0x40000,%eax
+    jz failed
+#endif
     /* Independent literal checks, with no reinitialization after the loop. */
     movabs $\a,%rax
     cmp %rax,%r10
@@ -419,6 +431,17 @@ window_\label\()_end:
 #endif
     mov $SYS_GETPID,%eax
     syscall
+#ifdef PREEMPT_RUNTIME_ITERATIONS
+    /* Also prove ordinary syscall return preserves the user's AC. Do not
+     * carry it into the unrelated report formatting/copy code. */
+    pushfq
+    pop %r11
+    test $0x40000,%r11d
+    jz failed
+    pushfq
+    andq $-262145,(%rsp)
+    popfq
+#endif
     REPORT ok_\label,%rax
     jmp success
 #ifdef PREEMPT_CPUS

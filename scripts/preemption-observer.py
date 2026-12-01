@@ -15,13 +15,15 @@ spec=importlib.util.spec_from_file_location("preemption_layout",HERE/"preemption
 layout=importlib.util.module_from_spec(spec); spec.loader.exec_module(layout)
 require=layout.require
 word=layout.word
-CONTRACT="external-runtime-preemption-v2"
+CONTRACT="external-runtime-preemption-v3-ac"
+PREVIOUS_CONTRACT="external-runtime-preemption-v2"
 HISTORICAL_CONTRACT="external-runtime-preemption-v1"
+AC=1<<18
 CHAIN=6
 
 
 def profile(cpus,contract=CONTRACT):
-    require(cpus in (1,2,4,8) and contract in (CONTRACT,HISTORICAL_CONTRACT),"Unsupported evidence profile")
+    require(cpus in (1,2,4,8) and contract in (CONTRACT,PREVIOUS_CONTRACT,HISTORICAL_CONTRACT),"Unsupported evidence profile")
     tags={chr(65+i): ([0x76543210fedcba98,0x8877665544332211] if i==1 else
           [0x1122334455667788^(i*0x0101010101010101),0x89abcdef01234567^(i*0x0001000100010001)])
           for i in range(2*cpus)}
@@ -78,7 +80,7 @@ def thread_index(response):
 def bind(config,ready):
     n=config["cpus"]; p=config["preflight"]; c=p["layout"]["cpu"]
     qmp=qmp_map(config["qmp"],n)
-    require(config["contract"] in (CONTRACT,HISTORICAL_CONTRACT) and p["contract"]=="preemption-layout-v1" and
+    require(config["contract"] in (CONTRACT,PREVIOUS_CONTRACT,HISTORICAL_CONTRACT) and p["contract"]=="preemption-layout-v1" and
             ready["site"]==config["base"]+p["sites"]["site"] and ready["hardware"] is True and
             ready["runtime"]==1 and ready["online"]==n and ready["rx_sha256"]==p["rx"]["sha256"] and
             ready["threads"]==n and type(ready["armed_ns"]) is int and ready["armed_ns"]>0,
@@ -133,6 +135,10 @@ class Scan:
                 word(image,c["self_address"])==cpu and word(image,c["apic"],4)==apic and
                 word(image,c["ready"],1)==1 and row["irq"]==word(image,c["irq"])>0,
                 "Wrong actual runtime IRQ stop, order or CPU identity")
+        if self.config["contract"]==CONTRACT:
+            # Applies to every real timer stop, not just the selected
+            # worker chains. An AC violation cannot be filtered away.
+            require(row["eflags"]&AC==0,"Actual supervisor timer return retains AC")
         self.seen+=1; self.last_ns=row["host_ns"]
         irq=row["irq"]; previous=self.last_irq.get(apic)
         stop={k:v for k,v in row.items() if k not in ("seq","host_ns")}
@@ -155,6 +161,10 @@ class Scan:
             pages={int(a):raw(v,self.layout["page"]["size"]) for a,v in row["pages"].items()}
             require(len(pages)==len(row["pages"]),"Duplicate raw page identity")
             a,b=layout.switch_pair(self.layout,image,pages,row,self.windows,self.tags,self.iterations,self.config["ram"])
+            if self.config["contract"]==CONTRACT:
+                flags=self.layout["context"]["flags"]
+                require(all(word(bytes.fromhex(v["context"]),flags)&AC for v in (a,b)),
+                        "Interrupted user context lost AC")
             if self.identities is not None:
                 require(all((v["pid"],v["parent"],v["cr3"])==tuple(self.identities[v["label"]]) for v in (a,b)),
                         "Foreign worker identity")

@@ -50,6 +50,7 @@ def sequence(n):
             a,b=tags[label]
             for off2,val in ((632,windows[label][0]),(512+56,a),(512+8,b),(160,a),(168,b),(400,b),(408,a)):
                 put(ctx,off2,val)
+            put(ctx,l["context"]["flags"],o.word(ctx,l["context"]["flags"])|o.AC)
             contexts.append(ctx); addresses.append(stack)
             ids[label]=(pid,4,cr3)
         states.append((cpu,page_addr,page,contexts,addresses,addr,apic,ptid))
@@ -98,6 +99,31 @@ class FreshObserverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             o.verify(c,r,rows,ids,bounds)
         self.assertEqual(len(o.verify(dict(c,contract=o.HISTORICAL_CONTRACT),r,rows,ids,bounds)),2)
+
+    def test_user_ac_preserved_but_kernel_ac_cleared(self):
+        c,r,rows,ids,bounds=sequence(2)
+        for key in ("out_context","next_context"):
+            changed=copy.deepcopy(rows)
+            raw=bytearray.fromhex(changed[2][key])
+            put(raw,c["preflight"]["layout"]["context"]["flags"],0x202)
+            changed[2][key]=raw.hex()
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                o.verify(c,r,changed,ids,bounds)
+        changed=copy.deepcopy(rows)
+        changed[0]["eflags"]|=o.AC
+        with self.assertRaisesRegex(ValueError,"Actual supervisor timer return retains AC"):
+            o.verify(c,r,changed,ids,bounds)
+        # Historical v2 raw records had no AC challenge. Replay their
+        # original requirements, never relabel them as the current proof.
+        changed=copy.deepcopy(rows)
+        for row in changed:
+            for key in ("out_context","next_context"):
+                raw=bytearray.fromhex(row[key])
+                put(raw,c["preflight"]["layout"]["context"]["flags"],0x202)
+                row[key]=raw.hex()
+        with self.assertRaises(ValueError):
+            o.verify(c,r,changed,ids,bounds)
+        self.assertEqual(len(o.verify(dict(c,contract=o.PREVIOUS_CONTRACT),r,changed,ids,bounds)),2)
 
     def test_disjoint_complete_real_shape_all_profiles(self):
         for cpus in (1,2,4,8):
