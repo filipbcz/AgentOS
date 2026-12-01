@@ -29,7 +29,7 @@ def payload_digest(pid,epoch,sequence):
         h=((h^byte)*1099511628211)&MASK
     return h
 
-def verify_prefix(data,shell,shell_cr3,prior,apics,*,passive_idle=False):
+def verify_prefix(data,shell,shell_cr3,prior,apics,*,passive_idle=False,timed_wake=False):
     """Consume exactly the foreground command, actual child exits, and reply."""
     require(len(apics) in (4,8),"SMP soak needs actual 4/8 CPU roster")
     cpus=len(apics)
@@ -149,7 +149,13 @@ def verify_prefix(data,shell,shell_cr3,prior,apics,*,passive_idle=False):
         windows.append({"window":first//WINDOW_EPOCHS,"start":start+first*EPOCH_MS,
                         "end":start+(first+WINDOW_EPOCHS)*EPOCH_MS,"apics":sorted(covered),
                         "stable_samples":stable_samples,"overlap":overlaps})
-    owner,release,number,limit=fields("RELEASE","PID MS COUNT DEADLINE")
+    require(not timed_wake or passive_idle,"Timed worker wake requires the explicit quiet-window contract")
+    wake=None
+    if timed_wake:
+        owner,release,number,limit,wake=fields("RELEASE","PID MS COUNT DEADLINE WAKE")
+        require(wake==release+2000 and wake<deadline,"Invalid bounded worker wake deadline")
+    else:
+        owner,release,number,limit=fields("RELEASE","PID MS COUNT DEADLINE")
     require(owner==root and number==count and limit==deadline and
             max(last_rx,max(d["ms"] for d in done.values()))<=release<deadline,
             "Premature release or missing live worker roster")
@@ -170,7 +176,7 @@ def verify_prefix(data,shell,shell_cr3,prior,apics,*,passive_idle=False):
                     "Foreign, duplicated or failed worker exit")
             exits[pid]=cr3
     owner,empty,finish=fields("FINAL","PID EMPTY MS")
-    require(owner==root and empty==((-10)&MASK) and release<=finish<deadline,
+    require(owner==root and empty==((-10)&MASK) and (wake if timed_wake else release)<=finish<deadline,
             "Incomplete bounded final collection")
     match=EXIT.fullmatch(line())
     require(match is not None,"Missing real foreground owner exit")
@@ -182,6 +188,7 @@ def verify_prefix(data,shell,shell_cr3,prior,apics,*,passive_idle=False):
     return pos+len(reply),{"contract":"sustained-smp-v1","root_pid":root,"parent_pid":shell,
         "root_cr3":cr3,"worker_pids":pids,"worker_cr3":exits,"start_ms":start,"end_ms":end,
         **({"guest_idle":quiet} if passive_idle else {}),
+        **({"guest_timed_wake":{"deadline_ms":wake,"successful_worker_exits":len(exits)}} if timed_wake else {}),
         "deadline_ms":deadline,"released_ms":release,"finish_ms":finish,"duration_ms":DURATION,
         "windows":windows,"samples":sum(len(x) for x in all_samples),
         "payload_bytes":sum(len(x) for x in all_samples)*PAYLOAD,

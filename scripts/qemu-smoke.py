@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--guest-oom",action="store_true",help="Explicit bounded 256 MiB HPET TCG signed pair only")
     parser.add_argument("--smp-soak",action="store_true",help="Explicit separate signed 60-second runtime test, only with --basic-smp-cpus")
     parser.add_argument("--session-frames",action="store_true",help="Read-only external allocator proof at real PID1 session boundaries")
+    parser.add_argument("--observe-kvm-idle",action="store_true",help="Qualify unprivileged KVM runtime idle observation on the matched direct control")
     parser.add_argument("--timeout", type=int, default=720)
     parser.add_argument("--ovmf-code", type=Path, required=True)
     parser.add_argument("--ovmf-vars", type=Path, required=True)
@@ -310,7 +311,7 @@ def drive_managed_test(process,capture,serial,variant):
 
 def run_session(process, capture, qmp, destination, runtime_process_regression=False,
                 supervisor_image=None, guest_oom=False, smp_soak=False, managed_test=None, *, external_frames=False,
-                idle_window=None):
+                idle_window=None,kvm_idle=None):
     serial = destination / "com1.log"
     children = list(session.SHELL_START.finditer(serial.read_bytes()))
     if len(children) != 1:
@@ -420,6 +421,8 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
         if step["screenshot"]:
             qmp.screenshot(destination / "keyboard-before.ppm")
         offset = serial.stat().st_size
+        if kvm_idle is not None and step["command"]=="idle":
+            kvm_idle.snapshot("native_idle_before")
         print(f"QEMU session: {step['transport']} {step['command']!r}", flush=True)
         if step["transport"] == "keyboard":
             qmp.keyboard(step["command"])
@@ -429,6 +432,10 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
         wait_session(process, capture, serial,
                      lambda data: pattern.search(session.without_kernel_events(data[offset:])),
                      step["command"], 45 if step["command"] == "idle" else 30)
+        if kvm_idle is not None and step["command"]=="idle":
+            observed=serial.read_bytes()[offset:]
+            kvm_idle.record["native_idle_record"]=dict(offset=offset,length=len(observed),sha256=hashlib.sha256(observed).hexdigest())
+            kvm_idle.snapshot("native_idle_after")
         if step["wait_exits"]:
             wait_session(process, capture, serial,
                          lambda data: len(list(session.EXIT.finditer(data[offset:]))) >= step["wait_exits"],
@@ -449,6 +456,11 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
 def boot(args):
     basic_smp=getattr(args,"basic_smp",False)
     smp_soak=getattr(args,"smp_soak",False)
+    qualify_kvm_idle=getattr(args,"observe_kvm_idle",False)
+    if qualify_kvm_idle and (args.accel!="kvm" or not args.no_hpet or not args.session or basic_smp or smp_soak or
+                             getattr(args,"x2apic",False) or getattr(args,"supervisor_image",None) is not None or
+                             getattr(args,"runtime_process_regression",False) or getattr(args,"managed_test",None) is not None):
+        raise ValueError("KVM idle qualification needs the existing ordinary direct no-HPET signed control")
     # Every real interactive session must now have independent allocator proof.
     # Retain the old option for the existing invocation scripts.
     if getattr(args,"session_frames",False) and not args.session:
@@ -516,7 +528,7 @@ def boot(args):
     if smp_soak:
         soak_image=load("smp_soak_image","smp-soak-image.py")
         image_path="build/smp-soak-staging/test.efi"
-        identity=soak_image.verify_image(root,root/image_path,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True)
+        identity=soak_image.verify_image(root,root/image_path,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True,timed_wake=True)
         image_sha=identity["signed_sha256"]
     profile = f"qemu-cpu{args.cpus}"
     if args.memory_mib != 256:
@@ -574,9 +586,10 @@ def boot(args):
     if evidence.sha256(copied) != image_sha:
         raise RuntimeError("EFI on QEMU ESP differs from the signed build output")
     if basic_smp:
-        identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True) if smp_soak
+        identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True,timed_wake=True) if smp_soak
                   else basic.verify_image(root,copied,commit,contract=basic_archive))
     frame_observer=frame_proof=None
+    kvm_idle=kvm_observation=None
     if observe_frames:
         frames=load("session_frames_evidence","session-frames-evidence.py")
         frame_observer=frames.SessionObserver(root,destination,commit,image_sha,args.cpus,args.accel,
@@ -702,13 +715,23 @@ def boot(args):
                         frame_observer.ready(qmp)
                     qmp.screenshot(destination / "shell-screen.ppm")
                     console.verify(destination / "shell-screen.ppm", aLevel="info", aOutput="both")
+                    if qualify_kvm_idle:
+                        backend=load("passive_kvm_idle","kvm-idle-trace.py")
+                        idle_sites=load("passive_idle_sites","idle-trace.py").prepare(root,frame_observer.config)
+                        if qmp.execute("query-status")["running"] is not True:
+                            raise RuntimeError("KVM not running before passive observation")
+                        kvm_idle=backend.Observer(root,destination,qmp,process.pid,frame_observer.roster,idle_sites,
+                                                  frame_observer.config["base"])
+                        kvm_idle.quiet(process,serial_capture,serial)
                     if smp_soak:
                         if qmp.execute("query-status")["running"] is not True:
                             raise RuntimeError("QEMU not running before passive idle")
                         idle_window["qemu_pid"]=process.pid
                     if args.session:
                         run_session(process, serial_capture, qmp, destination,
-                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test,external_frames=True,idle_window=idle_window)
+                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test,external_frames=True,idle_window=idle_window,kvm_idle=kvm_idle)
+                    if kvm_idle is not None:
+                        kvm_observation=kvm_idle.finish()
                     if observe_frames:
                         frame_proof=frame_observer.finish(serial.read_bytes())
                     run_succeeded = True
@@ -762,6 +785,8 @@ def boot(args):
                           file=sys.stderr, flush=True)
             raise
         finally:
+            if kvm_idle is not None:
+                kvm_idle.close()
             if frame_observer is not None:
                 frame_observer.close()
             if qmp is not None:
@@ -815,7 +840,7 @@ def boot(args):
                                                      else session.current_service_cli(supervisor_image)),
                                         aManagedTest=managed_test,aManagedAdoption=managed_test=="test",
                                         aManagedOomLayout=managed_oom_layout,
-                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True,aDirectPid1=True,aExternalFrames=True,aPassiveIdle=smp_soak)
+                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True,aDirectPid1=True,aExternalFrames=True,aPassiveIdle=smp_soak,aTimedWake=smp_soak)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":
@@ -875,6 +900,24 @@ def boot(args):
         "com1_sha256": evidence.sha256(serial),
         "firmware_vars_sha256_after_boot": evidence.sha256(vm_vars),
     }
+    if qualify_kvm_idle:
+        if kvm_observation is None or kvm_observation["result"] not in ("observed","blocked"):
+            raise RuntimeError("Missing actual KVM observation result")
+        if (kvm_observation["sites"]["signed_sha256"]!=image_sha or
+                kvm_observation["sites"]["source_commit"]!=commit or
+                kvm_observation["sites"]["kernel_sha256"]!=frame_observer.config["kernel_sha256"] or
+                set(c["apic-id"] for c in kvm_observation["roster"]["cpus"])!=set(apics)):
+            raise RuntimeError("Wrong actual KVM observation identity")
+        native=kvm_observation["native_idle_record"]
+        raw=serial.read_bytes()[native["offset"]:native["offset"]+native["length"]]
+        if hashlib.sha256(raw).hexdigest()!=native["sha256"] or not session.IDLE.search(raw):
+            raise RuntimeError("Missing actual native idle command interval")
+        if session.verify_idle(raw,args.cpus)!=session_result["idle"]:
+            raise RuntimeError("KVM native idle replay differs")
+        kvm_observation["native_idle"]=session_result["idle"]
+        (destination/"kvm-idle-observation.json").write_text(json.dumps(kvm_observation,sort_keys=True,indent=2)+"\n")
+        receipt["kvm_idle_observation"]=kvm_observation
+        print("Actual KVM idle qualification:",json.dumps(kvm_observation,sort_keys=True),flush=True)
     if observe_frames:
         if frame_proof is None:
             raise RuntimeError("Missing external full-session frame proof")
@@ -885,7 +928,7 @@ def boot(args):
         after=destination/"esp-after.efi"
         after.unlink(missing_ok=True)
         subprocess.run(["mcopy","-i",f"{raw}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(after)],check=True)
-        after_identity=(soak_image.verify_image(root,after,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True) if smp_soak
+        after_identity=(soak_image.verify_image(root,after,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True,timed_wake=True) if smp_soak
                         else basic.verify_image(root,after,commit,contract=basic_archive))
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")

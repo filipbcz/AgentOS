@@ -94,6 +94,25 @@ class SoakTests(unittest.TestCase):
                 check(bad)
         with self.assertRaises(v.VerificationError):
             check(full,False)
+        # Historical quiet-only data remains replayable. The new contract
+        # requires an actual distinct timed-worker release and late collection.
+        release=re.search(rb"AGENTOS TEST SMP SOAK RELEASE [^\r\n]+",full)
+        self.assertIsNotNone(release)
+        released=int(re.search(rb" MS=([0-9a-f]{16})",release[0])[1],16)
+        wake=released+2000
+        updated=full.replace(release[0],release[0]+f" WAKE={wake:016x}".encode(),1)
+        updated=re.sub(rb"(AGENTOS TEST SMP SOAK FINAL [^\r\n]* MS=)[0-9a-f]{16}",
+                       lambda m:m[1]+f"{wake+1:016x}".encode(),updated)
+        def timed(raw):
+            return v.verify_prefix(raw,9,0x300000,{1,2,9},apics,passive_idle=True,timed_wake=True)
+        _,proof,_=timed(updated)
+        self.assertEqual(proof["guest_timed_wake"],dict(deadline_ms=wake,successful_worker_exits=6))
+        for bad in (full,updated.replace(f"WAKE={wake:016x}".encode(),f"WAKE={wake+1:016x}".encode()),
+                    updated.replace(f"MS={wake+1:016x}".encode(),f"MS={wake-1:016x}".encode())):
+            with self.assertRaises(v.VerificationError):
+                timed(bad)
+        with self.assertRaises(v.VerificationError):
+            check(updated)
 
     def test_missing_apic_and_moved_samples_do_not_count(self):
         for n in (4,8):

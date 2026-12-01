@@ -486,8 +486,9 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False,aDirectPid1=False,aExternalFrames=False,aPassiveIdle=False):
+           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False,aDirectPid1=False,aExternalFrames=False,aPassiveIdle=False,aTimedWake=False):
     require(not aPassiveIdle or aSmpSoak,"Passive idle requires its separate signed soak workload")
+    require(not aTimedWake or aPassiveIdle,"Timed worker wake requires the explicit quiet-window contract")
     require(not aExternalFrames or aDirectPid1,"External frames require direct PID1")
     require(not aSystemIdentity or aInput is not None,"System identity evidence requires actual transmitted bytes")
     require(aManagedTest in (None,"control","test"),"Unknown managed test variant")
@@ -655,7 +656,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         try:
             pConsumed,pSoak,pNewPids=verifier.verify_prefix(
                 pInteractive,pShell,int(pShellExits[0][2],16),pPrior,
-                bootCpuRoster(aLog,aCpus,aBasicSmp=True),passive_idle=aPassiveIdle)
+                bootCpuRoster(aLog,aCpus,aBasicSmp=True),passive_idle=aPassiveIdle,timed_wake=aTimedWake)
         except verifier.VerificationError as e:
             raise VerificationError(f"Invalid sustained SMP evidence: {e}") from e
         pSoakLog=pInteractive[:pConsumed]

@@ -4,7 +4,7 @@
 #include "../../user/abi.h"
 
 enum { maxWorkers=10, epochs=30, epochMs=2000, durationMs=60000,
-       setupMs=20000, startDelayMs=2000, finishGraceMs=15000, payloadBytes=128,
+       setupMs=20000, startDelayMs=2000, finishGraceMs=15000, postWakeMs=2000, payloadBytes=128,
        readyKind=1, sampleKind=2, doneKind=3, goKind=4, stopKind=5 };
 typedef unsigned long U;
 struct Stats { U version,apic,cpus,moves,total,wakeups,pid,parent; };
@@ -14,7 +14,7 @@ struct Message {
     unsigned char payload[payloadBytes];
 };
 struct Incoming { struct ipc_peer peer; struct Message body; };
-struct Gate { U kind,start,end,deadline; };
+struct Gate { U kind,start,end,deadline,wake; };
 struct GateIn { struct ipc_peer peer; struct Gate body; };
 _Static_assert(sizeof(struct Stats)==64 && sizeof(struct Message)<=IPC_MAX_MESSAGE,"ABI sizes");
 _Static_assert(3+2*maxWorkers<=32,"descriptor capacity");
@@ -150,7 +150,7 @@ static void worker(unsigned slot) {
     if (!sendBounded(gChannels[slot][1],&m,sizeof(m),gSetupLimit)) terminate(103);
     struct Gate gate;
     if (!receiveGate(slot,pid,&work,goKind,gSetupLimit,&gate) ||
-        gate.end!=gate.start+durationMs || gate.deadline!=gate.end+finishGraceMs) terminate(104);
+        gate.end!=gate.start+durationMs || gate.deadline!=gate.end+finishGraceMs || gate.wake!=0) terminate(104);
     for (unsigned e=0;e<epochs;++e) {
         U base=gate.start+(U)e*epochMs, stamp;
         /* Busy computation in the gaps is intentional test load. Neither
@@ -179,7 +179,16 @@ static void worker(unsigned slot) {
     struct Gate stop;
     if (!receiveGate(slot,pid,&work,stopKind,gate.deadline,&stop) ||
         stop.start!=gate.start || stop.end!=gate.end || stop.deadline!=gate.deadline ||
+        stop.wake<=stop.end || stop.wake>=stop.deadline ||
         !closeFd(gChannels[slot][1])) terminate(113);
+    /* Reuse the already live workers for a real timed wait. No affinity,
+     * synthetic interrupt or extra task. The host still observes the actual
+     * HLT-to-timer transition independently on every vCPU. */
+    t=now();
+    if (t<0 || (U)t>=stop.wake ||
+        os_call(SYS_SLEEP_UNTIL,stop.wake,0,0)!=0) terminate(114);
+    t=now();
+    if (t<0 || (U)t<stop.wake || (U)t>=stop.deadline) terminate(115);
     terminate(0);
 }
 
@@ -263,7 +272,7 @@ static int scenario(void) {
     t=now();
     if (t<0 || (U)t>=gSetupLimit) return 131;
     struct Gate gate={goKind,(U)t+startDelayMs,(U)t+startDelayMs+durationMs,
-                      (U)t+startDelayMs+durationMs+finishGraceMs};
+                      (U)t+startDelayMs+durationMs+finishGraceMs,0};
     gGateLimit=gate.deadline;
     if (!REPORT("GO","PID MS START END DEADLINE",gRoot,(U)t,gate.start,gate.end,gate.deadline)) return 132;
     for (unsigned i=0;i<gWorkers;++i)
@@ -316,7 +325,9 @@ static int scenario(void) {
     if (os_call(SYS_CHILD_AFTER,cursor,0,0)!=-10) return 144;
     t=now();
     if (t<0 || (U)t<gate.end || (U)t>=gate.deadline ||
-        !REPORT("RELEASE","PID MS COUNT DEADLINE",gRoot,(U)t,gWorkers,gate.deadline)) return 145;
+        gate.deadline-(U)t<=postWakeMs) return 145;
+    gate.wake=(U)t+postWakeMs;
+    if (!REPORT("RELEASE","PID MS COUNT DEADLINE WAKE",gRoot,(U)t,gWorkers,gate.deadline,gate.wake)) return 145;
     gate.kind=stopKind;
     for (unsigned i=0;i<gWorkers;++i)
         if (!sendBounded(gChannels[i][0],&gate,sizeof(gate),gate.deadline)) return 146;

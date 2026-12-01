@@ -74,10 +74,17 @@ jobs:
               if (observation["contract"]!="passive-tcg-idle-v1" or observation["result"]!="observed" or
                   observation["signed_sha256"]!=r["signed_efi_sha256"] or observation["source_commit"]!=r["source_commit"] or
                   {c["apic"] for c in observation["cpus"]}!=set(f["apics"]) or
-                  observation["guest_clock_verified"] is not True or observation["guest_tsc_residency_verified"] is not False):
+                  observation["guest_clock_verified"] is not True or observation["guest_tsc_residency_verified"] is not False or
+                  observation["all_timer_wakes"] is not True):
+                  # A tickless AP need not have a periodic scheduler timer.
+                  # The bounded native timed-worker phase must demonstrate
+                  # an actual timer-driven HLT wake on every real APIC.
                   raise SystemExit("Missing exact passive runtime observation")
               s=r["smp_soak"]
-              if s["duration_ms"]!=60000 or len(s["windows"])!=6 or s["samples"]!=30*(r["cpus"]+2):
+              if (s["duration_ms"]!=60000 or len(s["windows"])!=6 or s["samples"]!=30*(r["cpus"]+2) or
+                  s["guest_timed_wake"]["successful_worker_exits"]!=r["cpus"]+2 or
+                  s["guest_timed_wake"]["deadline_ms"]!=s["released_ms"]+2000 or
+                  s["finish_ms"]<s["guest_timed_wake"]["deadline_ms"]):
                   raise SystemExit("Incomplete sustained SMP proof")
               print("Actual sustained SMP evidence:",json.dumps({k:s[k] for k in ("root_pid","worker_pids","duration_ms","samples","payload_bytes","windows","finish_ms")},sort_keys=True))
           PY

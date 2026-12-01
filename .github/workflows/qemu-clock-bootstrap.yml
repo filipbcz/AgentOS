@@ -72,7 +72,7 @@ jobs:
             exit 1
           fi
           status=0
-          python3 scripts/qemu-smoke.py --cpus "$CPU_COUNT" --accel kvm --no-hpet --session \
+          python3 scripts/qemu-smoke.py --cpus "$CPU_COUNT" --accel kvm --no-hpet --session --observe-kvm-idle \
             --ovmf-code "$code" --ovmf-vars "$vars" --timeout 180 || status=1
           for profile in $CLOCK_PROFILES; do
             python3 scripts/qemu-no-acpi-timers.py --cpus "$CPU_COUNT" --accel kvm \
@@ -130,6 +130,7 @@ jobs:
             build/check/qemu-cpu${{ matrix.cpus }}-no-acpi-timers-session/*.efi
             build/check/qemu-cpu${{ matrix.cpus }}-no-acpi-timers-session/OVMF_VARS.secboot.fd
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-kvm-session/*.json
+            build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-kvm-session/kvm-idle-perf
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-kvm-session/*.log
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-kvm-session/*.ppm
             build/check/qemu-cpu${{ matrix.cpus }}-no-hpet-kvm-session/com1-input.bin
