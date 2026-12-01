@@ -127,9 +127,9 @@ impl Xhci{
         let op=self.op();let intr=self.intr();
         // Pages: command ring, event ring, ERST, DCBAA. No scratchpad pages
         // were accepted by capability validation. No device contexts yet.
-        ptr::write_volatile(self.pages[2].address() as *mut u64,self.bus[1]);
-        wr(self.pages[2].address()+8,EVENTS as u32);
-        wr(self.pages[2].address()+12,0);
+        ptr::write_volatile(crate::ram_map::ramAddress(self.pages[2].address()) as *mut u64,self.bus[1]);
+        wr(crate::ram_map::ramAddress(self.pages[2].address())+8,EVENTS as u32);
+        wr(crate::ram_map::ramAddress(self.pages[2].address())+12,0);
         // Publish all owned DMA memory, then enable mastering while the
         // controller is still halted. Writing ERSTBA starts event-ring
         // initialization; an xHC may fetch ERST immediately, not only at Run
@@ -159,7 +159,7 @@ impl Xhci{
     }
     unsafe fn pop(&mut self)->Result<Option<Trb>,Error>{
         self.healthy()?;
-        let entry=self.pages[1].address()+16*self.events.index();
+        let entry=crate::ram_map::ramAddress(self.pages[1].address())+16*self.events.index();
         let control=rd(entry+12);
         if !self.events.ready(control){return Ok(None);}
         fence(Ordering::Acquire);
@@ -182,8 +182,8 @@ impl Xhci{
     unsafe fn command(&mut self,kind:u8,slot:u8,slot_type:u8)->Result<u8,Error>{
         self.healthy()?;
         let (ticket,trb,link)=self.commands.submit(kind,slot,slot_type)?;
-        if let Some(link)=link{publish(self.pages[0].address()+16*(COMMANDS-1),link);}
-        publish(self.pages[0].address()+16*ticket.index,trb);
+        if let Some(link)=link{publish(crate::ram_map::ramAddress(self.pages[0].address())+16*(COMMANDS-1),link);}
+        publish(crate::ram_map::ramAddress(self.pages[0].address())+16*ticket.index,trb);
         fence(Ordering::SeqCst);
         wr(self.base+self.caps.doorbell,0);
         let mut result=None;

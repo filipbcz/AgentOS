@@ -43,8 +43,8 @@ pub struct Controller { pub cfg: usize, pub abar: usize }
 unsafe fn command(control: &Frame, bus: BusAddress, slot: usize, opcode: u8,
                   lba: u64, sectors: u16, to_device: bool, regions: &[(BusAddress, usize)]) {
     let offset = 1280 + slot * 256;
-    let header = control.address() + slot * 32;
-    let table = control.address() + offset;
+    let header = crate::ram_map::ramAddress(control.address()) + slot * 32;
+    let table = crate::ram_map::ramAddress(control.address()) + offset;
     ptr::write_bytes(header as *mut u8, 0, 32);
     ptr::write_bytes(table as *mut u8, 0, 128 + regions.len() * 16);
     write(header, 5 | ((to_device as u32) << 6) | ((regions.len() as u32) << 16));
@@ -171,7 +171,7 @@ impl Controller {
             let canary = stopped.ok_or(b"AHCI timeout scenario did not leave a command pending" as Error)?;
             let recovered = self.start(bus).and_then(|()| self.transfer(frames, &control, bus, mask, tag + 1, 2048, 8000));
             let intact = canary.iter().all(|page| (0..PAGE).all(|i|
-                ptr::read_volatile((page.address()+i) as *const u8) == 0x5a));
+                ptr::read_volatile(crate::ram_map::ramAddress(page.address()+i) as *const u8) == 0x5a));
             for page in canary { frames.release(page); }
             if !intact { return Err(b"AHCI late DMA after reclamation"); }
             match recovered? {
@@ -204,7 +204,7 @@ impl Controller {
         }
         let (mapping, spacer) = buffer(frames, mask)?;
         let pages = *mapping.pages();
-        let list = control.address();
+        let list = crate::ram_map::ramAddress(control.address());
         command(control, bus, 0, 0x25, u64::from(lba), 16, false, &mapping.addresses().map(|a| (a, PAGE)));
         write(p + IS, u32::MAX);
         let refs = |f: &Frames<'_>| pages.map(|a| f.references(a).unwrap_or(0));
@@ -270,7 +270,7 @@ impl Controller {
         if let Some((ci, status, tfd, fis, bytes)) = completion {
             for &page in mapping.pages() {
                 for i in 0..PAGE {
-                    hash = (hash ^ u32::from(ptr::read_volatile((page+i) as *const u8))).wrapping_mul(16777619);
+                    hash = (hash ^ u32::from(ptr::read_volatile(crate::ram_map::ramAddress(page+i) as *const u8))).wrapping_mul(16777619);
                 }
             }
             let _ = writeln!(Console, "AGENTOS DMA DONE TAG={tag} CI={ci:x} IS={status:x} TFD={tfd:x} FIS={fis:x} BYTES={bytes} FNV={hash:08x}\r");
@@ -291,7 +291,7 @@ impl Controller {
             frames.release(a); frames.release(b);
             Ok(Outcome::Done(hash))
         } else {
-            for page in [&a, &b] { ptr::write_bytes(page.address() as *mut u8, 0x5a, PAGE); }
+            for page in [&a, &b] { ptr::write_bytes(crate::ram_map::ramAddress(page.address()) as *mut u8, 0x5a, PAGE); }
             Ok(Outcome::Stopped([a, b]))
         }
     }

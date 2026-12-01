@@ -2,6 +2,7 @@
 #![no_main]
 
 use core::{arch::asm, panic::PanicInfo};
+mod ram_map;
 mod frames;
 mod stack;
 mod paging;

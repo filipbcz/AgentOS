@@ -71,7 +71,7 @@ impl<'a> Iterator for TaskPagesMut<'a> {
         if self.fNext == 0 { return None; }
         // Each frame is exclusively owned by one slot store and visited
         // once. Only slots are yielded to clients, never the links.
-        let pPage = unsafe { &mut *(self.fNext as *mut TaskPage) };
+        let pPage = unsafe { &mut *(crate::ram_map::ramAddress(self.fNext) as *mut TaskPage) };
         self.fNext = pPage.fNext;
         Some(pPage)
     }
@@ -84,7 +84,7 @@ impl TaskSlots {
         let mut pAddress = self.fHead;
         core::iter::from_fn(move || {
             if pAddress == 0 { return None; }
-            let pPage = unsafe { &*(pAddress as *const TaskPage) };
+            let pPage = unsafe { &*(crate::ram_map::ramAddress(pAddress) as *const TaskPage) };
             pAddress = pPage.fNext;
             Some(pPage)
         })
@@ -106,7 +106,7 @@ impl TaskSlots {
         pIndex.checked_add(PAGE_SLOTS).ok_or(-12isize)?;
         let pAddress = aFrames.alloc().ok_or(-12isize)?.into_address();
         unsafe {
-            let pPage = pAddress as *mut TaskPage;
+            let pPage = crate::ram_map::ramAddress(pAddress) as *mut TaskPage;
             ptr::addr_of_mut!((*pPage).fNext).write(0);
             let pSlots = ptr::addr_of_mut!((*pPage).fSlots).cast::<Option<Task>>();
             // Initialize in place; do not put a page-sized temporary on
@@ -114,7 +114,7 @@ impl TaskSlots {
             for pSlot in 0..PAGE_SLOTS { pSlots.add(pSlot).write(None); }
             let mut pLink = ptr::addr_of_mut!(self.fHead);
             while *pLink != 0 {
-                pLink = ptr::addr_of_mut!((*(*pLink as *mut TaskPage)).fNext);
+                pLink = ptr::addr_of_mut!((*(crate::ram_map::ramAddress(*pLink) as *mut TaskPage)).fNext);
             }
             pLink.write(pAddress);
         }
@@ -127,14 +127,14 @@ impl TaskSlots {
             let mut pLink = ptr::addr_of_mut!(self.fHead);
             let mut pTrailing = pLink;
             while *pLink != 0 {
-                let pPage = *pLink as *mut TaskPage;
+                let pPage = crate::ram_map::ramAddress(*pLink) as *mut TaskPage;
                 pLink = ptr::addr_of_mut!((*pPage).fNext);
                 if (&(*pPage).fSlots).iter().any(Option::is_some) { pTrailing = pLink; }
             }
             let mut pAddress = *pTrailing;
             pTrailing.write(0);
             while pAddress != 0 {
-                let pPage = pAddress as *mut TaskPage;
+                let pPage = crate::ram_map::ramAddress(pAddress) as *mut TaskPage;
                 assert!((&(*pPage).fSlots).iter().all(Option::is_none));
                 let pNext = (*pPage).fNext;
                 aFrames.release(Frame::from_owned_address(pAddress));

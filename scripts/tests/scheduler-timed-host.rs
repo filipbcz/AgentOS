@@ -3,6 +3,9 @@
 //! contents are outside this fixture (covered by the process/pager suite).
 #![allow(dead_code, unused_variables, non_snake_case)]
 
+#[path = "../../kernel/ram_map.rs"]
+mod ram_map;
+
 mod frames {
     use core::marker::PhantomData;
     use std::collections::BTreeSet;

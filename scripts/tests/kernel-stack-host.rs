@@ -2,6 +2,9 @@
 //! owned, aligned host pages. Only INVLPG is suppressed by cfg(test).
 #![allow(dead_code, non_snake_case)]
 
+#[path = "../../kernel/ram_map.rs"]
+mod ram_map;
+
 mod frames {
     use std::{marker::PhantomData, ptr};
 

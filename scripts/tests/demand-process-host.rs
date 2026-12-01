@@ -4,6 +4,9 @@
 //! Every tested byte travels through the actual kernel copy-in/copy-out.
 #![allow(dead_code, non_snake_case, non_upper_case_globals)]
 
+#[path = "../../kernel/ram_map.rs"]
+mod ram_map;
+
 use std::{cell::RefCell, marker::PhantomData, ptr, sync::{mpsc, Barrier, Mutex}, thread, time::Duration};
 
 const gPage: usize = 4096;
@@ -70,6 +73,8 @@ mod frames {
             self.fReferences[pIndex] = 1;
             Some(Frame(self.fPool[pIndex].0.as_ptr() as usize))
         }
+        pub fn alloc_user_frame(&mut self) -> Option<Frame> { self.alloc() }
+        pub fn alloc_user_zeroed(&mut self) -> Option<Frame> { self.alloc_zeroed() }
         pub fn alloc_zeroed(&mut self) -> Option<Frame> {
             let pFrame = self.alloc()?;
             unsafe { ptr::write_bytes(pFrame.0 as *mut u8, 0, gPage); }

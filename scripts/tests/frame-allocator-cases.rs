@@ -1283,12 +1283,12 @@ fn bootstrapMetadataPreservesLastLowFrameWhenAnAlternativeExists() {
     for entries in [[low, a, b], [low, b, a]] {
         assert_eq!(bootstrapMetadataCandidate(&entries, 4), Some(boundary+8));
     }
-    // Without the hole, shifting the compatible chain by one page
-    // preserves the lowest low frame; a wholly high placement is optional.
+    // Even adjacent physical pages across 4 GiB are no longer virtually
+    // contiguous after the permanent mapping. Keep metadata entirely high.
     let a = (7, limit, 2, 8);
     let b = (7, limit + 2*PAGE as u64, 2, 8);
     for entries in [[low, a, b], [low, b, a]] {
-        assert_eq!(bootstrapMetadataCandidate(&entries, 4), Some(boundary-3));
+        assert_eq!(bootstrapMetadataCandidate(&entries, 4), Some(boundary));
     }
     // The only admitted low page is the last legal 32-bit CR3 page.
     // The original placement spans it; shifting one page suffices.
@@ -1338,15 +1338,15 @@ fn bootstrapMetadataModelLeavesActualConstrainedAllocatorAnEligibleFrame() {
     let pages = bytes.div_ceil(PAGE);
     assert!(pages > 512 && pages < 1024);
     // A realistic metadata size exhausts the entire first low region.
-    // The adjacent high descriptors allow shifting the chain by one page,
-    // leaving just the first low frame outside the reserved metadata.
+    // Place metadata in the adjacent high chain without spanning the VA
+    // discontinuity, leaving the constrained bootstrap root available.
     let entries = [
         (7, ((boundary-pages)*PAGE) as u64, pages as u64, 8),
         (7, ((boundary+512)*PAGE) as u64, 512, 8),
         (7, (boundary*PAGE) as u64, 512, 8),
     ];
     let start = bootstrapMetadataCandidate(&entries, pages).unwrap();
-    assert_eq!(start, boundary-pages+1);
+    assert_eq!(start, boundary);
     let map = uefiGeometry(40, &entries);
     let free: Vec<_> = map.chunks_exact(40).filter_map(ram)
         .flat_map(|(first,end)| first..end)
@@ -1384,7 +1384,7 @@ fn sparsePhysicalMapPacksOnlyAdmittedPagesAndNeverBridgesHoles() {
     assert_ne!(memory as usize, usize::MAX);
     let region = Region(memory);
     let low = region.0 as usize;
-    let high = 1usize << 36;
+    let high = 1usize << 39;
     // Only low RAM is actually backed by writable host memory. The high
     // ranges model valid PFNs; no allocation in them is zeroed or dereferenced.
     let entries = [
@@ -1410,6 +1410,12 @@ fn sparsePhysicalMapPacksOnlyAdmittedPagesAndNeverBridgesHoles() {
     ]);
     let initial = frames.available();
     assert_eq!(initial,PAGES+7);
+    let preferred=frames.alloc_user_frame().unwrap();
+    assert_eq!(preferred.address(),high);
+    assert_eq!(frames.references(high),Some(1));
+    frames.release(preferred);
+    assert_eq!(frames.available(),initial);
+
     assert!(frames.retain(high+6*PAGE).is_none());
     assert!(frames.references(high+6*PAGE).is_none());
     let before=(frames.free.to_vec(),frames.refs.to_vec(),frames.next_word,initial);

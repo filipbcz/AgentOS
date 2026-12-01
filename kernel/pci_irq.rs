@@ -119,7 +119,7 @@ impl Oxford {
             }
         }
         let frame = frames.alloc().ok_or(b"Oxford device storage" as Error)?;
-        let device = frame.into_address() as *mut Oxford;
+        let device = crate::ram_map::ramAddress(frame.into_address()) as *mut Oxford;
         device.write(self);
         PORT.store(device, Ordering::Release);
         Ok(())

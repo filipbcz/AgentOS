@@ -2,6 +2,8 @@
 use core::{arch::{asm, x86_64::__cpuid}, cell::UnsafeCell, hint::spin_loop, mem::size_of, ptr, slice,
            sync::atomic::{AtomicBool, Ordering}};
 
+use crate::ram_map::{self, ramAddress};
+
 const PAGE: usize = 4096;
 // The existing four-level, lower-canonical-half identity mapping limit.
 // Check admitted RAM against it before writing allocator metadata, not
@@ -282,10 +284,18 @@ impl<'a> ValidatedUefiMap<'a> {
 
     fn metadata_start_from(&self, pages: usize, minimum: usize) -> Option<usize> {
         if pages == 0 { return None; }
-        let regions = || self.map.chunks_exact(self.stride).filter_map(|desc| {
-            let (first, end) = ram(desc)?;
-            let first = first.max(minimum);
-            (first < end).then_some((first, end, field(desc, 32)))
+        // Metadata is one CPU-contiguous allocation after switching CR3.
+        // Split at both boundaries of the permanent direct window. Adjacent
+        // physical spans across a VA discontinuity must not be coalesced.
+        let regions = || self.map.chunks_exact(self.stride).flat_map(|desc| {
+            let (first, end) = ram(desc).unwrap_or((0,0));
+            let attr = field(desc, 32);
+            let low = ram_map::HIGH_START / PAGE;
+            let high = ram_map::HIGH_END / PAGE;
+            [(first.max(minimum), end.min(low), attr),
+             (first.max(minimum).max(low), end.min(high), attr),
+             (first.max(minimum).max(high), end, attr)]
+                .into_iter().filter(|(first,end,_)| first < end)
         });
         // Preserve the original fast path and descriptor-order preference.
         if let Some((first, _, _)) = regions().find(|(first, end, _)| end - first >= pages) {
@@ -296,10 +306,12 @@ impl<'a> ValidatedUefiMap<'a> {
         // have at most one such predecessor/successor. At most quadratic
         // scans over the original descriptors, with constant extra space.
         for (first, mut end, attributes) in regions() {
-            if regions().any(|(_, last, attr)| last == first && attr == attributes) {
+            if first != ram_map::HIGH_START / PAGE && first != ram_map::HIGH_END / PAGE &&
+               regions().any(|(_, last, attr)| last == first && attr == attributes) {
                 continue;
             }
             while end - first < pages {
+                if end == ram_map::HIGH_START / PAGE || end == ram_map::HIGH_END / PAGE { break; }
                 let Some((_, next_end, _)) = regions().find(|(next, _, attr)|
                     *next == end && *attr == attributes) else { break; };
                 end = next_end;
@@ -486,10 +498,58 @@ impl Frames<'_> {
         None
     }
 
-    fn zero_range(address: usize, pages: usize) {
-        // Allocated conventional RAM is identity mapped by the kernel.
-        // Clear only owned pages before returning the allocation to a caller.
-        unsafe { ptr::write_bytes(address as *mut u8, 0, pages * PAGE); }
+    /// Rebuild metadata references at the new CPU addresses. Do not keep
+    /// live Rust references into the old mapping across CR3 publication.
+    /// Only the BSP calls this once, IRQs disabled, before AP startup.
+    pub(super) unsafe fn activate_mapping<R>(&mut self, switch: impl FnOnce() -> R) -> R {
+        let free = (self.free.as_mut_ptr() as usize, self.free.len());
+        let refs = (self.refs.as_mut_ptr() as usize, self.refs.len());
+        let regions = (self.regions.as_mut_ptr() as usize, self.regions.len());
+        self.free = &mut [];
+        self.refs = &mut [];
+        self.regions = &mut [];
+        let result = switch();
+        ram_map::activate();
+        self.free = slice::from_raw_parts_mut(ramAddress(free.0) as *mut usize, free.1);
+        self.refs = slice::from_raw_parts_mut(ramAddress(refs.0) as *mut u16, refs.1);
+        self.regions = slice::from_raw_parts_mut(ramAddress(regions.0) as *mut usize, regions.1);
+        result
+    }
+
+    /// User data is not constrained by 32-bit DMA devices. Preserve low
+    /// frames for bootstrap/device allocations when higher RAM is available.
+    pub fn alloc_user_frame(&mut self) -> Option<Frame> {
+        if let Some(range) = self.alloc_contiguous(1, PAGE, ram_map::HIGH_START as u64, u64::MAX) {
+            return Some(Frame(range.first));
+        }
+        self.alloc()
+    }
+    pub fn alloc_user_zeroed(&mut self) -> Option<Frame> {
+        let frame = self.alloc_user_frame()?;
+        Self::zero_range(frame.0, 1);
+        Some(frame)
+    }
+
+    /// A CPU slice cannot bridge a discontinuity even when its backing
+    /// physical pages are adjacent. Physical/DMA allocation remains distinct.
+    pub fn alloc_cpu_contiguous(&mut self, pages: usize, alignment: usize) -> Option<FrameRange> {
+        for (first,last) in [(0,ram_map::HIGH_START-1),
+                             (ram_map::HIGH_START,ram_map::HIGH_END-1),
+                             (ram_map::HIGH_END,usize::MAX)] {
+            if let Some(range) = self.alloc_contiguous(pages, alignment, first as u64, last as u64) {
+                return Some(range);
+            }
+        }
+        None
+    }
+
+    fn zero_range(mut address: usize, pages: usize) {
+        let end = address + pages * PAGE;
+        while address < end {
+            let next = end.min(ram_map::spanEnd(address));
+            unsafe { ptr::write_bytes(ramAddress(address) as *mut u8, 0, next-address); }
+            address = next;
+        }
     }
 
     pub fn alloc_zeroed(&mut self) -> Option<Frame> {

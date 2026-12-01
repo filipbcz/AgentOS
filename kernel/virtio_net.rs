@@ -165,7 +165,7 @@ impl VirtioNet {
         }
         let queue=|id:u16|{
             let i=usize::from(id)*2;
-            Queue{id,ring:pages[i].address(),data:pages[i+1].address(),
+            Queue{id,ring:crate::ram_map::ramAddress(pages[i].address()),data:crate::ram_map::ramAddress(pages[i+1].address()),
                   ring_bus:BusAddress::of(&pages[i],u64::MAX).unwrap().value(),
                   data_bus:BusAddress::of(&pages[i+1],u64::MAX).unwrap().value(),notify:0,state:Ring::new()}
         };

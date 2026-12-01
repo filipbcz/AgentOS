@@ -124,8 +124,8 @@ impl NvmeDisk {
             return Err(b"NVMe DMA address");
         }
         let bus = core::array::from_fn(|i| BusAddress::of(&pages[i], u64::MAX).unwrap());
-        let admin = Queue { sq: pages[0].address(), cq: pages[1].address(), state: QueueState::new(caps.depth) };
-        let io = Queue { sq: pages[2].address(), cq: pages[3].address(), state: QueueState::new(caps.depth) };
+        let admin = Queue { sq: crate::ram_map::ramAddress(pages[0].address()), cq: crate::ram_map::ramAddress(pages[1].address()), state: QueueState::new(caps.depth) };
+        let io = Queue { sq: crate::ram_map::ramAddress(pages[2].address()), cq: crate::ram_map::ramAddress(pages[3].address()), state: QueueState::new(caps.depth) };
         let mut disk = Self { controller, caps, frames: pages, bus, admin, io,
             geometry: Geometry { blocks: 0, block_size: 512 }, failed: false, uncertain: false };
         if let Err(reason) = disk.initialize() {
@@ -180,10 +180,10 @@ impl NvmeDisk {
         }, self.caps.timeout_ms, b"NVMe enable timeout")?;
         let data = self.bus[4].value();
         self.issue(0, protocol::command(6, 0, data, 1, 0, 0))?;
-        let page = self.frames[4].address() as *const u8;
+        let page = crate::ram_map::ramAddress(self.frames[4].address()) as *const u8;
         let sqes = ptr::read_volatile(page.add(512));
         let cqes = ptr::read_volatile(page.add(513));
-        let nn = read(self.frames[4].address() + 516);
+        let nn = read(crate::ram_map::ramAddress(self.frames[4].address()) + 516);
         if sqes & 15 > 6 || sqes >> 4 < 6 || cqes & 15 > 4 || cqes >> 4 < 4 || nn == 0 {
             return Err(b"unsupported NVMe controller command format");
         }
@@ -223,7 +223,7 @@ impl BlockDevice for NvmeDisk {
             let blocks = (chunk.len() / self.geometry.block_size) as u16;
             unsafe {
                 self.transfer(2, lba, blocks)?;
-                ptr::copy_nonoverlapping(self.frames[4].address() as *const u8, chunk.as_mut_ptr(), chunk.len());
+                ptr::copy_nonoverlapping(crate::ram_map::ramAddress(self.frames[4].address()) as *const u8, chunk.as_mut_ptr(), chunk.len());
             }
             lba += u64::from(blocks);
         }
@@ -235,7 +235,7 @@ impl BlockDevice for NvmeDisk {
         for chunk in src.chunks(PAGE) {
             let blocks = (chunk.len() / self.geometry.block_size) as u16;
             unsafe {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), self.frames[4].address() as *mut u8, chunk.len());
+                ptr::copy_nonoverlapping(chunk.as_ptr(), crate::ram_map::ramAddress(self.frames[4].address()) as *mut u8, chunk.len());
                 self.transfer(1, lba, blocks)?;
             }
             lba += u64::from(blocks);

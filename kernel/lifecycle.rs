@@ -41,7 +41,7 @@ impl Registry {
     fn find(&self, aPid: usize) -> Option<*mut Node> {
         let mut pAddress = unsafe { *self.fHead.get() };
         while pAddress != 0 {
-            let pNode = pAddress as *mut Node;
+            let pNode = crate::ram_map::ramAddress(pAddress) as *mut Node;
             unsafe {
                 if (*pNode).fState.fPid == aPid { return Some(pNode); }
                 pAddress = (*pNode).fNext;
@@ -92,7 +92,7 @@ impl Registry {
             (pState.fReaper, if aNewScope { aPid } else { pState.fScope })
         };
         let pAddress = aFrames.alloc().ok_or(-12isize)?.into_address();
-        (pAddress as *mut Node).write(Node {
+        (crate::ram_map::ramAddress(pAddress) as *mut Node).write(Node {
             fNext: *self.fHead.get(),
             fState: Snapshot { fPid: aPid, fParent: aParent, fReaper: pReaper, fScope: pScope,
                 fStatus: None, fKillPending: false, fCollected: false },
@@ -107,7 +107,7 @@ impl Registry {
         let mut pResult = None;
         let mut pAddress = unsafe { *self.fHead.get() };
         while pAddress != 0 {
-            let pNode = unsafe { &*(pAddress as *const Node) };
+            let pNode = unsafe { &*(crate::ram_map::ramAddress(pAddress) as *const Node) };
             let pState = pNode.fState;
             if !pState.fCollected && pState.fParent == aParent && pState.fPid > aCursor {
                 pResult = Some(pResult.map_or(pState.fPid, |pPid: usize| pPid.min(pState.fPid)));
@@ -124,7 +124,7 @@ impl Registry {
         if aState.fScope != aState.fPid { return false; }
         let mut pAddress = unsafe { *self.fHead.get() };
         while pAddress != 0 {
-            let pNode = unsafe { &*(pAddress as *const Node) };
+            let pNode = unsafe { &*(crate::ram_map::ramAddress(pAddress) as *const Node) };
             if pNode.fState.fScope == aState.fScope && pNode.fState.fPid != aState.fPid {
                 return true;
             }
@@ -140,7 +140,7 @@ impl Registry {
     pub fn hasExitedChild(&self, _aFrames: &mut Frames<'_>, aParent: usize) -> bool {
         let mut pAddress = unsafe { *self.fHead.get() };
         while pAddress != 0 {
-            let pNode = unsafe { &*(pAddress as *const Node) };
+            let pNode = unsafe { &*(crate::ram_map::ramAddress(pAddress) as *const Node) };
             if !pNode.fState.fCollected && pNode.fState.fParent == aParent &&
                self.collectable(pNode.fState) { return true; }
             pAddress = pNode.fNext;
@@ -166,7 +166,7 @@ impl Registry {
     pub fn sessionEmpty(&self, _aFrames: &mut Frames<'_>, aReaper: usize) -> bool {
         let mut pAddress = unsafe { *self.fHead.get() };
         while pAddress != 0 {
-            let pNode = unsafe { &*(pAddress as *const Node) };
+            let pNode = unsafe { &*(crate::ram_map::ramAddress(pAddress) as *const Node) };
             if pNode.fState.fReaper == aReaper { return false; }
             pAddress = pNode.fNext;
         }
@@ -212,7 +212,7 @@ impl Registry {
     pub fn sessionChildrenRemain(&self, _aFrames: &mut Frames<'_>, aReaper: usize) -> bool {
         let mut pAddress = unsafe { *self.fHead.get() };
         while pAddress != 0 {
-            let pNode = unsafe { &*(pAddress as *const Node) };
+            let pNode = unsafe { &*(crate::ram_map::ramAddress(pAddress) as *const Node) };
             if pNode.fState.fReaper == aReaper && pNode.fState.fPid != aReaper { return true; }
             pAddress = pNode.fNext;
         }
@@ -228,7 +228,7 @@ impl Registry {
     unsafe fn closeScope(&self, aScope: usize) {
         let mut pAddress = *self.fHead.get();
         while pAddress != 0 {
-            let pNode = &mut *(pAddress as *mut Node);
+            let pNode = &mut *(crate::ram_map::ramAddress(pAddress) as *mut Node);
             let pState = &mut pNode.fState;
             if pState.fScope == aScope && pState.fPid != aScope {
                 pState.fParent = 0;
@@ -240,10 +240,10 @@ impl Registry {
     }
 
     unsafe fn finish(&self, aAddress: usize, aStatus: usize) {
-        let pState = (*(aAddress as *mut Node)).fState;
+        let pState = (*(crate::ram_map::ramAddress(aAddress) as *mut Node)).fState;
         if pState.fStatus.is_some() { return; }
-        (*(aAddress as *mut Node)).fState.fStatus = Some(aStatus);
-        (*(aAddress as *mut Node)).fState.fKillPending = false;
+        (*(crate::ram_map::ramAddress(aAddress) as *mut Node)).fState.fStatus = Some(aStatus);
+        (*(crate::ram_map::ramAddress(aAddress) as *mut Node)).fState.fKillPending = false;
         if pState.fScope == pState.fPid { self.closeScope(pState.fScope); }
         let pReaperAlive = pState.fPid != pState.fReaper && self.find(pState.fReaper)
             .map_or(false, |pRoot| {
@@ -252,7 +252,7 @@ impl Registry {
             });
         let mut pAddress = *self.fHead.get();
         while pAddress != 0 {
-            let pNode = &mut *(pAddress as *mut Node);
+            let pNode = &mut *(crate::ram_map::ramAddress(pAddress) as *mut Node);
             let pChild = &mut pNode.fState;
             if pChild.fPid != pState.fPid {
                 if pState.fPid == pState.fReaper && pChild.fReaper == pState.fReaper {
@@ -275,7 +275,7 @@ impl Registry {
 
 impl Entry {
     pub fn snapshot(&self, _aFrames: &mut Frames<'_>) -> Snapshot {
-        unsafe { (*(self.fAddress as *const Node)).fState }
+        unsafe { (*(crate::ram_map::ramAddress(self.fAddress) as *const Node)).fState }
     }
     pub fn finish(&self, _aFrames: &mut Frames<'_>, aStatus: usize) {
         unsafe { (*self.fRegistry).finish(self.fAddress, aStatus); }
@@ -286,9 +286,9 @@ impl Entry {
             let mut pLink = pRegistry.fHead.get();
             while *pLink != self.fAddress {
                 assert_ne!(*pLink, 0, "process registry owner mismatch");
-                pLink = ptr::addr_of_mut!((*(*pLink as *mut Node)).fNext);
+                pLink = ptr::addr_of_mut!((*(crate::ram_map::ramAddress(*pLink) as *mut Node)).fNext);
             }
-            *pLink = (*(self.fAddress as *const Node)).fNext;
+            *pLink = (*(crate::ram_map::ramAddress(self.fAddress) as *const Node)).fNext;
             aFrames.release(Frame::from_owned_address(self.fAddress));
         }
     }

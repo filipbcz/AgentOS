@@ -3,6 +3,9 @@
 //! registry operation, process identity or ownership transition is mocked.
 #![allow(non_snake_case)]
 
+#[path = "../../kernel/ram_map.rs"]
+mod ram_map;
+
 use std::{sync::{mpsc, Barrier, Mutex}, thread, time::{Duration, Instant}};
 
 mod frames {

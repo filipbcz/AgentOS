@@ -351,7 +351,7 @@ impl Cpu {
                      rsp0: usize) -> Result<&'static Self, Error> {
         let slot = roster.slot(id).ok_or(b"CPU absent or disabled in MADT" as Error)?;
         let legacy_target = roster.legacy_target(id)?;
-        let addr = frames.alloc().ok_or(b"CPU allocation" as Error)?.into_address();
+        let addr = crate::ram_map::ramAddress(frames.alloc().ok_or(b"CPU allocation" as Error)?.into_address());
         let cpu = addr as *mut Self;
         cpu.write(Self { self_address: addr, syscall_user_rsp: UnsafeCell::new(0), syscall_stack: UnsafeCell::new(0),
                          rsp0, programs, apic, expected_id: id, slot, legacy_target, interval, tsc_hz, reference, legacy_pit_probe, local_nmi,
@@ -1316,8 +1316,8 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     log.event(1, clock.name());
     let (interval, tsc_hz) = apic.calibrate(&clock)?;
     log.event(2, b"APIC TIMER READY");
-    let storage = frames.alloc().ok_or(b"shared allocator storage" as Error)?.into_address() as *mut SmpStorage;
-    let programs = frames.alloc().ok_or(b"program storage" as Error)?.into_address() as *mut Programs;
+    let storage = crate::ram_map::ramAddress(frames.alloc().ok_or(b"shared allocator storage" as Error)?.into_address()) as *mut SmpStorage;
+    let programs = crate::ram_map::ramAddress(frames.alloc().ok_or(b"program storage" as Error)?.into_address()) as *mut Programs;
     programs.write(Programs::new(archive, root));
     let programs = &*programs;
     storage.write(SmpStorage { frames: SharedFrames::new(frames) });
@@ -1448,7 +1448,7 @@ pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), E
     let Some(storage) = cpu.shared_frames.with(|f| f.alloc()) else {
         return Err(b"TTY allocation");
     };
-    let terminal = storage.address() as *mut crate::tty::Terminal;
+    let terminal = crate::ram_map::ramAddress(storage.address()) as *mut crate::tty::Terminal;
     let mut initialized = false;
     let mut display: Option<ScreenWork> = None;
     let mut display_storage: Option<crate::frames::FrameRange> = None;
@@ -1462,9 +1462,9 @@ pub unsafe fn shell(platform: &Platform, info: &crate::BootInfo) -> Result<(), E
                 info.framebuffer,info.width as usize,info.height as usize,
                 info.stride as usize,info.pixel_format)?;
             let pages=geometry.storage_bytes()?.checked_add(PAGE-1)?/PAGE;
-            let range=cpu.shared_frames.with(|f|f.alloc_contiguous(pages,PAGE,0,u64::MAX))?;
+            let range=cpu.shared_frames.with(|f|f.alloc_cpu_contiguous(pages,PAGE))?;
             let Some((model,renderer))=crate::fb_console::Console::new(
-                geometry,range.address() as *mut u8,range.byte_len()) else {
+                geometry,crate::ram_map::ramAddress(range.address()) as *mut u8,range.byte_len()) else {
                 cpu.shared_frames.with(|f|f.release_range(range));return None;
             };
             display=Some(ScreenWork{terminal,renderer});

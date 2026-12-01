@@ -43,8 +43,8 @@ impl Descriptors {
         let Some(nmi) = crate::stack::KernelStack::allocate(frames) else {
             emergency.release(frames); frames.release(gdt); frames.release(idt); return None;
         };
-        let idt = idt.into_address();
-        let gdt = gdt.into_address();
+        let idt = crate::ram_map::ramAddress(idt.into_address());
+        let gdt = crate::ram_map::ramAddress(gdt.into_address());
         let emergency_top = emergency.into_top();
         let nmi_top = nmi.into_top();
         // GDT and the 104-byte long-mode TSS share a permanently owned frame.

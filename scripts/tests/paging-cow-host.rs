@@ -3,6 +3,9 @@
 //! Every page table and data leaf uses the same actual pointer-walk code.
 // lowerCamelCase follows the project's naming convention in this harness.
 #![allow(dead_code, non_snake_case)]
+
+#[path = "../../kernel/ram_map.rs"]
+mod ram_map;
 use std::{marker::PhantomData, ptr};
 
 pub struct BootInfo {
@@ -53,6 +56,8 @@ mod frames {
             self.counts[i]=1;
             Some(Frame(self.pool[i].0.as_ptr() as usize))
         }
+        pub fn alloc_user_frame(&mut self) -> Option<Frame> { self.alloc() }
+        pub fn alloc_user_zeroed(&mut self) -> Option<Frame> { self.alloc_zeroed() }
         pub fn alloc_zeroed(&mut self)->Option<Frame> {
             let frame=self.alloc()?;
             unsafe {ptr::write_bytes(frame.0 as *mut u8,0,4096);}
@@ -713,4 +718,47 @@ fn invalidUserReturnStackCannotCommitDemandOrCowBeforeRetry() {
     assert_eq!(&pActual,b"child!");
     unsafe {pChild.release(&mut pFrames);pParent.release(&mut pFrames);}
     assert_eq!(pFrames.used(),1);
+}
+
+#[test]
+fn highRamPageTablesDoNotOccupyPrivateUserSlot() {
+    let mut frames=frames::Frames::new(96);
+    let root=frames.alloc_zeroed().unwrap().into_address();
+    let samples=[ram_map::HIGH_START,USER_BASE-4096,USER_BASE,USER_END-4096,USER_END,
+                 ram_map::HIGH_END-4096,ram_map::HIGH_END];
+    unsafe {
+        {
+            let mut tables=paging::Tables {root,frames:&mut frames};
+            for &physical in &samples {
+                tables.ram(physical,4096).unwrap();
+            }
+        }
+        assert_eq!((root as *const u64).add(1).read(),0);
+        let user=UserSpace::new(&mut frames,root).unwrap();
+        let walk=|mut node:usize,va:usize| -> u64 {
+            for shift in [39,30,21] {
+                let entry=(node as *const u64).add((va>>shift)&511).read();
+                if entry==0 {return 0;}
+                assert_eq!(entry&7,3);
+                node=(entry&0x000f_ffff_ffff_f000) as usize;
+            }
+            (node as *const u64).add((va>>12)&511).read()
+        };
+        for physical in samples {
+            let alias=ram_map::mappedAddress(physical);
+            let expected=physical as u64 | 3 | (1u64<<63);
+            assert_eq!(walk(root,alias),expected);
+            assert_eq!(walk(user.root,alias),expected);
+        }
+        assert_eq!(walk(root,USER_BASE),0);
+        user.map(&mut frames,USER_BASE,true,false).unwrap();
+        user.write(&mut frames,USER_BASE,b"private").unwrap();
+        let mut data=[0u8;7];
+        user.read(&mut frames,USER_BASE,&mut data).unwrap();
+        assert_eq!(&data,b"private");
+        assert_ne!(get_page(&user,USER_BASE),USER_BASE);
+        assert_eq!(walk(user.root,ram_map::mappedAddress(USER_BASE)),USER_BASE as u64|3|(1u64<<63));
+        assert!(paging::map_device_window(root,&mut frames,USER_BASE,1).is_none());
+        assert!(paging::map_device_window(root,&mut frames,ram_map::HIGH_START,1).is_none());
+    }
 }

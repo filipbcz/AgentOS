@@ -617,9 +617,14 @@ def boot(args):
                           "-serial", "chardev:uart"]
     else:
         serial_options = ["-serial", f"file:{serial}"]
+    # Reuse the existing 512 MiB relocation profile, but place real RAM
+    # on both sides of the 4 GiB PCI hole. All checks run after shell readiness.
+    high_ram = args.memory_mib == 512 and args.cpus == 1 and args.accel == "tcg" and not args.session
+    high_ram_proof = None
+    high_ram_socket = destination / "high-ram-gdb.sock"
     qemu = [
         "qemu-system-x86_64",
-        "-machine", f"q35,accel={args.accel},smm=on,hpet=" + ("off" if args.no_hpet else "on") + (",kernel-irqchip=on" if extended else ""),
+        "-machine", f"q35,accel={args.accel},smm=on,hpet=" + ("off" if args.no_hpet else "on") + (",kernel-irqchip=on" if extended else "") + (",max-ram-below-4g=384M" if high_ram else ""),
         "-cpu", ("host,x2apic="+("on" if extended else "off")+",invtsc=on,enforce=on") if args.accel=="kvm" else "max",
         "-smp", str(args.cpus), "-m", str(args.memory_mib),
         "-global", "driver=cfi.pflash01,property=secure,value=on",
@@ -635,6 +640,10 @@ def boot(args):
     ]
     if observe_frames:
         qemu.extend(frame_observer.qemu_options())
+    if high_ram:
+        high_ram_socket.unlink(missing_ok=True)
+        qemu.extend(["-chardev",f"socket,id=highramgdb,path={high_ram_socket},server=on,wait=off",
+                     "-gdb","chardev:highramgdb"])
     if smp_soak:
         qemu.extend(["-plugin",f"{idle_plugin},path={idle_trace},cpus={args.cpus}"])
     stdout = destination / "qemu-stderr.log"
@@ -677,6 +686,10 @@ def boot(args):
                     if observe_frames:
                         frame_observer.ready(qmp)
                     wait_shell_screen(process,serial_capture,serial,qmp,destination / "shell-screen.ppm")
+                    if high_ram:
+                        backend=load("runtime_high_ram","high-ram-evidence.py")
+                        high_ram_proof=backend.run(root,destination,serial,qmp,process,high_ram_socket)
+                        print("Actual high RAM copy-in:",json.dumps(high_ram_proof,sort_keys=True),flush=True)
                     if qualify_kvm_idle:
                         backend=load("passive_kvm_idle","kvm-idle-trace.py")
                         idle_sites=load("passive_idle_sites","idle-trace.py").prepare(root,frame_observer.config)
@@ -862,6 +875,10 @@ def boot(args):
         "com1_sha256": evidence.sha256(serial),
         "firmware_vars_sha256_after_boot": evidence.sha256(vm_vars),
     }
+    if high_ram:
+        if high_ram_proof is None:
+            raise RuntimeError("Missing actual high RAM use")
+        receipt["high_ram"]=high_ram_proof
     if qualify_kvm_idle:
         if kvm_observation is None or kvm_observation["result"] not in ("observed","blocked"):
             raise RuntimeError("Missing actual KVM observation result")

@@ -11,6 +11,7 @@
 #![allow(non_snake_case)]
 
 use crate::frames::{Frame, Frames};
+use crate::ram_map::ramAddress;
 
 const PAGE: usize = 4096;
 const BASE: usize = 0xffff_8000_0000_0000;
@@ -37,7 +38,7 @@ pub unsafe fn prepare(aFrames: &mut Frames<'_>, aRoot: usize) -> Option<()> {
     if aRoot == 0 || aRoot % PAGE != 0 || aFrames.kernel_root().is_some() {
         return None;
     }
-    let pEntry = (aRoot as *mut u64).add(256);
+    let pEntry = (ramAddress(aRoot) as *mut u64).add(256);
     if pEntry.read() != 0 { return None; }
     let mut pPages = [0usize; TABLE_COUNT + 2];
     for pIndex in 0..pPages.len() {
@@ -49,9 +50,9 @@ pub unsafe fn prepare(aFrames: &mut Frames<'_>, aRoot: usize) -> Option<()> {
         };
         pPages[pIndex] = pPage.into_address();
     }
-    (pPages[0] as *mut u64).write(pPages[1] as u64 | FLAGS);
+    (ramAddress(pPages[0]) as *mut u64).write(pPages[1] as u64 | FLAGS);
     for pIndex in 0..TABLE_COUNT {
-        (pPages[1] as *mut u64).add(pIndex).write(pPages[pIndex + 2] as u64 | FLAGS);
+        (ramAddress(pPages[1]) as *mut u64).add(pIndex).write(pPages[pIndex + 2] as u64 | FLAGS);
     }
     // install_kernel_root cannot fail after the checks above. Publish the root
     // only once every subtree is initialized, while no CPU can observe it.
@@ -61,9 +62,9 @@ pub unsafe fn prepare(aFrames: &mut Frames<'_>, aRoot: usize) -> Option<()> {
 }
 
 unsafe fn leaf(aRoot: usize, aPage: usize) -> *mut u64 {
-    let pPdpt = ((aRoot as *const u64).add(256).read() & ADDRESS) as *const u64;
-    let pPd = (pPdpt.read() & ADDRESS) as *const u64;
-    let pPt = (pPd.add(aPage / 512).read() & ADDRESS) as *mut u64;
+    let pPdpt = ramAddress(((ramAddress(aRoot) as *const u64).add(256).read() & ADDRESS) as usize) as *const u64;
+    let pPd = ramAddress((pPdpt.read() & ADDRESS) as usize) as *const u64;
+    let pPt = ramAddress((pPd.add(aPage / 512).read() & ADDRESS) as usize) as *mut u64;
     pPt.add(aPage % 512)
 }
 

@@ -34,7 +34,7 @@ impl AhciDisk {
 
     unsafe fn identify(&mut self) -> Result<(), Error> {
         self.issue(0xec, 0, 512, 0)?;
-        let words = self.data.address() as *const u16;
+        let words = crate::ram_map::ramAddress(self.data.address()) as *const u16;
         let word = |n: usize| ptr::read_volatile(words.add(n));
         if word(83) & 0xe400 != 0x6400 { return Err(b"ATA device lacks LBA48 or FLUSH CACHE EXT"); }
         let blocks = (0..4).fold(0u64, |v, i| v | (u64::from(word(100 + i)) << (16*i)));
@@ -60,9 +60,9 @@ impl AhciDisk {
         wait(|| read(p + CI) == 0 || read(p + IS) & 0x7d00_0000 != 0, 8000, b"AHCI block timeout")?;
         fence(Ordering::Acquire);
         let status = read(p + IS);
-        let fis = read(self.control.address() + 1024 + 0x40);
+        let fis = read(crate::ram_map::ramAddress(self.control.address()) + 1024 + 0x40);
         if read(p + CI) != 0 || status & 1 == 0 || status & 0x7d00_0000 != 0 || read(p + TFD) & 0xa9 != 0 ||
-            fis as u8 != 0x34 || (fis >> 16) & 0xa9 != 0 || read(self.control.address() + 4) != bytes as u32 {
+            fis as u8 != 0x34 || (fis >> 16) & 0xa9 != 0 || read(crate::ram_map::ramAddress(self.control.address()) + 4) != bytes as u32 {
             return Err(b"AHCI block command or transfer length");
         }
         self.failed = false;
@@ -95,7 +95,7 @@ impl BlockDevice for AhciDisk {
             let sectors = (chunk.len() / self.geometry.block_size) as u16;
             unsafe {
                 self.issue(0x25, lba, chunk.len(), sectors)?;
-                ptr::copy_nonoverlapping(self.data.address() as *const u8, chunk.as_mut_ptr(), chunk.len());
+                ptr::copy_nonoverlapping(crate::ram_map::ramAddress(self.data.address()) as *const u8, chunk.as_mut_ptr(), chunk.len());
             }
             lba += u64::from(sectors);
         }
@@ -108,7 +108,7 @@ impl BlockDevice for AhciDisk {
         for chunk in src.chunks(PAGE) {
             let sectors = (chunk.len() / self.geometry.block_size) as u16;
             unsafe {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), self.data.address() as *mut u8, chunk.len());
+                ptr::copy_nonoverlapping(chunk.as_ptr(), crate::ram_map::ramAddress(self.data.address()) as *mut u8, chunk.len());
                 self.issue(0x35, lba, chunk.len(), sectors)?;
             }
             lba += u64::from(sectors);
