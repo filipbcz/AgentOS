@@ -545,12 +545,31 @@ pub unsafe fn claim_config(root: usize, page: usize) -> Option<()> {
     Some(())
 }
 
+// Normalize the inherited translation context before installing a new root.
+// The runtime switches CR3 without PCIDs and shares no global translations.
+// In long mode with PCIDE=1, CR3[11:0] is a PCID, not PWT/PCD. If needed,
+// reload the old physical root with PCID zero before clearing PCIDE so no
+// part of a firmware PCID becomes a paging-structure cache-control bit.
+pub(super) fn bootstrapPagingControl(aCr4: usize, aCr3: usize) -> Option<(usize, Option<usize>)> {
+    const PAE: usize = 1 << 5;
+    const PGE: usize = 1 << 7;
+    const LA57: usize = 1 << 12;
+    const PCIDE: usize = 1 << 17;
+    if aCr4 & PAE == 0 || aCr4 & LA57 != 0 { return None; }
+    let pNeutralRoot = (aCr4 & PCIDE != 0 && aCr3 & (PAGE-1) != 0)
+        .then_some(aCr3 & !(PAGE-1));
+    Some((aCr4 & !(PGE | PCIDE), pNeutralRoot))
+}
+
 /// Called once by the BSP with interrupts disabled, on the loader-provided stack.
 pub unsafe fn install(info: &BootInfo, map: &[u8], frames: &mut Frames<'_>, platform: &crate::acpi::Platform,
                       pci_windows: impl Iterator<Item=(usize, usize)>) -> Option<usize> {
     let cr4: usize;
+    let old_cr3: usize;
     asm!("mov {}, cr4", out(reg) cr4);
-    if cr4 & (1 << 12) != 0 || __cpuid(0x80000000).eax < 0x80000001 ||
+    asm!("mov {}, cr3", out(reg) old_cr3);
+    let (boot_cr4, neutral_root) = bootstrapPagingControl(cr4, old_cr3)?;
+    if __cpuid(0x80000000).eax < 0x80000001 ||
        __cpuid(0x80000001).edx & (1 << 20) == 0 { return None; }
     // APs load this shared bootstrap CR3 from a 32-bit protected-mode
     // trampoline (MOV CR3,EAX) before entering long mode. Other page-table
@@ -596,12 +615,20 @@ pub unsafe fn install(info: &BootInfo, map: &[u8], frames: &mut Frames<'_>, plat
     // changes only its preallocated leaf tables, never an individual root.
     crate::stack::prepare(tables.frames, root)?;
 
-    // Firmware may leave global translations in the TLB. Flush those as well.
     asm!("rdmsr", "bts eax, 11", "wrmsr", in("ecx") 0xc0000080u32,
          out("eax") _, out("edx") _);
+    if let Some(pOldRoot) = neutral_root {
+        asm!("mov cr3, {}", in(reg) pOldRoot, options(nostack));
+    }
+    // Changing PGE or clearing PCIDE invalidates every context, including
+    // global TLB entries. With both already clear, MOV CR3 flushes PCID 0.
     let active: usize;
-    asm!("mov cr4, {cr4}", "mov cr3, {root}", "mov {tmp}, cr0",
-         "bts {tmp}, 16", "mov cr0, {tmp}", "mov {tmp}, cr3",
-         cr4=in(reg) (cr4 & !(1 << 7)), root=in(reg) root, tmp=out(reg) active);
-    (active == root).then_some(root)
+    let active_cr4: usize;
+    let active_cr0: usize;
+    asm!("mov cr4, {cr4}", "mov cr3, {root}", "mov {wp}, cr0",
+         "bts {wp}, 16", "mov cr0, {wp}", "mov {wp}, cr0",
+         "mov {active}, cr3", "mov {active_cr4}, cr4",
+         cr4=in(reg) boot_cr4, root=in(reg) root, wp=out(reg) active_cr0,
+         active=out(reg) active, active_cr4=out(reg) active_cr4);
+    (active == root && active_cr4 == boot_cr4 && active_cr0 & (1 << 16) != 0).then_some(root)
 }

@@ -624,3 +624,29 @@ fn lowDeviceWindowKeepsExistingIdentityConvention() {
     assert_eq!(frames.used(), count);
     assert_eq!(unsafe { (root as *const u64).add(1).read() }, 0);
 }
+
+#[test]
+fn bootstrapPagingNormalizesInheritedContexts() {
+    const PAE: usize = 1 << 5;
+    const PGE: usize = 1 << 7;
+    const PCIDE: usize = 1 << 17;
+    const LA57: usize = 1 << 12;
+    const OTHER: usize = (1 << 9) | (1 << 10) | (1 << 20);
+    // A real CR3 physical base may be above 4 GiB. Preserve every address
+    // bit in the inherited root, including when the PCID contains PWT/PCD.
+    const ROOT: usize = 0x1234_5678_9000;
+    for flags in [0, PGE, PCIDE, PGE | PCIDE] {
+        for low in [0, 1, 8, 16, 24, 0xabc, 0xfff] {
+            let old = ROOT | low;
+            let expected = if flags & PCIDE != 0 && low != 0 { Some(ROOT) } else { None };
+            assert_eq!(paging::bootstrapPagingControl(PAE | OTHER | flags, old),
+                       Some((PAE | OTHER, expected)));
+        }
+    }
+    // No new four-level CR3 may be installed in a five-level context;
+    // the chosen four-level paging model also requires PAE.
+    for flags in [0, PGE, PCIDE, PGE | PCIDE] {
+        assert_eq!(paging::bootstrapPagingControl(PAE | LA57 | flags, ROOT), None);
+        assert_eq!(paging::bootstrapPagingControl(OTHER | flags, ROOT), None);
+    }
+}
