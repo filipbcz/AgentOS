@@ -35,7 +35,7 @@ impl BitmapSnapshot {
     #[allow(non_snake_case)]
     pub fn includeAllocatedFrame(&mut self, aFrames: &Frames<'_>, aAddress: usize) -> bool {
         if aFrames.references(aAddress) != Some(1) { return false; }
-        let pIndex = aAddress / PAGE;
+        let Some(pIndex) = aFrames.page_index(aAddress / PAGE) else { return false; };
         let pWord = pIndex / WORD_BITS;
         let pMask = 1usize << (pIndex % WORD_BITS);
         if aFrames.free[pWord] & pMask != 0 { return false; }
@@ -98,7 +98,8 @@ fn withSnapshot(aInitial: &[usize], aRun: impl FnOnce(&mut Frames<'_>, &mut Bitm
         pPage.0[1..1+pWords.len()].copy_from_slice(pWords);
     }
     let mut pSnapshot = BitmapSnapshot { first: pPages[0].0.as_ptr() as usize, count: pCount };
-    let mut pFrames = Frames { free: &mut pFree, refs: &mut pRefs, next_word: 0,
+    let mut pRegions = [0, pRefs.len(), 0];
+    let mut pFrames = Frames { free: &mut pFree, refs: &mut pRefs, regions: &mut pRegions, next_word: 0,
                               available: pCount, kernel_root: 0 };
     aRun(&mut pFrames,&mut pSnapshot);
 }
@@ -193,8 +194,9 @@ fn withFree(aFree: &[usize], aRun: impl FnOnce(&mut Frames<'_>)) {
     let mut refs = vec![0u16; highest];
     for &i in aFree { free[i / WORD_BITS] |= 1 << (i % WORD_BITS); }
     let available = free.iter().map(|w| w.count_ones() as usize).sum();
+    let mut regions = [0, highest, 0];
     let mut frames = Frames {
-        free: &mut free, refs: &mut refs, next_word: 0, available, kernel_root: 0
+        free: &mut free, refs: &mut refs, regions: &mut regions, next_word: 0, available, kernel_root: 0
     };
     aRun(&mut frames);
 }
@@ -430,9 +432,14 @@ fn exerciseSharedPhysicalExhaustion(aWorkers: usize) {
             let pBaseline=pFrames.snapshot().expect("real bitmap snapshot");
             let pBitmap=pFrames.free.to_vec();
             let pRefs=pFrames.refs.to_vec();
-            let pExpected=pBitmap.iter().enumerate().flat_map(|(pWord,&pBits)|
-                (0..WORD_BITS).filter(move |&pBit| pBits&(1usize<<pBit)!=0)
-                    .map(move |pBit| (pWord*WORD_BITS+pBit)*PAGE)).collect::<HashSet<_>>();
+            // Derive physical identities from the independent fixture map,
+            // not from a second traversal of the same packed address decoder.
+            let pExpected=(0..PAGES).filter(|&pOffset| pOffset!=512)
+                .filter_map(|pOffset| {
+                    let pNumber=if pOffset<512 { pOffset } else { pOffset-1 };
+                    let pMask=1usize<<(pNumber%WORD_BITS);
+                    (pBitmap[pNumber/WORD_BITS]&pMask!=0).then_some(pBase+pOffset*PAGE)
+                }).collect::<HashSet<_>>();
             assert!(pExpected.len()>256 && pExpected.len()==pBaseline.count);
             assert!(!pExpected.contains(&(pBase+512*PAGE)));
             (pInitialBitmap,pInitialRefs,pInitialCount,pBaseline,pBitmap,pRefs,pExpected)
@@ -651,7 +658,9 @@ fn concurrentLiveFrameOwnershipAndRecovery() {
                                         return Err("frame outside mapped RAM");
                                     }
                                     let pIndex=pOffset/PAGE;
-                                    let pNumber=pAddress/PAGE;
+                                    if pIndex==512 { return Err("frame in physical hole"); }
+                                    // Check the packed index against the known fixture hole.
+                                    let pNumber=if pIndex<512 { pIndex } else { pIndex-1 };
                                     let pMask=1usize<<(pNumber%WORD_BITS);
                                     if pBitmap.get(pNumber/WORD_BITS).map_or(true,|pWord| *pWord&pMask==0) ||
                                        pFrames.references(pAddress)!=Some(1) ||
@@ -1153,7 +1162,7 @@ fn metadataSpanningDescriptorsReservesEveryPageAndPreservesFrameReferences() {
     }
     // Use a single genuinely owned host mapping. Only its descriptor
     // boundaries are modeled, not the underlying writable memory.
-    const PAGES: usize = 1024;
+    const PAGES: usize = 4096;
     struct Region(*mut c_void);
     impl Drop for Region {
         fn drop(&mut self) { unsafe { munmap(self.0,PAGES*PAGE); } }
@@ -1165,9 +1174,10 @@ fn metadataSpanningDescriptorsReservesEveryPageAndPreservesFrameReferences() {
     assert!(base >= 0x100000 && base % PAGE == 0 && base + PAGES*PAGE <= 1usize << 31);
     let first = base / PAGE;
     let highest = first + PAGES;
-    let words = highest.div_ceil(WORD_BITS);
-    let bytes = words * size_of::<usize>() + highest * size_of::<u16>();
-    let metadata_pages = bytes.div_ceil(PAGE);
+    let words = PAGES.div_ceil(WORD_BITS);
+    let bytes = words * size_of::<usize>() + PAGES * size_of::<u16>();
+    let table_offset = (bytes + 7) & !7;
+    let metadata_pages = (table_offset + 3*size_of::<usize>()).div_ceil(PAGE);
     assert!(metadata_pages > 2 && metadata_pages < PAGES / 2);
 
     // Every descriptor is too small by itself. The boundary between the
@@ -1187,8 +1197,11 @@ fn metadataSpanningDescriptorsReservesEveryPageAndPreservesFrameReferences() {
     assert_eq!(map, before);
     assert_eq!(frames.free.as_ptr() as usize, base);
     assert_eq!(frames.refs.as_ptr() as usize, base + words * size_of::<usize>());
+    assert_eq!(frames.regions.as_ptr() as usize, base + table_offset);
+    assert_eq!(&*frames.regions, &[first, highest, 0]);
+    assert_eq!(frames.refs.len(), PAGES);
     assert_eq!(frames.available(), PAGES - metadata_pages);
-    for index in first..first + metadata_pages {
+    for index in 0..metadata_pages {
         assert_eq!(frames.free[index / WORD_BITS] & (1usize << (index % WORD_BITS)), 0);
         assert_eq!(frames.refs[index], 0);
     }
@@ -1331,4 +1344,81 @@ fn bootstrapMetadataModelLeavesActualConstrainedAllocatorAnEligibleFrame() {
         frames.release(root);
         assert_eq!(frames.available(), initial);
     });
+}
+
+#[test]
+fn sparsePhysicalMapPacksOnlyAdmittedPagesAndNeverBridgesHoles() {
+    use core::ffi::c_void;
+    extern "C" {
+        fn mmap(addr:*mut c_void,len:usize,prot:i32,flags:i32,fd:i32,offset:i64)->*mut c_void;
+        fn munmap(addr:*mut c_void,len:usize)->i32;
+    }
+    const PAGES: usize = 16;
+    struct Region(*mut c_void);
+    impl Drop for Region {
+        fn drop(&mut self) { unsafe { munmap(self.0,PAGES*PAGE); } }
+    }
+    let memory = unsafe { mmap(ptr::null_mut(), PAGES*PAGE, 3, 0x22|0x40, -1, 0) };
+    assert_ne!(memory as usize, usize::MAX);
+    let region = Region(memory);
+    let low = region.0 as usize;
+    let high = 1usize << 36;
+    // Only low RAM is actually backed by writable host memory. The high
+    // ranges model valid PFNs; no allocation in them is zeroed or dereferenced.
+    let entries = [
+        (7, low as u64, PAGES as u64, 8),
+        (7, (high+3*PAGE) as u64, 3, 0),
+        (7, (high+7*PAGE) as u64, 2, 8),
+        (7, high as u64, 3, 8),
+    ];
+    let map = uefiGeometry(48, &entries);
+    assert_eq!(validate_uefi_map(&map,48,Some(52),None),Ok(()));
+    let validated = ValidatedUefiMap { map:&map, stride:48 };
+    let layout = validated.metadata_layout().unwrap();
+    assert_eq!(layout.pages, PAGES+8);
+    assert_eq!(layout.words, 1);
+    assert_eq!(layout.metadata_pages, 1);
+    assert_eq!(layout.region_words, 9);
+    assert_eq!(validated.metadata_start(layout.metadata_pages), Some(low/PAGE));
+    let mut frames = unsafe { Frames::from_uefi(validated) }.unwrap();
+    assert_eq!(&*frames.regions,&[
+        low/PAGE, low/PAGE+PAGES, 0,
+        high/PAGE, high/PAGE+6, PAGES,
+        high/PAGE+7, high/PAGE+9, PAGES+6,
+    ]);
+    let initial = frames.available();
+    assert_eq!(initial,PAGES+7);
+    assert!(frames.retain(high+6*PAGE).is_none());
+    assert!(frames.references(high+6*PAGE).is_none());
+    let before=(frames.free.to_vec(),frames.refs.to_vec(),frames.next_word,initial);
+    assert!(frames.alloc_contiguous(7,PAGE,high as u64,(high+9*PAGE-1) as u64).is_none());
+    assert_eq!((frames.free.to_vec(),frames.refs.to_vec(),frames.next_word,frames.available()),before);
+    // The high range crosses an adjacent descriptor boundary, but not a hole.
+    let range=frames.alloc_contiguous(6,PAGE,high as u64,(high+6*PAGE-1) as u64).unwrap();
+    assert_eq!(range.address(),high);
+    assert_eq!(range.page_count(),6);
+    assert_eq!(frames.retain(high+2*PAGE),Some(()));
+    frames.release_range(range);
+    assert_eq!(frames.references(high+2*PAGE),Some(1));
+    frames.release(unsafe { Frame::from_owned_address(high+2*PAGE) });
+    assert_eq!(frames.available(),initial);
+    let aligned=frames.alloc_contiguous(2,8*PAGE,high as u64,(high+9*PAGE-1) as u64).unwrap();
+    assert_eq!(aligned.address(),high);
+    frames.release_range(aligned);
+    let low_frame=frames.alloc_below(u32::MAX as u64).unwrap();
+    assert_eq!(low_frame.address(),low+PAGE);
+    frames.release(low_frame);
+    let expected:Vec<_>=(1..PAGES).map(|i|low+i*PAGE)
+        .chain((0..6).map(|i|high+i*PAGE))
+        .chain((7..9).map(|i|high+i*PAGE)).collect();
+    let mut held=Vec::new();
+    for address in expected {
+        let frame=frames.alloc().unwrap();
+        assert_eq!(frame.address(),address);
+        assert_eq!(frames.references(address),Some(1));
+        held.push(frame);
+    }
+    assert!(frames.alloc().is_none());
+    for frame in held.into_iter().rev() { frames.release(frame); }
+    assert_eq!((frames.free.to_vec(),frames.refs.to_vec(),frames.next_word,frames.available()),before);
 }

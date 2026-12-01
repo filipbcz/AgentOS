@@ -12,11 +12,12 @@ import time
 
 sys.dont_write_bytecode = True
 CONTRACT = "external-session-frames-v1"
+ALLOCATOR_LAYOUT = "packed-physical-regions-v1"
 FIELDS = {
     "Cpu": {"self_address": 8, "expected_id": 4, "shared_frames": 8, "fRuntimeReady": 1},
     "SharedFrames": {"locked": 1, "frames": 0},
     "SmpStorage": {"frames": 0},
-    "Frames": {"free": 16, "refs": 16, "available": 8, "next_word": 8, "kernel_root": 8},
+    "Frames": {"free": 16, "refs": 16, "regions": 16, "available": 8, "next_word": 8, "kernel_root": 8},
     "UnsafeCell<main::frames::Frames>": {"value": 0},
     "AtomicBool": {"v": 1},
     "UnsafeCell<u8>": {"value": 1},
@@ -166,7 +167,7 @@ def prepare(build, commit, tree, signed_sha, cpus, *, signed_image=None, unsigne
     sites=elf_sites(elf)
     rx=[p for p in proof["segments"] if p["kind"]==1 and p["flags"]==5]
     require(len(rx)==1 and all(rx[0]["va"] <= sites[key] < rx[0]["va"]+rx[0]["filesz"] for key in ("entry","call","returned")),"Invalid executable session range")
-    return dict(contract=CONTRACT,commit=commit,tree=tree,signed_sha256=signed_sha,cpus=cpus,
+    return dict(contract=CONTRACT,allocator_layout=ALLOCATOR_LAYOUT,commit=commit,tree=tree,signed_sha256=signed_sha,cpus=cpus,
                 kernel_sha256=proof["distribution_sha256"],layout=layout,sites=sites,rx=rx[0],ram=ram)
 
 
@@ -182,13 +183,17 @@ def geometry(shared, config):
     off=s["frames"]+l["UnsafeCell<main::frames::Frames>"]["value"]
     raw=shared[off:off+f["size"]]
     result={}
-    for key,name,width in (("free","&mut [usize]",8),("refs","&mut [u16]",2)):
+    require(config.get("allocator_layout")==ALLOCATOR_LAYOUT,"Wrong allocator address representation")
+    for key,name,width in (("free","&mut [usize]",8),("refs","&mut [u16]",2),
+                           ("regions","&mut [usize]",8)):
         d=l[name]; part=raw[f[key]:f[key]+d["size"]]
         addr=field(part,d,"data_ptr"); count=field(part,d,"length")
-        require(addr>0 and addr%width==0 and 0<count<=config["ram"]//4096 and addr+count*width<=config["ram"],"Invalid allocator RAM slice")
+        maximum=config["ram"]//4096 * (3 if key=="regions" else 1)
+        require(addr>0 and addr%width==0 and 0<count<=maximum and addr+count*width<=config["ram"],"Invalid allocator RAM slice")
         result[key]=[addr,count]
-    a,n=result["free"]; b,m=result["refs"]
-    require(a%4096==0 and b==a+n*8 and n==(m+63)//64,"Invalid complete bitmap/refcount geometry")
+    a,n=result["free"]; b,m=result["refs"]; c,k=result["regions"]
+    require(a%4096==0 and b==a+n*8 and n==(m+63)//64 and
+            c==(b+m*2+7)&~7 and k%3==0,"Invalid complete bitmap/refcount/region geometry")
     result.update({key:field(raw,f,key) for key in ("available","next_word","kernel_root")})
     require(0<result["kernel_root"]<config["ram"] and result["kernel_root"]%4096==0,"Invalid kernel CR3")
     return result
@@ -212,14 +217,35 @@ def decode(raw, config):
     g=geometry(shared,config)
     require(raw["cr3"]==g["kernel_root"],"Wrong actual kernel address space")
     bitmap=bytes.fromhex(raw["bitmap"]); refs=bytes.fromhex(raw["refs"])
-    require(len(bitmap)==g["free"][1]*8 and len(refs)==g["refs"][1]*2,"Truncated physical allocator data")
+    regions=bytes.fromhex(raw["regions"])
+    require(len(bitmap)==g["free"][1]*8 and len(refs)==g["refs"][1]*2 and
+            len(regions)==g["regions"][1]*8,"Truncated physical allocator data")
+    spans=list(struct.iter_unpack("<QQQ",regions))
+    packed=0; previous=0
+    for first,end,offset in spans:
+        require(previous<first<end<=config["ram"]//4096 and offset==packed,
+                "Invalid or aliased packed physical region")
+        packed+=end-first
+        previous=end
+    require(packed==g["refs"][1],"Physical regions do not cover complete packed allocator")
+    # The metadata itself must be in managed RAM and every page of it
+    # unavailable to callers, including the region table and alignment pad.
+    meta_first=g["free"][0]//4096
+    meta_end=(g["regions"][0]+g["regions"][1]*8+4095)//4096
+    owners=[(first,end,offset) for first,end,offset in spans if first<=meta_first<meta_end<=end]
+    require(len(owners)==1,"Allocator metadata outside a single physical span")
+    first,_,offset=owners[0]
+    for page in range(meta_first,meta_end):
+        index=offset+page-first
+        require(not (bitmap[index//8] & (1<<(index%8))) and
+                refs[index*2:index*2+2]==b"\0\0","Allocator metadata is free or referenced")
     bits=int.from_bytes(bitmap,"little"); m=g["refs"][1]
     require(bits>>m==0 and bits.bit_count()==g["available"]>0 and 0<=g["next_word"]<g["free"][1] and
             not any(bitmap[:g["next_word"]*8]),"Invalid allocator count/cursor/tail")
     for i,(n,) in enumerate(struct.iter_unpack("<H",refs)):
         require(not n or not (bitmap[i//8] & (1<<(i%8))),"A free frame has a live reference")
     return dict(apics=sorted(apics.values()),bsp=apics[raw["gs"]],allocator=raw["allocator"],geometry=g,
-                bitmap_sha256=sha(bitmap),refs_sha256=sha(refs))
+                bitmap_sha256=sha(bitmap),refs_sha256=sha(refs),regions_sha256=sha(regions))
 
 
 def verify_pair(config, before, after, base, apics, bsp):
@@ -232,9 +258,11 @@ def verify_pair(config, before, after, base, apics, bsp):
     a,b=decode(before,config),decode(after,config)
     require(a["apics"]==b["apics"]==sorted(apics) and a["bsp"]==b["bsp"]==bsp and a["allocator"]==b["allocator"],"Changed hardware/allocator identity")
     require({k:v for k,v in a["geometry"].items() if k!="next_word"}=={k:v for k,v in b["geometry"].items() if k!="next_word"} and
-            before["bitmap"]==after["bitmap"] and before["refs"]==after["refs"],"Physical frame/reference leak or unexpected free across session")
+            before["bitmap"]==after["bitmap"] and before["refs"]==after["refs"] and
+            before["regions"]==after["regions"],"Physical frame/reference leak, changed region map or unexpected free across session")
     return dict(contract=CONTRACT,result="pass",source_commit=config["commit"],source_tree=config["tree"],signed_sha256=config["signed_sha256"],
-                apics=a["apics"],bsp=bsp,available=a["geometry"]["available"],bitmap_sha256=a["bitmap_sha256"],refs_sha256=a["refs_sha256"])
+                allocator_layout=ALLOCATOR_LAYOUT,apics=a["apics"],bsp=bsp,available=a["geometry"]["available"],
+                bitmap_sha256=a["bitmap_sha256"],refs_sha256=a["refs_sha256"],regions_sha256=a["regions_sha256"])
 
 
 def read_proof(destination, config, roster, cpu_ids, bsp):
@@ -362,7 +390,8 @@ def capture_gdb():
                  roster=roster.hex(),cpus=cpus,allocator=allocator,shared=shared.hex(),
                  online=int.from_bytes(read(base+sites["count"][0],8),"little"),runtime=read(base+sites["runtime"][0],1)[0],
                  rx_sha256=sha(read(base+config["rx"]["va"],config["rx"]["filesz"])),
-                 bitmap=read(g["free"][0],g["free"][1]*8).hex(),refs=read(g["refs"][0],g["refs"][1]*2).hex())
+                 bitmap=read(g["free"][0],g["free"][1]*8).hex(),refs=read(g["refs"][0],g["refs"][1]*2).hex(),
+                 regions=read(g["regions"][0],g["regions"][1]*8).hex())
         if point=="entry": raw["return_pc"]=int.from_bytes(read(sp,8),"little")
         decode(raw,config)
         save(out/("frames-"+point+".json"),raw)

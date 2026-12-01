@@ -34,6 +34,10 @@ impl FrameRange {
 
 pub struct Frames<'a> {
     free: &'a mut [usize],
+    // Sorted, disjoint physical spans encoded as [first PFN, exclusive end
+    // PFN, packed index]. Adjacent admitted descriptors are coalesced.
+    // Holes consume no bitmap bits or references; immutable after bootstrap.
+    regions: &'a mut [usize],
     // One reference for every allocated page, including page tables. Forked
     // user PTEs can retain a page without transferring its original owner.
     refs: &'a mut [u16],
@@ -209,7 +213,33 @@ pub(super) struct ValidatedUefiMap<'a> {
     stride: usize,
 }
 
+struct MetadataLayout {
+    pages: usize,
+    words: usize,
+    region_words: usize,
+    region_offset: usize,
+    metadata_pages: usize,
+}
+
 impl<'a> ValidatedUefiMap<'a> {
+    fn metadata_layout(&self) -> Option<MetadataLayout> {
+        let regions = || self.map.chunks_exact(self.stride).filter_map(ram);
+        let pages = regions().try_fold(0usize, |sum, (first, end)| sum.checked_add(end-first))?;
+        if pages == 0 { return None; }
+        let words = pages.div_ceil(WORD_BITS);
+        // Every maximal physical run has exactly one descriptor with no
+        // adjacent predecessor. Count without allocating a scratch table.
+        let count = regions().filter(|(first, _)|
+            !regions().any(|(_, end)| end == *first)).count();
+        let region_words = count.checked_mul(3)?;
+        let bytes = words.checked_mul(size_of::<usize>())?
+            .checked_add(pages.checked_mul(size_of::<u16>())?)?;
+        let region_offset = bytes.checked_add(size_of::<usize>()-1)? & !(size_of::<usize>()-1);
+        let total = region_offset.checked_add(region_words.checked_mul(size_of::<usize>())?)?;
+        Some(MetadataLayout { pages, words, region_words, region_offset,
+                              metadata_pages: total.div_ceil(PAGE) })
+    }
+
     pub(super) fn new(map: &'a [u8], stride: usize, gop: GopPages) -> Result<Self, MapError> {
         let address_size = unsafe {
             if __cpuid(0x80000000).eax >= 0x80000008 {
@@ -298,29 +328,81 @@ impl Frames<'_> {
     pub(super) unsafe fn from_uefi(validated: ValidatedUefiMap<'_>) -> Option<Self> {
         let (map, stride) = (validated.map, validated.stride);
         let regions = || map.chunks_exact(stride).filter_map(ram);
-        let highest = regions().map(|(_, end)| end).max()?;
-        let words = highest.div_ceil(WORD_BITS);
-        let metadata_bytes = words.checked_mul(size_of::<usize>())?
-            .checked_add(highest.checked_mul(size_of::<u16>())?)?;
-        let metadata_pages = metadata_bytes.div_ceil(PAGE);
-        let metadata = validated.metadata_start(metadata_pages)?;
+        let layout = validated.metadata_layout()?;
+        let metadata = validated.metadata_start(layout.metadata_pages)?;
         let bitmap = (metadata * PAGE) as *mut usize;
-        let refs = bitmap.add(words) as *mut u16;
-        for i in 0..words { ptr::write_volatile(bitmap.add(i), 0); }
-        for i in 0..highest { ptr::write(refs.add(i), 0); }
+        let refs = bitmap.add(layout.words) as *mut u16;
+        let table = (metadata * PAGE + layout.region_offset) as *mut usize;
+        for i in 0..layout.words { ptr::write_volatile(bitmap.add(i), 0); }
+        for i in 0..layout.pages { ptr::write(refs.add(i), 0); }
+        // Build sorted maximal spans directly in the reserved metadata.
+        // The immutable map is prevalidated and disjoint; no fallible
+        // allocation, pointer chase through a hole, or new owner follows.
+        let mut last = 0;
+        let mut packed = 0;
+        let mut used = 0;
+        while let Some((first, end)) = regions().filter(|(first, _)| *first >= last)
+            .min_by_key(|(first, _)| *first) {
+            if used != 0 && first == last {
+                ptr::write(table.add(used-2), end);
+            } else {
+                assert!(used + 3 <= layout.region_words);
+                ptr::write(table.add(used), first);
+                ptr::write(table.add(used+1), end);
+                ptr::write(table.add(used+2), packed);
+                used += 3;
+            }
+            packed += end-first;
+            last = end;
+        }
+        assert_eq!(used, layout.region_words);
+        assert_eq!(packed, layout.pages);
         let mut frames = Self {
-            free: slice::from_raw_parts_mut(bitmap, words),
-            refs: slice::from_raw_parts_mut(refs, highest),
+            free: slice::from_raw_parts_mut(bitmap, layout.words),
+            refs: slice::from_raw_parts_mut(refs, layout.pages),
+            regions: slice::from_raw_parts_mut(table, layout.region_words),
             next_word: 0, available: 0, kernel_root: 0,
         };
-        for (first, end) in regions() {
-            for i in first..end {
-                if i >= metadata && i - metadata < metadata_pages { continue; }
-                frames.free[i / WORD_BITS] |= 1 << (i % WORD_BITS);
+        for n in 0..frames.regions.len()/3 {
+            let (first, end, offset) = frames.region(n);
+            for page in first..end {
+                if page >= metadata && page - metadata < layout.metadata_pages { continue; }
+                let index = offset + page-first;
+                frames.free[index / WORD_BITS] |= 1 << (index % WORD_BITS);
                 frames.available += 1;
             }
         }
         Some(frames)
+    }
+
+    fn region(&self, n: usize) -> (usize, usize, usize) {
+        (self.regions[n*3], self.regions[n*3+1], self.regions[n*3+2])
+    }
+
+    // Binary search the same immutable table in either address space.
+    fn find_region(&self, key: usize, physical: bool) -> Option<(usize, usize, usize)> {
+        let mut lo = 0;
+        let mut hi = self.regions.len()/3;
+        while lo < hi {
+            let mid = lo + (hi-lo)/2;
+            let (first, end, offset) = self.region(mid);
+            let begin = if physical { first } else { offset };
+            let limit = if physical { end } else { offset + end-first };
+            if key < begin { hi = mid; }
+            else if key >= limit { lo = mid+1; }
+            else { return Some((first, end, offset)); }
+        }
+        None
+    }
+
+    fn page_index(&self, page: usize) -> Option<usize> {
+        let (first, _, offset) = self.find_region(page, true)?;
+        Some(offset + page-first)
+    }
+
+    fn index_page(&self, index: usize) -> Option<usize> {
+        let (first, _, offset) = self.find_region(index, false)?;
+        Some(first + index-offset)
     }
 
     pub fn alloc(&mut self) -> Option<Frame> {
@@ -333,7 +415,7 @@ impl Frames<'_> {
         let index = self.next_word * WORD_BITS + bit;
         assert_eq!(self.refs[index], 0, "allocated frame retained by another owner");
         self.refs[index] = 1;
-        Some(Frame(index * PAGE))
+        Some(Frame(self.index_page(index).expect("invalid packed frame index") * PAGE))
     }
 
     /// Allocate a page whose *last byte* is no higher than max_address.
@@ -356,50 +438,50 @@ impl Frames<'_> {
             return None;
         }
         // Divide before adding to avoid overflow for an inclusive u64::MAX.
-        let limit = self.refs.len().min(
-            (max_address / PAGE as u64 +
-             u64::from(max_address % PAGE as u64 == PAGE as u64 - 1)) as usize);
-        let last = limit.checked_sub(pages)?;
+        let limit = (max_address / PAGE as u64 +
+                     u64::from(max_address % PAGE as u64 == PAGE as u64 - 1)) as usize;
         let align_pages = alignment / PAGE;
         let align_up = |index: usize| {
             index.checked_add(align_pages - 1).map(|v| v & !(align_pages - 1))
         };
         let first = (min_address / PAGE as u64 +
                      u64::from(min_address % PAGE as u64 != 0)) as usize;
-        let mut candidate = align_up(first.max(self.next_word * WORD_BITS))?;
-        while candidate <= last {
-            let end = candidate + pages; // bounded by limit
-            let mut index = candidate;
-            // Scan words rather than individual unavailable pages. A blocked
-            // bit rules out every later start through that bit, as the whole
-            // original window would still overlap it. Advance monotonically.
-            while index < end {
-                let bit = index % WORD_BITS;
-                let count = (WORD_BITS - bit).min(end - index);
-                let mask = (usize::MAX >> (WORD_BITS - count)) << bit;
-                let blocked = !self.free[index / WORD_BITS] & mask;
-                if blocked != 0 {
-                    let last_blocked = index / WORD_BITS * WORD_BITS +
-                        WORD_BITS - 1 - blocked.leading_zeros() as usize;
-                    candidate = align_up(last_blocked + 1)?;
-                    break;
+        // Search each maximal physically contiguous run. Packed neighbors
+        // on opposite sides of a hole can never form a DMA range.
+        for n in 0..self.regions.len()/3 {
+            let (base, end, offset) = self.region(n);
+            let Some(last) = end.min(limit).checked_sub(pages) else { continue; };
+            if last < base { continue; }
+            let cursor = self.next_word * WORD_BITS;
+            let mut candidate = align_up(first.max(base + cursor.saturating_sub(offset)))?;
+            while candidate <= last {
+                let begin = offset + candidate-base;
+                let end = begin + pages;
+                let mut index = begin;
+                while index < end {
+                    let bit = index % WORD_BITS;
+                    let count = (WORD_BITS - bit).min(end - index);
+                    let mask = (usize::MAX >> (WORD_BITS - count)) << bit;
+                    let blocked = !self.free[index / WORD_BITS] & mask;
+                    if blocked != 0 {
+                        let last_blocked = index / WORD_BITS * WORD_BITS +
+                            WORD_BITS - 1 - blocked.leading_zeros() as usize;
+                        candidate = align_up(base + last_blocked-offset + 1)?;
+                        break;
+                    }
+                    index += count;
                 }
-                index += count;
-            }
-            if index != end { continue; }
+                if index != end { continue; }
 
-            // First establish the complete interval and all ownership
-            // invariants, then commit. No allocation or fallible step follows.
-            assert!(self.refs[candidate..end].iter().all(|&count| count == 0),
-                    "free range retained by another owner");
-            for i in candidate..end {
-                self.free[i / WORD_BITS] &= !(1usize << (i % WORD_BITS));
-                self.refs[i] = 1;
+                assert!(self.refs[begin..end].iter().all(|&count| count == 0),
+                        "free range retained by another owner");
+                for i in begin..end {
+                    self.free[i / WORD_BITS] &= !(1usize << (i % WORD_BITS));
+                    self.refs[i] = 1;
+                }
+                self.available -= pages;
+                return Some(FrameRange { first: candidate * PAGE, pages });
             }
-            self.available -= pages;
-            // Do not advance past earlier free pages excluded by min/alignment.
-            // alloc() already advances its cursor over fully occupied words.
-            return Some(FrameRange { first: candidate * PAGE, pages });
         }
         None
     }
@@ -440,9 +522,9 @@ impl Frames<'_> {
     /// A page is free only when its final mapping/owner releases it. Caller
     /// must hold the SharedFrames lock and own a real reference.
     pub fn release(&mut self, frame: Frame) {
-        let i = frame.0 / PAGE;
-        assert!(frame.0 % PAGE == 0 && i < self.refs.len() &&
-                self.refs[i] != 0, "release of unowned physical page");
+        assert!(frame.0 % PAGE == 0, "release of unaligned physical page");
+        let i = self.page_index(frame.0 / PAGE).expect("release outside managed RAM");
+        assert!(self.refs[i] != 0, "release of unowned physical page");
         self.refs[i] -= 1;
         if self.refs[i] == 0 {
             assert_eq!(self.free[i / WORD_BITS] & (1 << (i % WORD_BITS)), 0,
@@ -457,7 +539,7 @@ impl Frames<'_> {
     /// The u16 count is bounded and never silently wraps on many forks.
     pub fn retain(&mut self, address: usize) -> Option<()> {
         if address % PAGE != 0 { return None; }
-        let i = address / PAGE;
+        let i = self.page_index(address / PAGE)?;
         let count = self.refs.get_mut(i)?;
         if *count == 0 || *count == u16::MAX { return None; }
         *count += 1;
@@ -466,7 +548,7 @@ impl Frames<'_> {
 
     pub fn references(&self, address: usize) -> Option<u16> {
         if address % PAGE != 0 { return None; }
-        let i = address / PAGE;
+        let i = self.page_index(address / PAGE)?;
         self.refs.get(i).copied().filter(|&count| count != 0)
     }
 
