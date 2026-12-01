@@ -1,5 +1,6 @@
 // Host-compiled real GOP renderer; framebuffer memory is provided by unit tests.
 #[path = "../../kernel/fb_console.rs"] mod fb_console;
+#[path = "../../kernel/fatal_report.rs"] mod fatal_report;
 
 
 use fb_console::{glyph, Geometry, PanicDisplay, PANIC_TEXT_BYTES};
@@ -151,4 +152,52 @@ fn concurrent_panic_claims_allow_only_one_emergency_painter() {
     assert_eq!(winners,1);
     cell(&pixels,24,0,0,1,b'A');
     assert!(display.begin().is_none());
+}
+
+#[test]
+fn fatal_exception_report_keeps_actual_register_fields_and_paints_without_terminal() {
+    let fault = fatal_report::Exception {
+        vector: 14, error: 3, rip: 0x1234_5678_9abc_def0, cr2: 0xffff_8000_0000_0000,
+        cs: 8, rflags: 0x202,
+    };
+    let message = fatal_report::Message::format(format_args!("{}", fault));
+    let expected = b"FATAL VECTOR=000000000000000e ERROR=0000000000000003 RIP=123456789abcdef0 CR2=ffff800000000000\r\nCS=0000000000000008 RFLAGS=0000000000000202\r\n";
+    assert_eq!(message.bytes(), expected);
+
+    // Width 480 => 80 columns at 1x. At 2x the capacity is only
+    // 40*3=120 cells, so the production painter chooses 1x.
+    let width=480;
+    let stride=484;
+    let height=63;
+    let mut pixels=vec![SENTINEL; stride*height];
+    let display=PanicDisplay::new();
+    let geometry=unsafe { Geometry::new(pixels.as_mut_ptr(),width,height,stride,0) }.unwrap();
+    assert!(unsafe { display.publish(geometry) });
+    let output=display.begin().unwrap();
+    assert!(output.paint(message.bytes()));
+    // Verify the actual characters at their independently calculated
+    // cell positions, including wrapping and the second register line.
+    let mut position:usize=0;
+    for &byte in expected {
+        if byte==b'\r' {continue;}
+        if byte==b'\n' {
+            position=position.div_ceil(80)*80;
+        } else {
+            cell(&pixels,stride,(position%80)*6,(position/80)*9,1,byte);
+            position+=1;
+        }
+    }
+    for row in 0..height {
+        assert!(pixels[row*stride+width..(row+1)*stride].iter().all(|&p| p==SENTINEL));
+    }
+    assert!(display.begin().is_none());
+}
+
+#[test]
+fn fatal_report_truncation_preserves_bounded_prefix() {
+    let long="X".repeat(PANIC_TEXT_BYTES+100);
+    let message=fatal_report::Message::format(format_args!("PANIC: {} trailing",long));
+    assert_eq!(message.bytes().len(),PANIC_TEXT_BYTES);
+    assert_eq!(&message.bytes()[..7],b"PANIC: ");
+    assert!(message.bytes()[7..].iter().all(|&c|c==b'X'));
 }

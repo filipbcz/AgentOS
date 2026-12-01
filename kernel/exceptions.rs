@@ -1,4 +1,4 @@
-use crate::{frames::Frames, halt, serial};
+use crate::{frames::Frames, serial};
 use core::{arch::global_asm, ptr};
 
 global_asm!(include_str!("traps.S"));
@@ -83,7 +83,7 @@ impl Descriptors {
 }
 
 #[repr(C)]
-struct Trap { vector: u64, error: u64, rip: u64, cs: u64 }
+struct Trap { vector: u64, error: u64, rip: u64, cs: u64, rflags: u64 }
 
 pub(super) unsafe fn hex(value: u64) {
     let mut digits = [b'0'; 16];
@@ -117,11 +117,13 @@ unsafe extern "C" fn dispatch_exception(trap: &mut Trap, cr2: u64, operand: u64)
         trap.rip = ptr::addr_of!(probe_pass) as u64;
         return 0;
     }
-    serial(b"FATAL VECTOR="); hex(trap.vector);
-    serial(b" ERROR="); hex(trap.error);
-    serial(b" RIP="); hex(trap.rip);
-    serial(b" CR2="); hex(cr2);
-    serial(b"\r\n"); halt();
+    // A fatal CPU exception can interrupt a normal UART write or any
+    // kernel lock holder. Use exactly the same emergency sink as panic,
+    // without depending on the interrupted thread or another CPU.
+    crate::emit_fatal(format_args!("{}", crate::fatal_report::Exception {
+        vector: trap.vector, error: trap.error, rip: trap.rip, cr2,
+        cs: trap.cs, rflags: trap.rflags,
+    }))
 }
 
 pub unsafe fn probe(guard: u64) -> bool {

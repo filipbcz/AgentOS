@@ -82,6 +82,60 @@ def verify_response(after, before, response):
     return size
 
 
+def fatal_scales(image):
+    # The emergency painter starts at the framebuffer origin, not at the
+    # normal terminal origin. Check the real glyphs at both supported scales.
+    return [scale for scale in (1,2)
+            if console.match_text(image,"FATAL VECTOR=",0,0,scale)]
+
+
+def decode_nmi(image):
+    """Decode actual pixels, including all six hardware register fields."""
+    scales=fatal_scales(image)
+    console.require(len(scales)==1,"Missing or ambiguous emergency report")
+    scale=scales[0]
+    columns=min(80,image.fWidth//(6*scale))
+    position=0
+
+    def matches(char):
+        x=(position%columns)*6*scale
+        y=(position//columns)*9*scale
+        return console.match_text(image,char,x,y,scale)
+
+    def literal(text):
+        nonlocal position
+        for char in text:
+            console.require(matches(char),"Incomplete or corrupt fatal register label")
+            position+=1
+
+    def hexword():
+        nonlocal position
+        value=""
+        for _ in range(16):
+            candidates=[char for char in "0123456789abcdef" if matches(char)]
+            console.require(len(candidates)==1,"Incomplete or ambiguous fatal register value")
+            value+=candidates[0]
+            position+=1
+        return int(value,16)
+
+    fields={}
+    for name,label in (("vector","FATAL VECTOR="),("error"," ERROR="),
+                       ("rip"," RIP="),("cr2"," CR2=")):
+        literal(label)
+        fields[name]=hexword()
+    position=((position+columns-1)//columns)*columns
+    literal("CS=")
+    fields["cs"]=hexword()
+    literal(" RFLAGS=")
+    fields["rflags"]=hexword()
+    # Vector 2 has no architectural error code; the common entry supplies
+    # zero. Do not prescribe the interrupted instruction, CR2 or CPU.
+    console.require(fields["vector"]==2 and fields["error"]==0 and
+                    fields["rip"]!=0 and fields["cs"] in (8,0x33) and
+                    fields["rflags"]&2!=0,"Not an actual NMI exception record")
+    return fields
+
+
 def run(args):
     sha = smoke.evidence.sha256
     commit = subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
@@ -101,8 +155,10 @@ def run(args):
         subprocess.run(["mcopy","-i",f"{esp}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(copied)],check=True)
         require(sha(copied)==build["artifacts"]["agentos.efi"],"ESP differs from signed EFI")
         # This profile deliberately has no UART. Do not claim a COM1 observation.
-        require(smoke.physical_oom.MARKER not in copied.read_bytes(),
-                "Historic forced boot OOM marker in the verified signed EFI")
+        signed_bytes=copied.read_bytes()
+        require(smoke.physical_oom.MARKER not in signed_bytes and
+                smoke.physical_oom.BOOT_FRAME_PROBE not in signed_bytes,
+                "Historic boot allocator exercises in the verified signed EFI")
         vars_file=out/"OVMF_VARS.secboot.fd"
         cert=Path.home()/".local/share/agentos/stage1-test-keys/db.crt"
         owner="d7663630-f07a-4739-bc6f-b9f6d6444865"
@@ -162,17 +218,36 @@ def run(args):
                                 "Guest screen geometry changed")
                         before=after
                         print(f"Verified actual GOP response to PS/2 command {number}: {response}",flush=True)
-                    # Quit the VM through the host monitor. This is not a
-                    # claim of orderly guest shutdown or storage durability.
+                    # The ordinary session is complete. Inject a real NMI
+                    # into this isolated VM via the standard QMP command.
+                    # No new boot, modified guest image or debug memory write.
+                    require(not fatal_scales(console.read_image(before)),
+                            "Fatal report already visible before NMI")
+                    injected=qmp.execute("inject-nmi")
+                    require(injected=={},"Unexpected NMI injection acknowledgement")
+                    fatal=out/"fatal-nmi.ppm"
+                    registers=wait_screen(qmp,process,fatal,
+                                          lambda path:decode_nmi(console.read_image(path)),30)
+                    fatal_image=console.read_image(fatal)
+                    require((fatal_image.fWidth,fatal_image.fHeight)==geometry,
+                            "Guest geometry changed during fatal reporting")
+                    nmi={"command":"inject-nmi","reply":injected,"registers":registers,
+                         "before_sha256":sha(before),"after_sha256":sha(fatal)}
+                    write_json(out/"fatal-nmi.json",nmi)
+                    print("QEMU_NO_UART_NMI="+json.dumps(nmi,sort_keys=True),flush=True)
+                    # Intentionally fatal test is complete. Quit through the
+                    # host monitor, not an orderly guest shutdown.
                     qmp.execute("quit")
                     require(process.wait(timeout=15)==0,"QEMU did not exit")
                     files=("physical-oom.log","physical-oom.json","command.json","qtree.txt","keyboard.json","shell-before.ppm",
-                           "shell-after-1.ppm","shell-after-2.ppm","esp-bootx64.efi","OVMF_VARS.secboot.fd")
+                           "shell-after-1.ppm","shell-after-2.ppm","esp-bootx64.efi","OVMF_VARS.secboot.fd",
+                           "fatal-nmi.ppm","fatal-nmi.json")
                     receipt={"schema":1,"result":"pass","source_commit":commit,"cpus":args.cpus,
                              "physical_oom":oom_proof,"signed_efi_sha256":build["artifacts"]["agentos.efi"],
                              "ovmf_code_sha256":sha(args.ovmf_code),"uart_present":False,
                              "ps2_keyboard":True,"boot_log":"info serial","gop_fallback":True,
                              "width":geometry[0],"height":geometry[1],"responses":len(records),
+                             "fatal_nmi":nmi,
                              "seconds":round(time.monotonic()-started,3),
                              "artifacts":{name:sha(out/name) for name in files}}
                     write_json(out/"no-uart.json",receipt)

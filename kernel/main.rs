@@ -51,6 +51,7 @@ mod logger;
 mod monotonic;
 mod timer;
 mod fb_console;
+mod fatal_report;
 use fb_console::glyph;
 
 // Version 3, shared with boot/loader.c. Addresses are identity mapped at handoff.
@@ -83,29 +84,22 @@ fn halt() -> ! {
 #[panic_handler]
 #[allow(non_snake_case)]
 fn panic(aInfo: &PanicInfo) -> ! {
-    // No IRQ reentry, scheduler/TTY lock, or wait for another CPU. Claim
-    // before formatting; a recursive or simultaneous panic just halts.
-    unsafe { asm!("cli", options(nomem, nostack)); }
+    emit_fatal(format_args!("AGENTOS KERNEL PANIC: {}\r\n", aInfo))
+}
+
+/// Shared emergency path for Rust panics and unrecoverable CPU exceptions.
+/// Never take a normal terminal/allocator/logger lock. Claim before
+/// formatting so recursive or simultaneous fatal reports cannot re-enter.
+fn emit_fatal(arguments: core::fmt::Arguments<'_>) -> ! {
+    unsafe { asm!("cli", options(nostack)); }
     let Some(output) = fb_console::PANIC_DISPLAY.begin() else { halt(); };
-    // Keep failure evidence available even before a terminal exists. Bounded
-    // formatting uses no allocator and cannot recursively overflow its buffer.
-    struct PanicText { fBytes: [u8; fb_console::PANIC_TEXT_BYTES], fLength: usize }
-    impl core::fmt::Write for PanicText {
-        fn write_str(&mut self, aText: &str) -> core::fmt::Result {
-            let pLength = aText.len().min(self.fBytes.len() - self.fLength);
-            self.fBytes[self.fLength..self.fLength + pLength].copy_from_slice(&aText.as_bytes()[..pLength]);
-            self.fLength += pLength;
-            // Stop further formatting once the same bounded prefix is full.
-            if pLength == aText.len() { Ok(()) } else { Err(core::fmt::Error) }
-        }
-    }
-    let mut pText = PanicText { fBytes: [0; fb_console::PANIC_TEXT_BYTES], fLength: 0 };
-    let _ = core::fmt::write(&mut pText, format_args!("AGENTOS KERNEL PANIC: {}\r\n", aInfo));
-    let message = &pText.fBytes[..pText.fLength];
-    // Prefer the already published local display, independent of BOOT.LOG
-    // policy or UART presence. The early (unpublished) case writes no GOP.
-    let _ = output.paint(message);
-    unsafe { panic_serial(message); }
+    let message = fatal_report::Message::format(arguments);
+    // Prefer the qualified local display, independently of BOOT.LOG
+    // policy and UART presence. Before GOP publication no pixels are touched.
+    let _ = output.paint(message.bytes());
+    // Bounded, nonblocking acquisition: the interrupted context may own
+    // SERIAL_LOCK. Skip UART instead of deadlocking that CPU.
+    unsafe { panic_serial(message.bytes()); }
     halt()
 }
 
