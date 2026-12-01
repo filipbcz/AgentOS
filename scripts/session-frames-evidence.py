@@ -650,30 +650,12 @@ def capture_gdb():
         require(0<boot_info_address<=config["ram"]-l["BootInfo"]["size"],"Invalid shell BootInfo argument")
         def packet(command,expected):
             reply=gdb.execute("maintenance packet "+command,to_string=True)
-            match=re.search(r'(?m)^received:\s*"([^"]+)"\s*
-        save(out/("frames-"+point+".json"),raw)
-    for point in ("entry","returned"):
-        bp=gdb.Breakpoint(f"*{base+sites[point]:#x}",type=gdb.BP_HARDWARE_BREAKPOINT,internal=True)
-        gdb.execute("continue",to_string=True)
-        snapshot(point); bp.delete()
-        # The ordinary observer remains unchanged. Only the separately staged
-        # preemption driver may request an additional read-only runtime proof.
-        if point=="entry" and os.environ.get("AGENTOS_PREEMPTION_OBSERVER"):
-            script=Path(os.environ["AGENTOS_PREEMPTION_OBSERVER"])
-            spec=importlib.util.spec_from_file_location("runtime_preemption_observer",script)
-            observer=importlib.util.module_from_spec(spec); spec.loader.exec_module(observer)
-            observer.observe_gdb(config,out)
-    gdb.execute("detach",to_string=True)
-
-
-if __name__=="__session_frames_gdb__":
-    capture_gdb()
-,reply)
+            match=re.search(r'(?m)^received:\s*"([^"]+)"\s*$',reply)
             require(match is not None and match[1]==expected,"Unexpected QEMU physical-memory mode response")
             p["physical_mode"].append(match[1])
         packet("qqemu.PhyMemMode","0")
-        packet("Qqemu.PhyMemMode:1","OK")
         try:
+            packet("Qqemu.PhyMemMode:1","OK")
             packet("qqemu.PhyMemMode","1")
             p["boot_info"]=read(boot_info_address,l["BootInfo"]["size"]).hex()
             for pointer in pointers:
