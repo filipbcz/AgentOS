@@ -98,15 +98,18 @@ fn physical_pages(desc: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn conventional_pages(desc: &[u8], (first, end): (usize, usize)) -> Option<(usize, usize)> {
-    if desc[..4] != 7u32.to_le_bytes() || field(desc, 32) >> 63 != 0 ||
-       end > isize::MAX as usize / PAGE { return None; }
+    // Classify eligible conventional RAM before applying address limits.
+    // Preflight must reject invalid RAM, not silently treat it as reserved.
+    if desc[..4] != 7u32.to_le_bytes() || field(desc, 32) >> 63 != 0 { return None; }
     // Keep low memory available for legacy firmware structures and future AP startup.
     let first = first.max(0x100000 / PAGE);
     (first < end).then_some((first, end))
 }
 
 pub(super) fn ram(desc: &[u8]) -> Option<(usize, usize)> {
-    conventional_pages(desc, physical_pages(desc)?)
+    let (first, end) = conventional_pages(desc, physical_pages(desc)?)?;
+    // Preserve the independent range guard for consumers of ram().
+    (end <= isize::MAX as usize / PAGE).then_some((first, end))
 }
 
 // This is the page footprint of the visible mode handed off by GOP, not
@@ -172,7 +175,8 @@ fn validate_uefi_map(map: &[u8], stride: usize, address_size: Option<u32>,
     for desc in map.chunks_exact(stride) {
         let range = physical_pages(desc).ok_or(MapError::Invalid)?;
         if let Some((first, end)) = conventional_pages(desc, range) {
-            // Check exactly the pages used by both Frames and paging::install.
+            // Check the admitted type and clipped physical range before any
+            // representation filter can hide RAM beyond the address limits.
             // GOP supplies the framebuffer independently of the memory map;
             // a hole or a non-allocatable descriptor is not itself a conflict.
             if end > physical_end || end > IDENTITY_LIMIT / PAGE { return Err(MapError::Invalid); }

@@ -926,6 +926,43 @@ fn uefiMapChecksBspPhysicalWidthBeforeAdmittingConventionalRam() {
 }
 
 #[test]
+fn uefiMapRejectsConventionalRamHiddenBySignedRangeLimit() {
+    // These geometrically valid intervals exceed every supported physical
+    // width. Previously conventional_pages silently returned None because
+    // the exclusive end did not fit in isize, even with usable RAM present.
+    let signed_boundary = 1u64 << 63;
+    for (start, pages) in [
+        (signed_boundary - PAGE as u64, 1),
+        (signed_boundary - PAGE as u64, 2),
+        (signed_boundary, 1),
+        (u64::MAX & !(PAGE as u64 - 1), 1),
+    ] {
+        let valid = (7, 0x100000, 4, 0);
+        let invalid = (7, start, pages, 0);
+        for stride in [40, 48, 64] {
+            for entries in [[valid, invalid], [invalid, valid]] {
+                let map = uefiGeometry(stride, &entries);
+                let before = map.clone();
+                assert_eq!(validate_uefi_map(&map, stride, Some(52), None), Err(MapError::Invalid));
+                assert_eq!(map, before);
+                // The standalone ram() consumer still never exposes the
+                // unrepresentable range as a slice-backed allocation.
+                let expected = vec![(0x100, 0x104)];
+                assert_eq!(map.chunks_exact(stride).filter_map(ram).collect::<Vec<_>>(), expected);
+            }
+            // Preserve the existing policy for non-allocatable descriptors:
+            // their geometry must be valid, but they are not mapped as RAM.
+            for (kind, attributes) in [(0, 0), (11, 0), (7, 1u64 << 63)] {
+                let map = uefiGeometry(stride, &[valid, (kind, start, pages, attributes)]);
+                assert_eq!(validate_uefi_map(&map, stride, Some(52), None), Ok(()));
+                assert_eq!(map.chunks_exact(stride).filter_map(ram).collect::<Vec<_>>(),
+                           vec![(0x100, 0x104)]);
+            }
+        }
+    }
+}
+
+#[test]
 fn uefiMapRequiresEnumeratedSupportedPhysicalWidth() {
     let map = uefiGeometry(40, &[(7, 0x100000, 2, 0)]);
     for capacity in [None, Some(0), Some(31), Some(53), Some(255), Some(48 << 8)] {
