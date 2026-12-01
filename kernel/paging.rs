@@ -561,6 +561,22 @@ pub(super) fn bootstrapPagingControl(aCr4: usize, aCr3: usize) -> Option<(usize,
     Some((aCr4 & !(PGE | PCIDE), pNeutralRoot))
 }
 
+// User data is copied only through validated supervisor identity aliases,
+// never by disabling SMAP or dereferencing a raw user virtual pointer.
+// Each logical CPU selects its own supported protection bits before it
+// accepts tasks. CPUs without leaf 7 retain software/PTE isolation.
+pub(super) fn runtimePagingControl(aCr4: usize, aLeaf7: Option<u32>) -> usize {
+    const SMEP: usize = 1 << 20;
+    const SMAP: usize = 1 << 21;
+    let pFeatures = aLeaf7.unwrap_or(0);
+    // The existing x87/SSE and flat FS/GS context does not expose FSGSBASE,
+    // OSXSAVE or CR4.PCE to user threads.
+    let mut pControl = aCr4 & !((1 << 16) | (1 << 18) | (1 << 8) | SMEP | SMAP);
+    if pFeatures & (1 << 7) != 0 { pControl |= SMEP; }
+    if pFeatures & (1 << 20) != 0 { pControl |= SMAP; }
+    pControl
+}
+
 /// Called once by the BSP with interrupts disabled, on the loader-provided stack.
 pub unsafe fn install(info: &BootInfo, map: &[u8], frames: &mut Frames<'_>, platform: &crate::acpi::Platform,
                       pci_windows: impl Iterator<Item=(usize, usize)>) -> Option<usize> {

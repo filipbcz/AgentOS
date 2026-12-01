@@ -650,3 +650,20 @@ fn bootstrapPagingNormalizesInheritedContexts() {
         assert_eq!(paging::bootstrapPagingControl(OTHER | flags, ROOT), None);
     }
 }
+
+#[test]
+fn runtimePagingEnablesOnlyEnumeratedSupervisorProtections() {
+    const SMEP: usize = 1 << 20;
+    const SMAP: usize = 1 << 21;
+    const CLEAR: usize = (1 << 8) | (1 << 16) | (1 << 18);
+    const KEEP: usize = 0x620;
+    for inherited in [0, SMEP, SMAP, SMEP | SMAP] {
+        for (features, expected) in [(None, 0), (Some(0), 0),
+            (Some(1 << 7), SMEP), (Some(1 << 20), SMAP),
+            (Some((1 << 7) | (1 << 20)), SMEP | SMAP),
+            (Some(u32::MAX), SMEP | SMAP)] {
+            assert_eq!(paging::runtimePagingControl(KEEP | CLEAR | inherited, features),
+                       KEEP | expected);
+        }
+    }
+}

@@ -92,6 +92,38 @@ class CacheControlTests(unittest.TestCase):
             runner.verify_cache_controls(rows,2)
 
 
+class CpuProtectionTests(unittest.TestCase):
+    def fixture(self,values):
+        state=[]; features=[]
+        for index,(smep,smap) in enumerate(values):
+            cr4=0x620|(int(smep)<<20)|(int(smap)<<21)
+            state.append(dict(cpu_index=index,registers=f"CPU#{index}\r\nCR4={cr4:08x}\r\n"))
+            features.append(dict(cpu_index=index,qom_path=f"/cpu/{index}",smep=smep,smap=smap))
+        return state,features,len(values)
+
+    def test_each_cpu_matches_independent_feature_enumeration(self):
+        for values in ([(False,False)],[(True,False)],[(False,True)],
+                       [(True,True)],[(True,True),(False,False)]):
+            result=runner.verify_cpu_protections(*self.fixture(values))
+            self.assertEqual([(r["smep"],r["smap"]) for r in result],values)
+
+    def test_reject_missing_protection_or_unsupported_enable(self):
+        for features,actual in (((True,True),0x620),((True,True),0x100620),
+                                ((False,False),0x300620),((True,True),0x320620),
+                                ((True,True),0x340620),((True,True),0x300600)):
+            state,props,count=self.fixture([features])
+            state[0]["registers"]=f"CPU#0\nCR4={actual:08x}\n"
+            with self.subTest(actual=actual),self.assertRaises(ValueError):
+                runner.verify_cpu_protections(state,props,count)
+        for change in (lambda s,f:f.pop(),lambda s,f:f[1].update(qom_path=f[0]["qom_path"]),
+                       lambda s,f:f[1].update(smep=1),
+                       lambda s,f:s[1].update(registers=s[0]["registers"])):
+            state,props,count=self.fixture([(True,True),(True,True)])
+            change(state,props)
+            with self.assertRaises(ValueError):
+                runner.verify_cpu_protections(state,props,count)
+
+
 class LiveDescriptorTests(unittest.TestCase):
     def fixture(self,cpus):
         module=runner.descriptors

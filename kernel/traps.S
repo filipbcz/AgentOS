@@ -1,5 +1,15 @@
 // x86-64, Intel syntax (included via global_asm). All gates enter at CPL0.
 .section .text.traps,"ax"
+// Interrupt/trap delivery preserves live AC. Clear it before entering
+// kernel code so a user-set AC cannot bypass SMAP. The saved hardware
+// RFLAGS frame is untouched, and IRETQ still restores the task's flags.
+// Use universally legal instructions, including on CPUs without SMAP.
+.macro kernel_flags
+    cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
+.endm
 .macro vector n
 isr_\n:
     .if !( (\n==8)||(\n==10)||(\n==11)||(\n==12)||(\n==13)||(\n==14)||(\n==17)||(\n==21)||(\n==29)||(\n==30) )
@@ -16,7 +26,7 @@ isr_common:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     .irp reg,rax,rcx,rdx,rsi,rdi,r8,r9,r10,r11,rbx
         push \reg
     .endr
@@ -72,7 +82,7 @@ timer_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     .macro save_context
     .irp reg,rax,rcx,rdx,rsi,rdi,r8,r9,r10,r11,rbx,rbp,r12,r13,r14,r15
         push \reg
@@ -91,7 +101,7 @@ serial_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     call serial_interrupt
     jmp restore_context
@@ -100,7 +110,7 @@ keyboard_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     call keyboard_interrupt
     jmp restore_context
@@ -111,7 +121,7 @@ keyboard_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     mov esi, \vector
     call pci_interrupt
@@ -124,7 +134,7 @@ reschedule_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     call reschedule_interrupt
 restore_context:
@@ -145,7 +155,7 @@ restore_context:
 .global native_syscall
 native_syscall:
     // SYSCALL saves RIP/RFLAGS in RCX/R11 but does not switch RSP.
-    // FMASK disabled interrupts before this first instruction.
+    // FMASK cleared IF, DF and AC before this first instruction.
     swapgs
     mov gs:[8], rsp
     mov rsp, gs:[16]

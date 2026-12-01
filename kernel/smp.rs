@@ -3,7 +3,7 @@ use crate::{acpi::{Platform, NmiInputs}, exceptions::{hex, Descriptors}, frames:
             halt, out, process::Programs, scheduler::{Context, Queue}, serial};
 use crate::{bringup_clock::BringupClock, reference_clock::{ReferenceClock, WaitError},
             cpu_topology::{CpuRoster, CpuSlot, LegacyDestination, MAX_CPUS}};
-use core::{arch::{asm, x86_64::__cpuid}, cell::UnsafeCell, hint::spin_loop, ptr,
+use core::{arch::{asm, x86_64::{__cpuid, __cpuid_count}}, cell::UnsafeCell, hint::spin_loop, ptr,
            sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}};
 
 extern "C" {
@@ -413,10 +413,22 @@ impl Cpu {
             asm!("wrmsr", in("ecx") index, in("eax") value as u32, in("edx") (value >> 32) as u32);
         }
         extern "C" { fn native_syscall(); }
-        // User threads currently own x87/SSE context and flat FS/GS selectors.
+        // The hardware protection policy is per CPU, not inferred from BSP.
+        // CPUID leaf 7 may be absent on an otherwise supported processor.
         let cr4: usize;
         asm!("mov {}, cr4", out(reg) cr4);
-        asm!("mov cr4, {}", in(reg) (cr4 & !((1<<16) | (1<<18) | (1<<8))));
+        let pLeaf7 = if __cpuid(0).eax >= 7 { Some(__cpuid_count(7, 0).ebx) } else { None };
+        let pControl = crate::paging::runtimePagingControl(cr4, pLeaf7);
+        let pActual: usize;
+        let pFlags: usize;
+        // Clear any inherited AC before enabling SMAP. Unlike CLAC, this
+        // sequence is legal on CPUs that do not enumerate SMAP.
+        asm!("pushfq", "and qword ptr [rsp], -262145", "popfq",
+             "mov cr4, {control}", "mov {actual}, cr4", "pushfq", "pop {flags}",
+             control=in(reg) pControl, actual=out(reg) pActual, flags=out(reg) pFlags);
+        if pActual != pControl || pFlags & (1 << 18) != 0 {
+            return Err(b"CPU paging protection readback mismatch");
+        }
         msr(0xc0000100, 0);
         msr(0xc0000102, 0);
         if __cpuid(1).edx & (1 << 11) != 0 { msr(0x174, 0); } // disable legacy SYSENTER

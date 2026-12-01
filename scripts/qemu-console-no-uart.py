@@ -159,6 +159,36 @@ def verify_cache_controls(state,cpus):
     return result
 
 
+def verify_cpu_protections(state,features,cpus):
+    # Independent live QOM CPU capability enumeration and HMP CR4 snapshot.
+    # Compare each CPU, not a guest marker, CPU model name or BSP alone.
+    require(len(state)==len(features)==cpus and
+            {row["cpu_index"] for row in state}==set(range(cpus)) and
+            {row["cpu_index"] for row in features}==set(range(cpus)) and
+            len({row["qom_path"] for row in features})==cpus,
+            "Incomplete or duplicate protection CPU roster")
+    by_cpu={row["cpu_index"]:row for row in features}
+    result=[]
+    for row in sorted(state,key=lambda row:row["cpu_index"]):
+        index=row["cpu_index"]
+        f=by_cpu[index]
+        require(isinstance(f["qom_path"],str) and f["qom_path"] and
+                type(f["smep"]) is bool and type(f["smap"]) is bool,
+                "Invalid actual CPU feature data")
+        dump=row["registers"]
+        identity=re.findall(r"(?m)^CPU#(\d+)\r?$",dump)
+        cr4=re.findall(r"\bCR4=([0-9a-fA-F]{8,16})\b",dump)
+        require(identity==[str(index)] and len(cr4)==1,
+                "Missing or foreign actual CR4")
+        value=int(cr4[0],16)
+        expected=(int(f["smep"])<<20)|(int(f["smap"])<<21)
+        require(value&((1<<20)|(1<<21))==expected and value&(1<<5)!=0 and
+                value&((1<<7)|(1<<8)|(1<<12)|(1<<16)|(1<<17)|(1<<18))==0,
+                f"CPU {index} paging protections or context policy differ")
+        result.append(dict(cpu_index=index,cr4=value,smep=f["smep"],smap=f["smap"]))
+    return result
+
+
 def run(args):
     sha = smoke.evidence.sha256
     commit = subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
@@ -271,6 +301,19 @@ def run(args):
                                 "Descriptor snapshot is not stopped")
                         before_state=capture_cpu_state("before")
                         cache_controls=verify_cache_controls(before_state,args.cpus)
+                        features=[]
+                        for cpu in qmp.execute("query-cpus-fast"):
+                            path=cpu["qom-path"]
+                            features.append(dict(cpu_index=cpu["cpu-index"],qom_path=path,
+                                smep=qmp.execute("qom-get",{"path":path,"property":"smep"}),
+                                smap=qmp.execute("qom-get",{"path":path,"property":"smap"})))
+                        write_json(out/"cpu-protection-features.json",features)
+                        cpu_protection=verify_cpu_protections(before_state,features,args.cpus)
+                        # The existing TCG max profile must actually exercise
+                        # both features, not just a supported absence path.
+                        require(all(row["smep"] and row["smap"] for row in cpu_protection),
+                                "Reference QEMU max lacks SMEP/SMAP coverage")
+                        print("QEMU_CPU_PROTECTION="+json.dumps(cpu_protection,sort_keys=True),flush=True)
                         def read_descriptor(index,address,size,name):
                             path=out/f"descriptor-cpu{index}-{name}.bin"
                             reply=qmp.execute("memsave",{"val":address,"size":size,
@@ -308,7 +351,8 @@ def run(args):
                     files=("physical-oom.log","physical-oom.json","command.json","qtree.txt","keyboard.json","shell-before.ppm",
                            "shell-after-1.ppm","shell-after-2.ppm","esp-bootx64.efi","OVMF_VARS.secboot.fd",
                            "fatal-nmi.ppm","fatal-nmi.json","fatal-nmi-request.json",
-                           "fatal-nmi-before.json","fatal-nmi-after.json","descriptors.json")
+                           "fatal-nmi-before.json","fatal-nmi-after.json","descriptors.json",
+                           "cpu-protection-features.json")
                     files+=tuple(f"descriptor-cpu{i}-{name}.bin" for i in range(args.cpus)
                                  for name in ("idt","gdt","tss","rx"))
                     receipt={"schema":1,"result":"pass","source_commit":commit,"cpus":args.cpus,
@@ -317,7 +361,7 @@ def run(args):
                              "ps2_keyboard":True,"boot_log":"info serial","gop_fallback":True,
                              "width":geometry[0],"height":geometry[1],"responses":len(records),
                              "fatal_nmi":nmi,"cache_controls":cache_controls,
-                             "live_descriptors":descriptor_proof,
+                             "live_descriptors":descriptor_proof,"cpu_protection":cpu_protection,
                              "seconds":round(time.monotonic()-started,3),
                              "artifacts":{name:sha(out/name) for name in files}}
                     write_json(out/"no-uart.json",receipt)
