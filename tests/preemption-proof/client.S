@@ -355,9 +355,13 @@ worker_\label:
     movq %r14,%xmm15
     movq %r10,%xmm1
     punpcklqdq %xmm1,%xmm15
-#if defined(PREEMPT_CPUS) && (PREEMPT_CPUS == 4 || PREEMPT_CPUS == 8)
-    /* A fixed bounded window, not a soak. The observer must still prove
-     * all six real local IRQ switches and normal completion independently. */
+#ifdef PREEMPT_RUNTIME_ITERATIONS
+    /* The fresh proof uses a bounded register window, not a throughput
+     * test. Its host verifier authenticates this exact immediate and
+     * requires all six consecutive local timer switches and real exits.
+     * Keep historical builds without the explicit profile unchanged. */
+    mov $PREEMPT_RUNTIME_ITERATIONS,%ecx
+#elif defined(PREEMPT_CPUS) && (PREEMPT_CPUS == 4 || PREEMPT_CPUS == 8)
     mov $0x100000,%ecx
 #else
     mov $0x4000000,%ecx

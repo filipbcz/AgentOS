@@ -438,7 +438,11 @@ impl Cpu {
                 if seen > wakeup { return Err(b"duplicate timer interrupt"); }
             }
         }
+        // A masked, expired one-shot still has a programmed initial
+        // count. End its ownership explicitly before another timer user
+        // changes the divider or unmasks the LVT.
         self.apic.write(0x320, MASK | TIMER);
+        self.apic.write(0x380, 0);
         let wakes = self.hlt_wakes.load(Ordering::Acquire);
         if wakes != WAKEUPS { return Err(b"timer did not interrupt HLT"); }
         serial(b"AGENTOS TASK ");
@@ -631,6 +635,10 @@ impl Cpu {
     }
 
     unsafe fn measure_idle(&self) -> Result<(), Error> {
+        // Disarm the previous countdown while the LVT is masked. Changing
+        // the divider must not restart a previously expired timer.
+        self.apic.write(0x320, MASK | TIMER);
+        self.apic.write(0x380, 0);
         let baseline = self.interrupts.load(Ordering::Acquire);
         // 30 s at divide-by-128, using the 10 ms calibration at divide-by-16.
         let count = self.interval.checked_mul(375).ok_or(b"idle interval overflow" as Error)?;
@@ -657,7 +665,8 @@ impl Cpu {
             wakes += 1;
             let seen = self.interrupts.load(Ordering::Acquire).wrapping_sub(baseline);
             if seen == timers { continue; } // a non-timer interrupt woke HLT
-            if seen != timers + 1 || self.apic.read(0x390) != 0 { return Err(b"invalid idle timer"); }
+            if seen != timers + 1 { return Err(b"invalid idle timer: interrupt count"); }
+            if self.apic.read(0x390) != 0 { return Err(b"invalid idle timer: current count"); }
             timers = seen;
             let elapsed = timestamp() - start;
             if elapsed >= target - target / 100 { break elapsed; }
@@ -668,6 +677,7 @@ impl Cpu {
         };
         if waiting >= elapsed { return Err(b"invalid idle accounting"); }
         self.apic.write(0x320, MASK | TIMER);
+        self.apic.write(0x380, 0);
         self.apic.write(0x3e0, 3);
         self.idle.get().write(IdleSample { wakes, timers, elapsed, active: elapsed - waiting });
         Ok(())

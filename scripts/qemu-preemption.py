@@ -116,6 +116,7 @@ def client_windows(symbol_file,client,cpus):
 def stage(dest,cpus,preflight):
     source=ROOT/"tests/preemption-proof/client.S"
     flags=[] if cpus==1 else [f"-DPREEMPT_CPUS={cpus}"]
+    flags.append(f"-DPREEMPT_RUNTIME_ITERATIONS={observer.profile(cpus)[1]}")
     cmd("gcc-13",*flags,"-c",source,"-o",dest/"entry.o")
     cmd("ld","--no-undefined","--build-id=none","-z","noexecstack","-T",ROOT/"user/user.ld",
         "-o",dest/"client.symbols.elf",dest/"entry.o")

@@ -15,16 +15,21 @@ spec=importlib.util.spec_from_file_location("preemption_layout",HERE/"preemption
 layout=importlib.util.module_from_spec(spec); spec.loader.exec_module(layout)
 require=layout.require
 word=layout.word
-CONTRACT="external-runtime-preemption-v1"
+CONTRACT="external-runtime-preemption-v2"
+HISTORICAL_CONTRACT="external-runtime-preemption-v1"
 CHAIN=6
 
 
-def profile(cpus):
-    require(cpus in (1,2,4,8),"Unsupported evidence profile")
+def profile(cpus,contract=CONTRACT):
+    require(cpus in (1,2,4,8) and contract in (CONTRACT,HISTORICAL_CONTRACT),"Unsupported evidence profile")
     tags={chr(65+i): ([0x76543210fedcba98,0x8877665544332211] if i==1 else
           [0x1122334455667788^(i*0x0101010101010101),0x89abcdef01234567^(i*0x0001000100010001)])
           for i in range(2*cpus)}
-    return tags,0x4000000 if cpus in (1,2) else 0x100000
+    # The older 67M-iteration low-CPU workload outlasted its guest
+    # deadline after the required IRQ chains had already completed.
+    # Preserve the exact old replay bound, not a historical PASS claim.
+    iterations=(0x4000000 if contract==HISTORICAL_CONTRACT else 0x400000) if cpus in (1,2) else 0x100000
+    return tags,iterations
 
 
 def sha(data):
@@ -73,7 +78,7 @@ def thread_index(response):
 def bind(config,ready):
     n=config["cpus"]; p=config["preflight"]; c=p["layout"]["cpu"]
     qmp=qmp_map(config["qmp"],n)
-    require(config["contract"]==CONTRACT and p["contract"]=="preemption-layout-v1" and
+    require(config["contract"] in (CONTRACT,HISTORICAL_CONTRACT) and p["contract"]=="preemption-layout-v1" and
             ready["site"]==config["base"]+p["sites"]["site"] and ready["hardware"] is True and
             ready["runtime"]==1 and ready["online"]==n and ready["rx_sha256"]==p["rx"]["sha256"] and
             ready["threads"]==n and type(ready["armed_ns"]) is int and ready["armed_ns"]>0,
@@ -101,7 +106,7 @@ class Scan:
     def __init__(self,config,ready,identities=None,bounds=None):
         self.config=config; self.bound=bind(config,ready)
         self.layout=config["preflight"]["layout"]
-        self.tags,self.iterations=profile(config["cpus"])
+        self.tags,self.iterations=profile(config["cpus"],config["contract"])
         self.windows=config["windows"]
         require(set(self.windows)==set(self.tags) and all(len(v)==3 and len(set(v))==3 for v in self.windows.values()) and
                 len({pc for v in self.windows.values() for pc in v})==3*len(self.tags),"Missing/overlapping worker windows")

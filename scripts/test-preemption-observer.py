@@ -78,6 +78,27 @@ def sequence(n):
 
 
 class FreshObserverTests(unittest.TestCase):
+    def test_explicit_window_profiles_and_historical_replay(self):
+        for cpus in (1,2,4,8):
+            tags,iterations=o.profile(cpus)
+            old_tags,old_iterations=o.profile(cpus,o.HISTORICAL_CONTRACT)
+            self.assertEqual(tags,old_tags)
+            self.assertEqual(iterations,0x400000 if cpus in (1,2) else 0x100000)
+            self.assertEqual(old_iterations,0x4000000 if cpus in (1,2) else 0x100000)
+        with self.assertRaises(ValueError):
+            o.profile(2,"unknown")
+        c,r,rows,ids,bounds=sequence(2)
+        # Make the exact same six local switches at a remaining count
+        # possible in v1 but impossible in the freshly linked v2 client.
+        for row in rows:
+            for key in ("out_context","next_context"):
+                raw=bytearray.fromhex(row[key])
+                put(raw,512+104,o.word(raw,512+104)+0x400000)
+                row[key]=raw.hex()
+        with self.assertRaises(ValueError):
+            o.verify(c,r,rows,ids,bounds)
+        self.assertEqual(len(o.verify(dict(c,contract=o.HISTORICAL_CONTRACT),r,rows,ids,bounds)),2)
+
     def test_disjoint_complete_real_shape_all_profiles(self):
         for cpus in (1,2,4,8):
             config,ready,rows,ids,bounds=sequence(cpus)
