@@ -136,6 +136,26 @@ def decode_nmi(image):
     return fields
 
 
+def verify_cache_controls(state,cpus):
+    # Reuse the existing actual HMP register captures, not a guest marker.
+    # The reference firmware has normal caching on BSP; every AP must
+    # have adopted that mode without losing PG, PE or supervisor WP.
+    require(len(state)==cpus and {row["cpu_index"] for row in state}==set(range(cpus)),
+            "Incomplete or duplicate CPU cache state")
+    result=[]
+    for row in sorted(state,key=lambda row:row["cpu_index"]):
+        dump=row["registers"]
+        identity=re.findall(r"(?m)^CPU#(\d+)\r?$",dump)
+        cr0=re.findall(r"\bCR0=([0-9a-fA-F]{8,16})\b",dump)
+        require(identity==[str(row["cpu_index"])] and len(cr0)==1,
+                "Missing or foreign actual CR0")
+        value=int(cr0[0],16)
+        require(value&0x60000000==0 and value&0x80010001==0x80010001,
+                f"CPU {row['cpu_index']} cache or supervisor protection mode differs")
+        result.append({"cpu_index":row["cpu_index"],"cr0":value})
+    return result
+
+
 def run(args):
     sha = smoke.evidence.sha256
     commit = subprocess.check_output(["git","rev-parse","--verify","HEAD"],cwd=ROOT,text=True).strip()
@@ -232,7 +252,9 @@ def run(args):
                                 "registers":qmp.execute("human-monitor-command",{
                                     "command-line":"info registers","cpu-index":index})})
                         write_json(out/f"fatal-nmi-{label}.json",state)
-                    capture_cpu_state("before")
+                        return state
+                    before_state=capture_cpu_state("before")
+                    cache_controls=verify_cache_controls(before_state,args.cpus)
                     injected=qmp.execute("inject-nmi")
                     require(injected=={},"Unexpected NMI injection acknowledgement")
                     write_json(out/"fatal-nmi-request.json",{"command":"inject-nmi",
@@ -265,7 +287,7 @@ def run(args):
                              "ovmf_code_sha256":sha(args.ovmf_code),"uart_present":False,
                              "ps2_keyboard":True,"boot_log":"info serial","gop_fallback":True,
                              "width":geometry[0],"height":geometry[1],"responses":len(records),
-                             "fatal_nmi":nmi,
+                             "fatal_nmi":nmi,"cache_controls":cache_controls,
                              "seconds":round(time.monotonic()-started,3),
                              "artifacts":{name:sha(out/name) for name in files}}
                     write_json(out/"no-uart.json",receipt)

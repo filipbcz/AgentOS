@@ -68,4 +68,26 @@ class FatalScreenTests(unittest.TestCase):
                 runner.decode_nmi(fatal_pixels(640,1,80,invalid))
 
 
+
+class CacheControlTests(unittest.TestCase):
+    def rows(self, values):
+        return [{"cpu_index":i,"registers":f"\r\nCPU#{i}\r\nCR0={value:08x} CR2=0000000000000000\r\n"}
+                for i,value in enumerate(values)]
+
+    def test_reference_processors_preserve_wp_and_enable_normal_caching(self):
+        for cpus in (1,2):
+            values=[0x80010033,0x80010013][:cpus]
+            self.assertEqual(runner.verify_cache_controls(self.rows(values),cpus),
+                             [{"cpu_index":i,"cr0":v} for i,v in enumerate(values)])
+
+    def test_reject_inherited_init_mode_missing_wp_or_wrong_cpu(self):
+        for value in (0xe0010013,0xc0010013,0xa0010013,0x80000013,0x00010013):
+            with self.subTest(cr0=value),self.assertRaises(ValueError):
+                runner.verify_cache_controls(self.rows([0x80010033,value]),2)
+        rows=self.rows([0x80010033,0x80010013])
+        rows[1]["registers"]=rows[0]["registers"]
+        with self.assertRaises(ValueError):
+            runner.verify_cache_controls(rows,2)
+
+
 if __name__=="__main__":unittest.main()

@@ -1166,7 +1166,7 @@ unsafe extern "C" fn dispatch_syscall(ctx: &mut Context) -> usize {
 #[no_mangle]
 unsafe extern "C" fn ap_main(cpu: &'static Cpu) -> ! {
     cpu.descriptors.as_ref().unwrap().load();
-    match cpu.apic.enable(false).and_then(|_| {
+    match crate::cpu_memory::initialize_ap().and_then(|_| cpu.apic.enable(false)).and_then(|_| {
         cpu.initialize_local_cpu()?;
         // On the TSC-only bring-up path each AP must first measure its
         // own rate against PIT. Do not use the BSP's raw TSC as its clock.
@@ -1279,6 +1279,8 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     }
     let ids = roster.ids();
     apic.enable(true)?;
+    // Publish the firmware memory-type policy before the first SIPI.
+    crate::cpu_memory::publish_bsp()?;
     let (clock,boot_rate) = if physical_ready {
         (BringupClock::Physical(ReferenceClock::select(platform.pm_timer,crate::hpet::reference())
             .ok_or(b"no progressing hardware reference clock" as Error)?),None)

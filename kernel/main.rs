@@ -9,6 +9,7 @@ mod exceptions;
 mod acpi;
 mod cpu_topology;
 mod local_apic;
+mod cpu_memory;
 mod pci;
 mod pci_irq;
 mod dma;
