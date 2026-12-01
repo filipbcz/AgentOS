@@ -20,6 +20,9 @@ SPEC = importlib.util.spec_from_file_location("qemu_smoke", ROOT/"scripts/qemu-s
 smoke = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(smoke)
 console = smoke.console
+DESCRIPTORS_SPEC = importlib.util.spec_from_file_location("live_exception_descriptors",ROOT/"scripts/live-exception-descriptors.py")
+descriptors = importlib.util.module_from_spec(DESCRIPTORS_SPEC)
+DESCRIPTORS_SPEC.loader.exec_module(descriptors)
 
 
 def write_json(path, data):
@@ -253,8 +256,32 @@ def run(args):
                                     "command-line":"info registers","cpu-index":index})})
                         write_json(out/f"fatal-nmi-{label}.json",state)
                         return state
-                    before_state=capture_cpu_state("before")
-                    cache_controls=verify_cache_controls(before_state,args.cpus)
+                    # Freeze only after both ordinary keyboard challenges.
+                    # Read the actual active descriptors, with no guest writes,
+                    # then resume before the unchanged NMI delivery test.
+                    debug_spec=importlib.util.spec_from_file_location("kernel_debug_descriptors",ROOT/"scripts/kernel-debug.py")
+                    debug=importlib.util.module_from_spec(debug_spec)
+                    debug_spec.loader.exec_module(debug)
+                    debug.verify_signed(ROOT/"build")
+                    offsets,rx=descriptors.signed_layout(debug,(ROOT/"build/kernel.elf").read_bytes())
+                    require(qmp.execute("stop")=={},"Could not pause descriptor snapshot")
+                    try:
+                        status=qmp.execute("query-status")
+                        require(status["running"] is False and status["status"]=="paused",
+                                "Descriptor snapshot is not stopped")
+                        before_state=capture_cpu_state("before")
+                        cache_controls=verify_cache_controls(before_state,args.cpus)
+                        def read_descriptor(index,address,size,name):
+                            path=out/f"descriptor-cpu{index}-{name}.bin"
+                            reply=qmp.execute("memsave",{"val":address,"size":size,
+                                "filename":str(path),"cpu-index":index})
+                            require(reply=={},"Actual descriptor memory read failed")
+                            return path.read_bytes()
+                        descriptor_proof=descriptors.verify_tables(offsets,rx,before_state,read_descriptor)
+                        write_json(out/"descriptors.json",descriptor_proof)
+                        print("QEMU_LIVE_DESCRIPTORS="+json.dumps(descriptor_proof,sort_keys=True),flush=True)
+                    finally:
+                        require(qmp.execute("cont")=={},"Could not resume descriptor snapshot")
                     injected=qmp.execute("inject-nmi")
                     require(injected=={},"Unexpected NMI injection acknowledgement")
                     write_json(out/"fatal-nmi-request.json",{"command":"inject-nmi",
@@ -281,13 +308,16 @@ def run(args):
                     files=("physical-oom.log","physical-oom.json","command.json","qtree.txt","keyboard.json","shell-before.ppm",
                            "shell-after-1.ppm","shell-after-2.ppm","esp-bootx64.efi","OVMF_VARS.secboot.fd",
                            "fatal-nmi.ppm","fatal-nmi.json","fatal-nmi-request.json",
-                           "fatal-nmi-before.json","fatal-nmi-after.json")
+                           "fatal-nmi-before.json","fatal-nmi-after.json","descriptors.json")
+                    files+=tuple(f"descriptor-cpu{i}-{name}.bin" for i in range(args.cpus)
+                                 for name in ("idt","gdt","tss","rx"))
                     receipt={"schema":1,"result":"pass","source_commit":commit,"cpus":args.cpus,
                              "physical_oom":oom_proof,"signed_efi_sha256":build["artifacts"]["agentos.efi"],
                              "ovmf_code_sha256":sha(args.ovmf_code),"uart_present":False,
                              "ps2_keyboard":True,"boot_log":"info serial","gop_fallback":True,
                              "width":geometry[0],"height":geometry[1],"responses":len(records),
                              "fatal_nmi":nmi,"cache_controls":cache_controls,
+                             "live_descriptors":descriptor_proof,
                              "seconds":round(time.monotonic()-started,3),
                              "artifacts":{name:sha(out/name) for name in files}}
                     write_json(out/"no-uart.json",receipt)

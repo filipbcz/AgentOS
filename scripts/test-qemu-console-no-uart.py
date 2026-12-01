@@ -2,6 +2,8 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import struct
+import copy
 
 spec=importlib.util.spec_from_file_location("console_runner",Path(__file__).with_name("qemu-console-no-uart.py"))
 runner=importlib.util.module_from_spec(spec)
@@ -88,6 +90,77 @@ class CacheControlTests(unittest.TestCase):
         rows[1]["registers"]=rows[0]["registers"]
         with self.assertRaises(ValueError):
             runner.verify_cache_controls(rows,2)
+
+
+class LiveDescriptorTests(unittest.TestCase):
+    def fixture(self,cpus):
+        module=runner.descriptors
+        offsets={v:16*(i+1) for i,v in enumerate(sorted(module.GATES))}
+        rx=b"\x90"*4096
+        base=0x200000
+        state=[]; memory={}
+        for i in range(cpus):
+            gdt=0x300000+i*0x2000
+            idt=gdt+4096; tss=gdt+64
+            regs=(f"CPU#{i}\r\nGDT=     {gdt:016x} 00000037\r\n"
+                  f"IDT=     {idt:016x} 00000fff\r\n"
+                  f"TR =0018 {tss:016x} 00000067 00008b00 DPL=0 TSS64-busy\r\n")
+            state.append(dict(cpu_index=i,registers=regs))
+            gates=bytearray(4096)
+            for vector,offset in offsets.items():
+                target=base+offset
+                struct.pack_into("<HHBBHII",gates,16*vector,target&0xffff,8,
+                    {2:2,8:1}.get(vector,0),0x8e,(target>>16)&0xffff,target>>32,0)
+            desc=103|((tss&0xffffff)<<16)|(0x8b<<40)|(((tss>>24)&255)<<56)
+            task=bytearray(104)
+            struct.pack_into("<QQ",task,36,0xffff800000005000+i*0xc000,
+                             0xffff80000000b000+i*0xc000)
+            struct.pack_into("<H",task,102,104)
+            memory[i,idt,"idt"]=bytes(gates)
+            memory[i,gdt,"gdt"]=struct.pack("<7Q",0,0x00af9b000000ffff,
+                       0x00cf93000000ffff,desc,tss>>32,0x00cff3000000ffff,0x00affb000000ffff)
+            memory[i,tss,"tss"]=bytes(task)
+            memory[i,base,"rx"]=rx
+        return offsets,rx,state,memory
+
+    def verify(self,fixture):
+        offsets,rx,state,memory=fixture
+        def read(index,address,size,name):
+            return memory.get((index,address,name),b"")
+        return runner.descriptors.verify_tables(offsets,rx,state,read)
+
+    def test_real_gate_decoder_synthetic_one_and_two_cpu(self):
+        for cpus in (1,2):
+            proof=self.verify(self.fixture(cpus))
+            self.assertEqual(proof["gates_per_cpu"],39)
+            self.assertEqual(len(proof["cpus"]),cpus)
+            self.assertEqual(proof["base"],0x200000)
+
+    def test_reject_weakened_or_foreign_descriptors(self):
+        original=self.fixture(2)
+        # Modify each actual field without changing the signed target table.
+        for name,byte in (("BP selector",3*16+2),("PF gate target",14*16),
+                          ("NMI IST",2*16+4),("DF IST",8*16+4),
+                          ("DPL/present",14*16+5),("reserved",14*16+12),
+                          ("unused gate",32*16)):
+            with self.subTest(name=name),self.assertRaises(ValueError):
+                f=copy.deepcopy(original); key=(1,0x303000,"idt")
+                raw=bytearray(f[3][key]); raw[byte]^=1; f[3][key]=bytes(raw)
+                self.verify(f)
+        for name,key,byte in (("changed code",(1,0x200000,"rx"),0),
+                              ("wrong TSS descriptor",(1,0x302000,"gdt"),24),
+                              ("TSS I/O bitmap",(1,0x302040,"tss"),102)):
+            with self.subTest(name=name),self.assertRaises(ValueError):
+                f=copy.deepcopy(original); raw=bytearray(f[3][key])
+                raw[byte]^=1; f[3][key]=bytes(raw); self.verify(f)
+        for old,new in (("CPU#1","CPU#0"),("00000fff","00000ffe"),
+                        ("00000037","00000036"),("TR =0018","TR =0020")):
+            with self.subTest(register=old),self.assertRaises(ValueError):
+                f=copy.deepcopy(original)
+                f[2][1]["registers"]=f[2][1]["registers"].replace(old,new)
+                self.verify(f)
+        with self.assertRaises(ValueError):
+            f=copy.deepcopy(original); del f[3][1,0x303000,"idt"]; self.verify(f)
 
 
 if __name__=="__main__":unittest.main()
