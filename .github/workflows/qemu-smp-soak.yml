@@ -33,6 +33,18 @@ jobs:
             sbsigntool efitools gdisk mtools qemu-system-x86 ovmf python3-virt-firmware
       - name: Build unchanged ordinary signed distribution once
         run: bash scripts/build.sh
+      - name: Verify fresh canonical layout for the separate runtime preemption proof
+        run: |
+          set -euo pipefail
+          python3 scripts/preemption-layout.py --build build --output build/check/preemption-layout.json
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          p=json.loads(Path("build/check/preemption-layout.json").read_text())
+          for field,ref in (("source_commit","HEAD"),("source_tree","HEAD^{tree}")):
+              if p[field]!=subprocess.check_output(["git","rev-parse",ref],text=True).strip():
+                  raise SystemExit("Stale canonical preemption layout: "+field)
+          PY
       - name: Build separate signed SMP workload from unchanged distribution
         run: python3 scripts/smp-soak-image.py
       - name: Real sustained runtime progress on 4 then 8 actual guest CPUs
@@ -76,6 +88,7 @@ jobs:
             build/agentos.unsigned.efi
             build/kernel.elf
             build/debug/
+            build/check/preemption-layout.json
             build/initramfs.cpio
             build/db.cer
             build/db.esl
