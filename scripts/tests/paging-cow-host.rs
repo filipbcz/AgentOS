@@ -90,7 +90,7 @@ mod frames {
 mod stack;
 #[path="../../kernel/paging.rs"]
 mod paging;
-use paging::{UserSpace, USER_BASE};
+use paging::{UserSpace, USER_BASE, USER_END};
 
 fn setup()->(frames::Frames<'static>,usize,UserSpace) {
     let mut frames=frames::Frames::new(96);
@@ -666,4 +666,51 @@ fn runtimePagingEnablesOnlyEnumeratedSupervisorProtections() {
                        KEEP | expected);
         }
     }
+}
+
+#[test]
+fn invalidUserReturnStackCannotCommitDemandOrCowBeforeRetry() {
+    let (mut pFrames,pRoot,pParent)=setup();
+    let pVa=USER_BASE+0x3000;
+    unsafe {pParent.reserve(pVa,4096,&[],true,false).unwrap();}
+    let pInvalid=[1usize<<47,(1usize<<47)+1,0xffff800000000000,usize::MAX];
+    let pBefore=pFrames.used();
+    let pStats=pParent.stats();
+    for pRsp in pInvalid {
+        assert!(!paging::userReturnStack(pRsp));
+        assert!(!paging::retryUserPageFault(pRsp,||unsafe {
+            pParent.resolveFault(&mut pFrames,pVa,4).is_ok()
+        }));
+        assert_eq!(pFrames.used(),pBefore);
+        assert_eq!(pParent.stats(),pStats);
+    }
+    for pRsp in [0,USER_BASE,USER_END-1,(1usize<<47)-1] {
+        assert!(paging::userReturnStack(pRsp));
+        assert!(!paging::retryUserPageFault(pRsp,||false));
+    }
+    assert!(paging::retryUserPageFault(USER_END-16,||unsafe {
+        pParent.resolveFault(&mut pFrames,pVa,4).is_ok()
+    }));
+    pParent.write(&mut pFrames,pVa,b"parent").unwrap();
+    let pChild=unsafe {pParent.fork_cow(&mut pFrames,pRoot).unwrap()};
+    let pBefore=pFrames.used();
+    let pStats=pChild.stats();
+    for pRsp in pInvalid {
+        assert!(!paging::retryUserPageFault(pRsp,||unsafe {
+            pChild.resolveFault(&mut pFrames,pVa,7).is_ok()
+        }));
+        assert_eq!(pFrames.used(),pBefore);
+        assert_eq!(pChild.stats(),pStats);
+    }
+    assert!(paging::retryUserPageFault(USER_END-16,||unsafe {
+        pChild.resolveFault(&mut pFrames,pVa,7).is_ok()
+    }));
+    pChild.write(&mut pFrames,pVa,b"child!").unwrap();
+    let mut pActual=[0;6];
+    pParent.read(&mut pFrames,pVa,&mut pActual).unwrap();
+    assert_eq!(&pActual,b"parent");
+    pChild.read(&mut pFrames,pVa,&mut pActual).unwrap();
+    assert_eq!(&pActual,b"child!");
+    unsafe {pChild.release(&mut pFrames);pParent.release(&mut pFrames);}
+    assert_eq!(pFrames.used(),1);
 }

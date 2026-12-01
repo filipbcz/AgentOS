@@ -90,7 +90,11 @@ impl Descriptors {
 }
 
 #[repr(C)]
-struct Trap { vector: u64, error: u64, rip: u64, cs: u64, rflags: u64 }
+struct Trap {
+    vector: u64, error: u64, rip: u64, cs: u64, rflags: u64,
+    rsp: u64, ss: u64,
+}
+const _: () = assert!(core::mem::size_of::<Trap>() == 7 * 8);
 
 pub(super) unsafe fn hex(value: u64) {
     let mut digits = [b'0'; 16];
@@ -106,8 +110,11 @@ unsafe extern "C" fn dispatch_exception(trap: &mut Trap, cr2: u64, operand: u64)
         // The pager checks the complete hardware error code and region
         // permissions before handling a demand page or an explicit COW leaf.
         // Protection/guard faults still terminate only the offending task.
-        if trap.vector == 14 &&
-           crate::smp::userPageFault(cr2 as usize, trap.error) {
+        // A successfully paged-in instruction still cannot return through
+        // IRETQ with an invalid saved RSP. Keep the actual original vector,
+        // error and address on the terminating path.
+        if trap.vector == 14 && crate::paging::retryUserPageFault(trap.rsp as usize,
+            || unsafe { crate::smp::userPageFault(cr2 as usize, trap.error) }) {
             return 0; // IRETQ retries the faulting user instruction
         }
         return crate::smp::user_fault(trap.vector, trap.error, cr2);

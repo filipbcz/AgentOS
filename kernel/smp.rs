@@ -807,7 +807,7 @@ unsafe extern "C" fn timer_interrupt(context: *mut Context) -> usize {
         if pIdle { cpu.runtime_idle_irqs.fetch_add(1, Ordering::Relaxed); }
         cpu.fTimerSequence.fetch_add(1, Ordering::Release);
     }
-    if (*context).user() && (*context).rsp >= (1usize << 47) {
+    if (*context).user() && !crate::paging::userReturnStack((*context).rsp) {
         return user_fault(13, 0, 0);
     }
     cpu.switch(context as usize)
@@ -822,6 +822,9 @@ unsafe extern "C" fn pci_interrupt(context: *mut Context, vector: u8) -> usize {
     let sample = crate::pci_irq::acknowledge();
     cpu.apic.write(0xb0, 0);
     crate::pci_irq::record(vector, cpu.apic.id(), in_service && cpu.apic.read(isr) & bit == 0, sample);
+    if (*context).user() && !crate::paging::userReturnStack((*context).rsp) {
+        return user_fault(13, 0, 0);
+    }
     context as usize
 }
 
@@ -834,7 +837,7 @@ unsafe extern "C" fn keyboard_interrupt(context: *mut Context) -> usize {
     }
     (*terminal).keyboard_interrupt();
     cpu.apic.write(0xb0, 0);
-    if (*context).user() && (*context).rsp >= 1usize << 47 { return user_fault(13, 0, 0); }
+    if (*context).user() && !crate::paging::userReturnStack((*context).rsp) { return user_fault(13, 0, 0); }
     // Device state is committed and its TTY gate released before queue/frame
     // readiness checks. Pending IPI closes the check-to-block race remotely.
     notifyRemote();
@@ -850,7 +853,7 @@ unsafe extern "C" fn serial_interrupt(context: *mut Context) -> usize {
     }
     (*terminal).interrupt();
     cpu.apic.write(0xb0, 0); // Device deasserted/rearmed before EOI.
-    if (*context).user() && (*context).rsp >= 1usize << 47 { return user_fault(13, 0, 0); }
+    if (*context).user() && !crate::paging::userReturnStack((*context).rsp) { return user_fault(13, 0, 0); }
     // Device state is committed and its TTY gate released before queue/frame
     // readiness checks. Pending IPI closes the check-to-block race remotely.
     notifyRemote();
@@ -869,7 +872,7 @@ unsafe extern "C" fn reschedule_interrupt(aContext: *mut Context) -> usize {
         serial(b"SMP FAILED: reschedule EOI incomplete\r\n"); halt();
     }
     gIpiHandled[pCpu.slot.index()].fetch_add(1,Ordering::Release);
-    if (*aContext).user() && (*aContext).rsp >= 1usize << 47 { return user_fault(13, 0, 0); }
+    if (*aContext).user() && !crate::paging::userReturnStack((*aContext).rsp) { return user_fault(13, 0, 0); }
     pCpu.switch(aContext as usize)
 }
 
@@ -921,7 +924,7 @@ pub unsafe fn user_fault(vector: u64, error: u64, addr: u64) -> usize {
 #[allow(non_snake_case)]
 unsafe extern "C" fn dispatch_syscall(ctx: &mut Context) -> usize {
     let cpu = current_cpu();
-    if ctx.rsp >= 1usize << 47 { return user_fault(13, 0, 0); }
+    if !crate::paging::userReturnStack(ctx.rsp) { return user_fault(13, 0, 0); }
     let mut pGuard = cpu.lockQueue();
     let q = &mut *pGuard;
     let pChanged = cpu.shared_frames.with(|pFrames| {

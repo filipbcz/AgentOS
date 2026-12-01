@@ -31,7 +31,7 @@ isr_common:
         push \reg
     .endr
     mov rbx, rsp
-    lea rdi, [rbx+80]       // vector, error, saved RIP, CS and RFLAGS
+    lea rdi, [rbx+80]       // vector, error, saved RIP, CS, RFLAGS, RSP, SS
     mov rsi, cr2
     mov rdx, [rbx+40]       // interrupted RDI: probe operand
     and rsp, -16

@@ -244,6 +244,13 @@ def run(cpus,preflight,code,variables):
         with (dest/"qemu-stderr.log").open("wb") as stderr:
             process=sp.Popen(qemu,cwd=ROOT,stdin=sp.DEVNULL,stdout=stderr,stderr=sp.STDOUT)
             uart=smoke.UartCapture(smoke.connect_uart(uart_socket,process),serial)
+            # Negotiate before frame.poll can attach the all-stop GDB
+            # observer. The monitor must be ready before the debugger
+            # begins stopping/resuming the running CPUs. Do not reconnect
+            # or accept an out-of-order greeting at shell readiness.
+            qmp=smoke.Qmp(qmp_socket)
+            save(dest/"qmp-handshake.json",dict(greeting=qmp.greeting,negotiated=True,
+                                                host_ns=time.monotonic_ns()))
             deadline=time.monotonic()+240
             while time.monotonic()<deadline:
                 require(process.poll() is None and uart.error is None,"QEMU/UART failed before shell")
@@ -255,7 +262,7 @@ def run(cpus,preflight,code,variables):
                 time.sleep(.025)
             else:
                 raise TimeoutError("Ordinary shell readiness timeout")
-            qmp=smoke.Qmp(qmp_socket); frame.ready(qmp)
+            frame.ready(qmp)
             smoke.wait_shell_screen(process,uart,serial,qmp,dest/"shell-screen.ppm")
             require(re.search(rb"SYSTEM CLOCK: HPET(?:64|32)",log),"Wrong actual system clock")
             request=dict(bootstrap,base=frame.config["base"],qmp=frame.roster)
@@ -311,7 +318,7 @@ def run(cpus,preflight,code,variables):
         require(after.read_bytes()==copied.read_bytes(),"Actual signed ESP changed during runtime")
         cmd("sbverify","--cert",dest/"verified-db.pem",after)
         evidence=("preemption-bootstrap.json","preemption-request.json","preemption-ready.json","preemption-result.json",
-                  "preemption-trace.jsonl","arm.json","com1.log","com1-input.bin","frames-request.json","frames-entry.json",
+                  "preemption-trace.jsonl","arm.json","qmp-handshake.json","com1.log","com1-input.bin","frames-request.json","frames-entry.json",
                   "frames-returned.json","frames-qmp.json","guest-start.json","test.efi","test.unsigned.efi","test.cpio",
                   CLIENT,"client.symbols.elf","esp-bootx64.efi","esp-after.efi","frames-gdb.log")
         result.update(result="pass",signed_sha256=bootstrap["signed_sha256"],kernel_sha256=preflight["kernel_sha256"],

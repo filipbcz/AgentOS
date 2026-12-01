@@ -19,6 +19,18 @@ const ENOEXEC: isize = -8;
 pub const USER_BASE: usize = 1 << 39;
 pub const USER_END: usize = 2 << 39;
 pub const MAX_REGIONS: usize = 64;
+
+/// All native user returns use the lower canonical half in four-level
+/// paging. RSP need not itself be mapped (a subsequent user access may
+/// fault), but IRETQ must never consume a noncanonical or supervisor RSP.
+pub(super) fn userReturnStack(aRsp: usize) -> bool { aRsp < IDENTITY_LIMIT }
+
+/// A recoverable demand/COW fault must still have a returnable CPU frame.
+/// Check before allocating or modifying any user page, not after the pager
+/// has already committed changes and decided to retry the instruction.
+pub(super) fn retryUserPageFault(aRsp: usize, aResolve: impl FnOnce() -> bool) -> bool {
+    userReturnStack(aRsp) && aResolve()
+}
 // Permanent supervisor-only PCI MMIO window, disjoint from slot 1 (users)
 // and slot 256 (guarded stacks). Map only explicitly claimed device pages.
 const DEVICE_BASE: usize = 0xffff_9000_0000_0000;
