@@ -243,8 +243,7 @@ def run(cpus,preflight,code,variables):
             else:
                 raise TimeoutError("Ordinary shell readiness timeout")
             qmp=smoke.Qmp(qmp_socket); frame.ready(qmp)
-            qmp.screenshot(dest/"shell-screen.ppm")
-            smoke.console.verify(dest/"shell-screen.ppm",aLevel="info",aOutput="both")
+            smoke.wait_shell_screen(process,uart,serial,qmp,dest/"shell-screen.ppm")
             require(re.search(rb"SYSTEM CLOCK: HPET(?:64|32)",log),"Wrong actual system clock")
             request=dict(bootstrap,base=frame.config["base"],qmp=frame.roster)
             save(dest/"preemption-request.json",request)

@@ -1,4 +1,4 @@
-use crate::{BootInfo, cpu_topology::CpuTopology, reference_clock::PmTimer};
+use crate::{BootInfo, cpu_topology::{CpuTopology, MAX_CPUS}, reference_clock::PmTimer};
 use core::slice;
 
 fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -452,6 +452,55 @@ fn ivrs_io_link(table: Option<&[u8]>, description: IvrsDescription, id: u8) -> I
     else if unsupported { Unsupported } else { link }
 }
 
+/// Per-processor local NMI inputs, keyed by the enabled roster slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NmiInputs(u8);
+impl NmiInputs {
+    const NONE: Self = Self(0);
+    fn assign(&mut self, pin:u8, low:bool) -> Option<()> {
+        if pin>1 {return None;}
+        let shift=pin*2;
+        let value=if low {2} else {1};
+        let old=(self.0>>shift)&3;
+        if old!=0 && old!=value {return None;}
+        self.0=(self.0&!(3<<shift))|(value<<shift);
+        Some(())
+    }
+    pub(crate) fn lvt(self,pin:u8)->u32 {
+        match (self.0>>(pin*2))&3 {
+            1 => 4<<8,
+            2 => (4<<8)|(1<<13),
+            _ => 1<<16,
+        }
+    }
+}
+
+struct LocalNmi {
+    uid:Option<u32>,
+    legacy:bool,
+    pin:u8,
+    low:bool,
+}
+impl LocalNmi {
+    // ACPI 6.6 5.2.12.7/13. NMI is edge-triggered by the local APIC
+    // regardless of the trigger-mode field; LINT1 must not be programmed
+    // level-triggered. Retain declared polarity, reject reserved encodings.
+    fn parse(e:&[u8])->Option<Self> {
+        let (uid,legacy,flags,pin)=match e {
+            [4,6,uid,lo,hi,pin] => (
+                (*uid!=0xff).then_some(u32::from(*uid)),true,
+                u16::from_le_bytes([*lo,*hi]),*pin),
+            [10,12,lo,hi,a,b,c,d,pin,0,0,0] => {
+                let uid=u32::from_le_bytes([*a,*b,*c,*d]);
+                ((uid!=u32::MAX).then_some(uid),false,u16::from_le_bytes([*lo,*hi]),*pin)
+            }
+            _=>return None,
+        };
+        if pin>1 || flags&!15!=0 || flags&3==2 || (flags>>2)&3==2 {return None;}
+        Some(Self{uid,legacy,pin,low:flags&3==3})
+    }
+}
+
 pub struct Platform {
     pub(crate) dmar: DmarDescription,
     pub(crate) ivrs: IvrsDescription,
@@ -460,6 +509,7 @@ pub struct Platform {
     pub pm_timer: Option<PmTimer>,
     pub hpet: usize,
     pub topology: CpuTopology,
+    local_nmis: [NmiInputs; MAX_CPUS],
     pub legacy_pic: bool,
     pub legacy_pit_probe: bool,
     pub ps2_controller: bool,
@@ -556,13 +606,57 @@ pub(crate) fn timer_mmio_page_ok(map: &[u8], stride: usize, address: usize) -> b
 impl Platform {
     pub(crate) fn new() -> Self {
         Self { dmar: DmarDescription::Absent, ivrs: IvrsDescription::Absent,
-        pci: PciWindows::new(), lapic: 0, pm_timer: None, hpet: 0, topology: CpuTopology::new(), legacy_pic: false, legacy_pit_probe: false, ps2_controller: true,
+        pci: PciWindows::new(), lapic: 0, pm_timer: None, hpet: 0, topology: CpuTopology::new(), local_nmis: [NmiInputs::NONE; MAX_CPUS], legacy_pic: false, legacy_pit_probe: false, ps2_controller: true,
         io_apics: [IoApic::EMPTY; MAX_IO_APICS], io_count: 0,
         serial_irq: IsaInterrupt { gsi: 4, low: false, level: false }, serial_override: false,
         keyboard_irq: IsaInterrupt { gsi: 1, low: false, level: false }, keyboard_override: false }
     }
 
     pub fn pm_timer_mmio(&self) -> Option<usize> { self.pm_timer.and_then(PmTimer::mmio) }
+
+    pub(crate) fn local_nmi(&self,id:u32)->Option<NmiInputs> {
+        Some(self.local_nmis[self.topology.enabled().slot(id)?.index()])
+    }
+
+    // Run after the complete CPU roster was validated and sorted. MADT
+    // entries may precede their processor records. UID is not APIC ID;
+    // disabled and online-capable-only records get no live route.
+    fn local_nmi_routes(&mut self, records:&[u8])->Option<()> {
+        let mut rest=records;
+        while !rest.is_empty() {
+            // The first pass checked every record's complete length.
+            let (e,next)=rest.split_at(rest[1] as usize);
+            rest=next;
+            if !matches!(e[0],4|10) {continue;}
+            let nmi=LocalNmi::parse(e)?;
+            if nmi.uid.is_none() {
+                // The wildcard in either structure is machine-wide.
+                for route in &mut self.local_nmis[..self.topology.enabled().ids().len()] {
+                    route.assign(nmi.pin,nmi.low)?;
+                }
+                continue;
+            }
+            let mut cpus=records;
+            let mut matched=false;
+            while !cpus.is_empty() {
+                let (p,next)=cpus.split_at(cpus[1] as usize);
+                cpus=next;
+                let (id,uid,flags)=match p[0] {
+                    0=>(u32::from(p[3]),u32::from(p[2]),u32_at(p,4)?),
+                    9=>(u32_at(p,4)?,u32_at(p,12)?,u32_at(p,8)?),
+                    _=>continue,
+                };
+                if flags&1==0 || Some(uid)!=nmi.uid ||
+                   nmi.legacy!=(id<255) {continue;}
+                // Ambiguous namespace UID cannot select a specific CPU.
+                if matched {return None;}
+                matched=true;
+                let slot=self.topology.enabled().slot(id)?.index();
+                self.local_nmis[slot].assign(nmi.pin,nmi.low)?;
+            }
+        }
+        Some(())
+    }
 
     pub(crate) fn madt(&mut self, bytes: &[u8]) -> Option<()> {
         self.lapic = u32_at(bytes, 36)? as usize;
@@ -607,7 +701,10 @@ impl Platform {
             }
             rest = &rest[length..];
         }
-        (!self.topology.enabled().ids().is_empty() && self.lapic != 0 && self.lapic % 4096 == 0).then_some(())
+        if self.topology.enabled().ids().is_empty() || self.lapic == 0 || self.lapic % 4096 != 0 {
+            return None;
+        }
+        self.local_nmi_routes(bytes.get(44..)?)
     }
 }
 

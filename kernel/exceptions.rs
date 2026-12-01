@@ -38,12 +38,19 @@ impl Descriptors {
         let Some(emergency) = crate::stack::KernelStack::allocate(frames) else {
             frames.release(gdt); frames.release(idt); return None;
         };
+        // NMI can interrupt SYSCALL before RSP has left userspace, or
+        // interrupt a kernel stack fault. Do not share #DF's IST1.
+        let Some(nmi) = crate::stack::KernelStack::allocate(frames) else {
+            emergency.release(frames); frames.release(gdt); frames.release(idt); return None;
+        };
         let idt = idt.into_address();
         let gdt = gdt.into_address();
         let emergency_top = emergency.into_top();
+        let nmi_top = nmi.into_top();
         // GDT and the 104-byte long-mode TSS share a permanently owned frame.
         let tss = gdt + 64;
-        ptr::write_unaligned((tss + 36) as *mut u64, emergency_top as u64); // IST1
+        ptr::write_unaligned((tss + 36) as *mut u64, emergency_top as u64); // IST1 #DF
+        ptr::write_unaligned((tss + 44) as *mut u64, nmi_top as u64); // IST2 NMI
         ptr::write_unaligned((tss + 102) as *mut u16, 104); // no I/O bitmap
         let slots = gdt as *mut u64;
         slots.add(1).write(0x00af9b000000ffff);
@@ -56,7 +63,7 @@ impl Descriptors {
         slots.add(6).write(0x00affb000000ffff); // DPL3 long-mode code
         let install_gate = |i: usize, addr: u64| {
             let gate = (idt as *mut u64).add(2*i);
-            let ist = u64::from(i == 8);
+            let ist = match i { 8 => 1u64, 2 => 2, _ => 0 };
             gate.write((addr & 0xffff) | (8 << 16) | (ist << 32) | (0x8e << 40) |
                        ((addr & 0xffff0000) << 32));
             gate.add(1).write(addr >> 32);

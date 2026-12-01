@@ -928,3 +928,82 @@ fn dmar_pci_direct_source_is_not_a_verified_identity_and_cf8_is_segment_zero() {
         }
     }
 }
+
+fn local_nmi_record(uid:u8,flags:u16,pin:u8)->Vec<u8> {
+    let [lo,hi]=flags.to_le_bytes();
+    vec![4,6,uid,lo,hi,pin]
+}
+
+fn x2_nmi_record(uid:u32,flags:u16,pin:u8)->Vec<u8> {
+    let [lo,hi]=flags.to_le_bytes();
+    let mut record=vec![10,12,lo,hi];
+    record.extend_from_slice(&uid.to_le_bytes());
+    record.extend_from_slice(&[pin,0,0,0]);
+    record
+}
+
+#[test]
+fn local_nmi_uses_uid_and_sorted_slot_not_apic_id_or_record_order() {
+    let mut first=lapic_record(201,1);
+    first[2]=7;
+    let mut second=lapic_record(3,1);
+    second[2]=22;
+    let mut high=x2apic_record(256,1);
+    high[12..16].copy_from_slice(&900u32.to_le_bytes());
+    let mut disabled=lapic_record(8,2);
+    disabled[2]=4;
+    let mut absent=lapic_record(201,0);
+    absent[2]=9;
+    let platform=parse_madt(&[
+        local_nmi_record(7,3,1),
+        x2_nmi_record(900,1,0),
+        disabled,absent,high,second,first,
+        local_nmi_record(4,0,1),local_nmi_record(9,0,0),
+    ]).unwrap();
+    let route=|id,pin|platform.local_nmi(id).unwrap().lvt(pin);
+    assert_eq!(route(201,1),0x2400);
+    assert_eq!(route(201,0),0x10000);
+    assert_eq!(route(256,0),0x400);
+    assert_eq!(route(256,1),0x10000);
+    assert_eq!(route(3,0),0x10000);
+    assert_eq!(route(3,1),0x10000);
+    assert!(platform.local_nmi(8).is_none());
+    assert!(platform.local_nmi(7).is_none());
+}
+
+#[test]
+fn local_nmi_wildcard_covers_all_enabled_processors_and_both_pins() {
+    for record in [local_nmi_record(0xff,0,1),x2_nmi_record(u32::MAX,0,1)] {
+        let platform=parse_madt(&[record,x2apic_record(256,1),lapic_record(201,1),
+            x2_nmi_record(u32::MAX,3,0),lapic_record(5,2)]).unwrap();
+        for id in [201,256] {
+            let route=platform.local_nmi(id).unwrap();
+            assert_eq!(route.lvt(0),0x2400);
+            assert_eq!(route.lvt(1),0x400);
+        }
+        assert!(platform.local_nmi(5).is_none());
+    }
+    let platform=parse_madt(&[lapic_record(0,1)]).unwrap();
+    assert_eq!(platform.local_nmi(0).unwrap().lvt(1),0x10000);
+}
+
+#[test]
+fn local_nmi_rejects_reserved_flags_bad_pins_and_conflicting_routes() {
+    let cpu=lapic_record(3,1);
+    let mut reserved=x2_nmi_record(u32::MAX,0,1);
+    reserved[11]=1;
+    let mut short=local_nmi_record(0xff,0,1);
+    short[1]=5;short.pop();
+    for record in [local_nmi_record(0xff,2,1),local_nmi_record(0xff,8,1),
+                   local_nmi_record(0xff,16,1),local_nmi_record(0xff,0,2),
+                   reserved,short] {
+        assert!(parse_madt(&[cpu.clone(),record]).is_none());
+    }
+    assert!(parse_madt(&[cpu.clone(),local_nmi_record(0xff,0,1),
+        local_nmi_record(0,3,1)]).is_none());
+    // The specific UID appears twice even though physical IDs differ.
+    assert!(parse_madt(&[cpu.clone(),lapic_record(7,1),local_nmi_record(0,0,1)]).is_none());
+    // Equal effective duplicate descriptions are harmless.
+    assert!(parse_madt(&[cpu,local_nmi_record(0xff,0,1),
+        local_nmi_record(0,1,1)]).is_some());
+}

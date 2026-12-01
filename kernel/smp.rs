@@ -1,5 +1,5 @@
 #![allow(non_snake_case, non_upper_case_globals)]
-use crate::{acpi::Platform, exceptions::{hex, Descriptors}, frames::{Frames, SharedFrames},
+use crate::{acpi::{Platform, NmiInputs}, exceptions::{hex, Descriptors}, frames::{Frames, SharedFrames},
             halt, out, process::Programs, scheduler::{Context, Queue}, serial};
 use crate::{bringup_clock::BringupClock, reference_clock::{ReferenceClock, WaitError},
             cpu_topology::{CpuRoster, CpuSlot, LegacyDestination, MAX_CPUS}};
@@ -204,8 +204,10 @@ impl Lapic {
         if max_lvt>=5 { self.write(0x330,MASK); }
         if max_lvt>=6 { self.write(0x2f0,MASK); }
         self.write(0x80, 0);             // task priority
-        self.write(0x350, MASK);          // LINT0 (firmware ExtINT)
-        self.write(0x360, MASK);          // LINT1
+        // Quiesce both pins until this CPU has its own TSS/IST and
+        // native local state. Only declared NMI inputs are enabled later.
+        self.write(0x350, MASK);
+        self.write(0x360, MASK);
         self.write(0x320, MASK | TIMER);
         self.write(0x380, 0);             // disarm inherited timer
         self.write(0xf0, 0x100 | 0xff);   // software enable, spurious vector
@@ -290,6 +292,7 @@ struct Cpu {
     tsc_hz: u64,
     reference: BringupClock,
     legacy_pit_probe: bool,
+    local_nmi: NmiInputs,
     tsc: crate::tsc::Peer,
     tsc_watchdog: UnsafeCell<crate::tsc_watchdog::Watchdog>,
     timer_policy: UnsafeCell<crate::timer::Timer>,
@@ -342,7 +345,7 @@ impl Cpu {
         if aTarget.expected_id != self.expected_id { gRemoteWakeups.fetch_add(1, Ordering::Relaxed); }
     }
     unsafe fn create(frames: &mut Frames<'_>, apic: Lapic, roster: &CpuRoster, id: u32, interval: u32, tsc_hz: u64,
-                     reference: BringupClock, legacy_pit_probe: bool,
+                     reference: BringupClock, legacy_pit_probe: bool, local_nmi:NmiInputs,
                      descriptors: Option<Descriptors>, shared_frames: &'static SharedFrames,
                      programs: &'static Programs,
                      rsp0: usize) -> Result<&'static Self, Error> {
@@ -351,7 +354,7 @@ impl Cpu {
         let addr = frames.alloc().ok_or(b"CPU allocation" as Error)?.into_address();
         let cpu = addr as *mut Self;
         cpu.write(Self { self_address: addr, syscall_user_rsp: UnsafeCell::new(0), syscall_stack: UnsafeCell::new(0),
-                         rsp0, programs, apic, expected_id: id, slot, legacy_target, interval, tsc_hz, reference, legacy_pit_probe,
+                         rsp0, programs, apic, expected_id: id, slot, legacy_target, interval, tsc_hz, reference, legacy_pit_probe, local_nmi,
                          tsc: crate::tsc::Peer::new(),
                          tsc_watchdog: UnsafeCell::new(crate::tsc_watchdog::Watchdog::new()),
                          timer_policy: UnsafeCell::new(crate::timer::Timer::new(interval,
@@ -421,6 +424,19 @@ impl Cpu {
         msr(0xc0000082, native_syscall as usize as u64);
         msr(0xc0000084, 0xffff_ffff);
         asm!("rdmsr", "or eax, 1", "wrmsr", in("ecx") 0xc0000080u32, out("eax") _, out("edx") _);
+        // Both BSP and APs loaded their own IDT/TSS, including the
+        // dedicated NMI IST. Only now publish firmware-declared NMI LVTs.
+        for pin in [0u8,1] {
+            let offset=0x350+usize::from(pin)*0x10;
+            let value=self.local_nmi.lvt(pin);
+            self.apic.write(offset,value);
+            // Delivery status and remote IRR are read-only; verify just
+            // the actual writable delivery, polarity, trigger and mask.
+            const CONFIG:u32=(7<<8)|(1<<13)|(1<<15)|(1<<16);
+            if self.apic.read(offset)&CONFIG!=value&CONFIG {
+                return Err(b"local NMI LVT readback mismatch");
+            }
+        }
         Ok(())
     }
 
@@ -1290,7 +1306,8 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     storage.write(SmpStorage { frames: SharedFrames::new(frames) });
     let storage = &*storage;
     let shared_frames = &storage.frames;
-    let boot_cpu = shared_frames.with(|f| Cpu::create(f, apic, roster, bsp, interval, tsc_hz, clock, platform.legacy_pit_probe, None, shared_frames, programs, bsp_rsp0))?;
+    let boot_nmi=platform.local_nmi(bsp).ok_or(b"BSP NMI identity" as Error)?;
+    let boot_cpu = shared_frames.with(|f| Cpu::create(f, apic, roster, bsp, interval, tsc_hz, clock, platform.legacy_pit_probe, boot_nmi, None, shared_frames, programs, bsp_rsp0))?;
     gCpus[bsp_slot.index()].store(boot_cpu.self_address, Ordering::Release);
     if let Some(rate)=boot_rate { boot_cpu.tsc.publish_rate(Some(rate)); }
     boot_cpu.initialize_local_cpu()?;
@@ -1313,7 +1330,8 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
         let cpu = shared_frames.with(|f| {
             let descriptors = Descriptors::new(f).ok_or(b"AP descriptors" as Error)?;
             let rsp0 = descriptors.rsp0_slot();
-            Cpu::create(f, apic, roster, id, interval, tsc_hz, clock, platform.legacy_pit_probe, Some(descriptors), shared_frames, programs, rsp0)
+            let local_nmi=platform.local_nmi(id).ok_or(b"AP NMI identity" as Error)?;
+            Cpu::create(f, apic, roster, id, interval, tsc_hz, clock, platform.legacy_pit_probe, local_nmi, Some(descriptors), shared_frames, programs, rsp0)
         })?;
         let stack = shared_frames.with(crate::stack::KernelStack::allocate)
             .ok_or(b"AP stack" as Error)?.into_top();

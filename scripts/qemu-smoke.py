@@ -254,6 +254,27 @@ def wait_session(process, capture, serial, predicate, description, seconds=30):
     raise TimeoutError(f"Interactive guest did not complete {description}")
 
 
+def wait_shell_screen(process,capture,serial,qmp,path,seconds=15):
+    """COM1 and the GOP renderer are independent sinks of one live session.
+    Wait for the complete existing screen contract, not a fixed delay or
+    a serial-only substitute. No guest input until it is really visible.
+    """
+    until=time.monotonic()+seconds
+    error="No screenshot captured"
+    while time.monotonic()<until:
+        if process.poll() is not None or (capture is not None and capture.error is not None):
+            raise RuntimeError("QEMU/UART failed before live GOP prompt")
+        if re.search(rb"SMP FAILED|FATAL VECTOR|SHELL FAILED|AGENTOS KERNEL PANIC",serial.read_bytes()):
+            raise RuntimeError("Guest failed before live GOP prompt")
+        qmp.screenshot(path)
+        try:
+            return console.verify(path,aLevel="info",aOutput="both")
+        except console.VerificationError as failure:
+            error=str(failure)
+        time.sleep(0.1)
+    raise TimeoutError(f"Guest GOP prompt not ready: {error}")
+
+
 def drive_managed_test(process,capture,serial,variant):
     managed=load("managed_test_evidence","verify-managed-test.py")
     def exchange(command,replies):
@@ -713,8 +734,7 @@ def boot(args):
                         (destination/"qmp-basic-smp.json").write_text(json.dumps(qmp_roster,indent=2,sort_keys=True)+"\n")
                     if observe_frames:
                         frame_observer.ready(qmp)
-                    qmp.screenshot(destination / "shell-screen.ppm")
-                    console.verify(destination / "shell-screen.ppm", aLevel="info", aOutput="both")
+                    wait_shell_screen(process,serial_capture,serial,qmp,destination / "shell-screen.ppm")
                     if qualify_kvm_idle:
                         backend=load("passive_kvm_idle","kvm-idle-trace.py")
                         idle_sites=load("passive_idle_sites","idle-trace.py").prepare(root,frame_observer.config)

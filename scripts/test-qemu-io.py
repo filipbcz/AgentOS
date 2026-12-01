@@ -69,6 +69,43 @@ class QemuIoTests(unittest.TestCase):
             pClient.keyboard("\x01")
         pClient.close()
 
+    def test_shell_screen_waits_for_same_full_contract_after_serial_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            serial=Path(directory)/"com1.log"
+            serial.write_bytes(b"AGENTOS SHELL READY\r\nagentos> ")
+            path=Path(directory)/"shell-screen.ppm"
+            process=mock.Mock()
+            process.poll.return_value=None
+            qmp=mock.Mock()
+            capture=mock.Mock(error=None)
+            missing=v.console.VerificationError("No complete live shell prompt in GOP")
+            with mock.patch.object(v.console,"verify",side_effect=[missing,(1280,800)]) as verify, \
+                 mock.patch.object(v.time,"sleep"):
+                self.assertEqual(v.wait_shell_screen(process,capture,serial,qmp,path),(1280,800))
+                self.assertEqual(qmp.screenshot.call_args_list,[mock.call(path)]*2)
+                self.assertEqual(verify.call_args_list,[mock.call(path,aLevel="info",aOutput="both")]*2)
+
+    def test_shell_screen_never_accepts_missing_pixels_or_fatal_guest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            serial=Path(directory)/"com1.log"
+            serial.write_bytes(b"AGENTOS SHELL READY\r\nagentos> ")
+            path=Path(directory)/"shell-screen.ppm"
+            process=mock.Mock()
+            process.poll.return_value=None
+            qmp=mock.Mock()
+            capture=mock.Mock(error=None)
+            with mock.patch.object(v.console,"verify",side_effect=v.console.VerificationError("No prompt")), \
+                 mock.patch.object(v.time,"monotonic",side_effect=[0,0,16]), \
+                 mock.patch.object(v.time,"sleep"):
+                with self.assertRaises(TimeoutError):
+                    v.wait_shell_screen(process,capture,serial,qmp,path)
+                qmp.screenshot.assert_called_once_with(path)
+            serial.write_bytes(b"AGENTOS SHELL READY\r\nagentos> FATAL VECTOR=000000000000000e")
+            qmp.reset_mock()
+            with self.assertRaises(RuntimeError):
+                v.wait_shell_screen(process,capture,serial,qmp,path)
+            qmp.screenshot.assert_not_called()
+
     def test_uart_capture_and_input_are_actual_socket_bytes(self):
         with tempfile.TemporaryDirectory() as pDirectory:
             pLog = Path(pDirectory) / "com1.log"

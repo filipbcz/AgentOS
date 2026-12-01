@@ -223,11 +223,28 @@ def run(args):
                     # No new boot, modified guest image or debug memory write.
                     require(not fatal_scales(console.read_image(before)),
                             "Fatal report already visible before NMI")
+                    def capture_cpu_state(label):
+                        state=[]
+                        for index in range(args.cpus):
+                            state.append({"cpu_index":index,
+                                "lapic":qmp.execute("human-monitor-command",{
+                                    "command-line":"info lapic","cpu-index":index}),
+                                "registers":qmp.execute("human-monitor-command",{
+                                    "command-line":"info registers","cpu-index":index})})
+                        write_json(out/f"fatal-nmi-{label}.json",state)
+                    capture_cpu_state("before")
                     injected=qmp.execute("inject-nmi")
                     require(injected=={},"Unexpected NMI injection acknowledgement")
+                    write_json(out/"fatal-nmi-request.json",{"command":"inject-nmi",
+                               "reply":injected,"before_sha256":sha(before)})
                     fatal=out/"fatal-nmi.ppm"
-                    registers=wait_screen(qmp,process,fatal,
-                                          lambda path:decode_nmi(console.read_image(path)),30)
+                    try:
+                        registers=wait_screen(qmp,process,fatal,
+                                              lambda path:decode_nmi(console.read_image(path)),30)
+                    finally:
+                        # Keep evidence of delivery/masking and actual CPU
+                        # position even when the screen check rejects.
+                        capture_cpu_state("after")
                     fatal_image=console.read_image(fatal)
                     require((fatal_image.fWidth,fatal_image.fHeight)==geometry,
                             "Guest geometry changed during fatal reporting")
@@ -241,7 +258,8 @@ def run(args):
                     require(process.wait(timeout=15)==0,"QEMU did not exit")
                     files=("physical-oom.log","physical-oom.json","command.json","qtree.txt","keyboard.json","shell-before.ppm",
                            "shell-after-1.ppm","shell-after-2.ppm","esp-bootx64.efi","OVMF_VARS.secboot.fd",
-                           "fatal-nmi.ppm","fatal-nmi.json")
+                           "fatal-nmi.ppm","fatal-nmi.json","fatal-nmi-request.json",
+                           "fatal-nmi-before.json","fatal-nmi-after.json")
                     receipt={"schema":1,"result":"pass","source_commit":commit,"cpus":args.cpus,
                              "physical_oom":oom_proof,"signed_efi_sha256":build["artifacts"]["agentos.efi"],
                              "ovmf_code_sha256":sha(args.ovmf_code),"uart_present":False,
