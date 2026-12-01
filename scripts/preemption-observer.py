@@ -118,6 +118,7 @@ class Scan:
         self.local={v[1]:[] for v in self.bound.values()}
         self.candidates={a:{} for a in self.local}
         self.last_irq={}; self.last_ns=ready["armed_ns"]; self.seen=0
+        self.last_stop=None
 
     def feed(self,row):
         p=self.config["preflight"]; c=self.layout["cpu"]
@@ -134,7 +135,16 @@ class Scan:
                 "Wrong actual runtime IRQ stop, order or CPU identity")
         self.seen+=1; self.last_ns=row["host_ns"]
         irq=row["irq"]; previous=self.last_irq.get(apic)
+        stop={k:v for k,v in row.items() if k not in ("seq","host_ns")}
+        if irq==previous:
+            # QEMU/GDB can report the identical all-stop breakpoint twice.
+            # Preserve both raw records, but only the immediately preceding,
+            # entirely identical capture may be ignored. It is not a new IRQ
+            # or evidence of progress and cannot extend a local chain.
+            require(stop==self.last_stop,"Repeated/reversed local IRQ")
+            return
         require(previous is None or irq>previous,"Repeated/reversed local IRQ")
+        self.last_stop=stop
         self.last_irq[apic]=irq
         chain=self.local[apic]
         if previous is not None and irq!=previous+1:

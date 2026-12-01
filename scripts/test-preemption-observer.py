@@ -134,6 +134,40 @@ class FreshObserverTests(unittest.TestCase):
                 o.verify(c,r,changed,ids,bounds)
             ids=sequence(2)[3]
 
+    def test_exact_adjacent_stop_is_not_an_additional_irq(self):
+        c,r,rows,ids,bounds=sequence(2)
+
+        def reindex(values):
+            for i,row in enumerate(values):
+                row["seq"]=i+1
+                row["host_ns"]=101+i
+            return values
+
+        changed=copy.deepcopy(rows)
+        changed.insert(3,copy.deepcopy(changed[2]))
+        chains=o.verify(c,r,reindex(changed),ids,bounds)
+        self.assertTrue(all(len(chain)==o.CHAIN for chain in chains.values()))
+        self.assertNotIn(4,{entry["seq"] for chain in chains.values() for entry in chain})
+
+        # A repeated capture cannot replace a missing real sixth IRQ.
+        missing=copy.deepcopy(rows[:-2]+rows[-1:])
+        missing.insert(3,copy.deepcopy(missing[2]))
+        with self.assertRaises(ValueError):
+            o.verify(c,r,reindex(missing),ids,bounds)
+
+        for mutation in ("different_state","nonadjacent","reversed"):
+            changed=copy.deepcopy(rows)
+            if mutation=="different_state":
+                duplicate=copy.deepcopy(changed[2])
+                duplicate["eflags"]^=4
+                changed.insert(3,duplicate)
+            elif mutation=="nonadjacent":
+                changed.insert(4,copy.deepcopy(changed[2]))
+            else:
+                changed.insert(5,copy.deepcopy(changed[2]))
+            with self.subTest(mutation=mutation),self.assertRaisesRegex(ValueError,"Repeated/reversed local IRQ"):
+                o.verify(c,r,reindex(changed),ids,bounds)
+
     def test_binding_and_foreground_bounds_fail_closed(self):
         c,r,rows,ids,bounds=sequence(2)
         for mutation in ("rx","metadata","apic","gs","pointer","thread"):
