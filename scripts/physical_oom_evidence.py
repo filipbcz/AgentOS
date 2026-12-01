@@ -24,6 +24,7 @@ TESTS = {"frames::allocatorTests::physicalExhaustionRecovery" + name
 LOG = "physical-oom.log"
 RECEIPT = "physical-oom.json"
 MARKER = b"AGENTOS OOM OK"
+BOOT_FRAME_PROBE = b"AGENTOS PHYSICAL FRAMES OK"
 
 
 def require(condition, reason):
@@ -123,6 +124,7 @@ def verify(root, directory, commit):
 
 def verify_boot(log, root, directory, commit):
     require(MARKER not in log, "Historic forced boot OOM marker in current boot")
+    require(BOOT_FRAME_PROBE not in log, "Historic scratch frame probe in current boot")
     return verify(root, directory, commit)
 
 

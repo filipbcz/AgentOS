@@ -414,9 +414,8 @@ try {
         foreach ($pattern in @('AGENTOS OWN CR3=[0-9a-f]{13}000', 'AGENTOS IDT OK: BP PF-NULL PF-GUARD PF-WP PF-NX')) {
             if (!(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern $pattern -Quiet)) { throw "Missing $pattern in $dir" }
         }
-        if (!(Select-String -LiteralPath "$dir\serial-com1.log" -SimpleMatch 'AGENTOS PHYSICAL FRAMES OK' -Quiet)) {
-            throw "Physical frame probe missing: $dir"
-        }
+        # The scratch-page probe runs in the exact-source host allocator
+        # regression verified by verify-boot-log.py below, not in the guest.
         Verify-Console "$dir\display.png"
         if (!(Select-String -LiteralPath "$dir\serial-com1.log" -SimpleMatch 'AGENTOS KERNEL STACK GUARD OK' -Quiet)) {
             throw "Kernel stack guard fault probes missing: $dir"

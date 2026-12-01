@@ -229,7 +229,6 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     let Some(mut frames) = frames::Frames::from_uefi(validated) else {
         log.event(0, b"FRAME MAP INVALID"); halt();
     };
-    if !frames.probe() { log.event(0, b"FRAME PROBE FAILED"); halt(); }
     log.event(1, b"PHYSICAL MEMORY READY");
     // The linked addresses in kernel.elf are offsets. Record the real
     // runtime base so a crash RIP can be symbolized on any machine.
@@ -239,7 +238,6 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
         *digit = b"0123456789abcdef"[((base >> (60 - 4*i)) & 15) as usize];
     }
     log.event(1, &image);
-    serial(b"AGENTOS PHYSICAL FRAMES OK\r\n");
     let Some(platform) = acpi::discover(info, map) else { log.event(0, b"ACPI DISCOVERY FAILED"); halt(); };
     log.event(2, b"ACPI TABLES READY");
     if platform.dmar == acpi::DmarDescription::Absent &&
@@ -279,8 +277,8 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     if let Some(source)=source { log.event(1, system_clock::name(source)); }
     else { log.event(1,b"SYSTEM CLOCK: physical references unavailable; awaiting SMP qualification"); }
     serial(b"AGENTOS OWN CR3="); exceptions::hex(root as u64); serial(b"\r\n");
-    if !exceptions::probe(info.stack_base) || !frames.probe() {
-        log.event(0, b"EXCEPTION OR RAM PROBE FAILED"); halt();
+    if !exceptions::probe(info.stack_base) {
+        log.event(0, b"EXCEPTION PROBE FAILED"); halt();
     }
     serial(b"AGENTOS IDT OK: BP PF-NULL PF-GUARD PF-WP PF-NX\r\n");
     log.event(1, b"PAGING AND IDT READY");

@@ -1,5 +1,27 @@
 use super::*;
 
+// The former boot scratch-page exercise belongs solely to host regression.
+// It still uses the production allocator and actual owned writable memory.
+fn probeFrames(frames: &mut Frames<'_>) -> bool {
+    let initial = frames.available;
+    let Some(first) = frames.alloc() else { return false; };
+    let Some(second) = frames.alloc() else { frames.release(first); return false; };
+    let address = first.0;
+    let a = address as *mut u64;
+    let b = second.0 as *mut u64;
+    let distinct = unsafe {
+        ptr::write_volatile(a, 0x1234);
+        ptr::write_volatile(b, 0x5678);
+        ptr::read_volatile(a) == 0x1234 && ptr::read_volatile(b) == 0x5678
+    };
+    frames.release(first);
+    let Some(reused) = frames.alloc() else { frames.release(second); return false; };
+    let same = address == reused.0;
+    frames.release(reused);
+    frames.release(second);
+    distinct && same && initial == frames.available
+}
+
 // Test-only snapshot of the actual allocator; never linked into the OS.
 impl Frames<'_> {
     // Allocate all snapshot pages before copying so their own bits are included.
@@ -491,7 +513,7 @@ fn exerciseSharedPhysicalExhaustion(aWorkers: usize) {
         let pAddress=pSpare.address();
         unsafe { ptr::write_bytes(pAddress as *mut u8,0xa5,PAGE); }
         pFrames.release(pSpare);
-        assert!(!pFrames.probe());
+        assert!(!probeFrames(pFrames));
         assert_eq!(pFrames.available(),1);
         let pReused=pFrames.alloc_zeroed().expect("one restored frame");
         assert_eq!(pReused.address(),pAddress);
@@ -503,7 +525,7 @@ fn exerciseSharedPhysicalExhaustion(aWorkers: usize) {
         assert!(pBaseline.matches(pFrames));
         assert_eq!(&*pFrames.free,pBitmap.as_slice());
         assert_eq!(&*pFrames.refs,pRefs.as_slice());
-        assert!(pFrames.probe());
+        assert!(probeFrames(pFrames));
         assert!(pBaseline.matches(pFrames));
         assert_eq!(&*pFrames.refs,pRefs.as_slice());
         pBaseline.release(pFrames);

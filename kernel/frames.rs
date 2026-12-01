@@ -552,25 +552,6 @@ impl Frames<'_> {
         self.refs.get(i).copied().filter(|&count| count != 0)
     }
 
-    pub fn probe(&mut self) -> bool {
-        let initial = self.available;
-        let Some(first) = self.alloc() else { return false; };
-        let Some(second) = self.alloc() else { self.release(first); return false; };
-        let address = first.0;
-        let a = address as *mut u64;
-        let b = second.0 as *mut u64;
-        let distinct = unsafe {
-            ptr::write_volatile(a, 0x1234);
-            ptr::write_volatile(b, 0x5678);
-            ptr::read_volatile(a) == 0x1234 && ptr::read_volatile(b) == 0x5678
-        };
-        self.release(first);
-        let Some(reused) = self.alloc() else { return false; };
-        let same = address == reused.0;
-        self.release(reused);
-        self.release(second);
-        distinct && same && initial == self.available
-    }
 }
 
 // Host-only tests live outside the production implementation.

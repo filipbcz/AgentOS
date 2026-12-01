@@ -73,9 +73,13 @@ class PhysicalOomEvidenceTests(unittest.TestCase):
             boot.verify(BOOT_LOG + oom.MARKER + b"\r\n", "info", "both",
                         physical_oom_dir=self.folder, source_commit=self.commit)
         with self.assertRaises(ValueError):
+            boot.verify(BOOT_LOG + oom.BOOT_FRAME_PROBE + b"\r\n", "info", "both",
+                        physical_oom_dir=self.folder, source_commit=self.commit)
+        with self.assertRaises(ValueError):
             boot.verify(BOOT_LOG, "info", "both", physical_oom_dir=self.folder,
                         source_commit=self.commit, historical_boot_oom=True)
-        boot.verify(BOOT_LOG + oom.MARKER + b"\r\n", "info", "both", historical_boot_oom=True)
+        boot.verify(BOOT_LOG + oom.MARKER + b"\r\n" + oom.BOOT_FRAME_PROBE + b"\r\n",
+                    "info", "both", historical_boot_oom=True)
         for name in (oom.LOG, oom.RECEIPT):
             path = self.folder/name
             saved = path.read_bytes()
