@@ -29,7 +29,7 @@ def payload_digest(pid,epoch,sequence):
         h=((h^byte)*1099511628211)&MASK
     return h
 
-def verify_prefix(data,shell,shell_cr3,prior,apics):
+def verify_prefix(data,shell,shell_cr3,prior,apics,*,passive_idle=False):
     """Consume exactly the foreground command, actual child exits, and reply."""
     require(len(apics) in (4,8),"SMP soak needs actual 4/8 CPU roster")
     cpus=len(apics)
@@ -53,7 +53,17 @@ def verify_prefix(data,shell,shell_cr3,prior,apics):
         return tuple(int(v,16) for v in match.groups())
     def next_is(kind):
         return data.startswith(MARKER+kind.encode("ascii")+b" ",pos)
+    quiet=None
+    if passive_idle:
+        pid,begin,deadline=fields("IDLE-BEGIN","PID MS DEADLINE")
+        end_pid,end,end_deadline=fields("IDLE-END","PID MS DEADLINE")
+        require(pid==end_pid and deadline==end_deadline==begin+30000 and
+                deadline<=end<=begin+40000 and end<(1<<63)-100000,
+                "Invalid native quiet window")
+        quiet=dict(pid=pid,begin_ms=begin,end_ms=end,deadline_ms=deadline)
     root,parent,n,workers,cpu,setup,setup_limit=fields("ROOT","PID PARENT CPUS WORKERS APIC MS LIMIT")
+    require(quiet is None or quiet["pid"]==root and quiet["end_ms"]<=setup,
+            "Native quiet window is not the authenticated workload owner")
     require(parent==shell and root>max(set(prior)|{shell}) and n==cpus and workers==count and
             cpu in apics and setup_limit==setup+20000 and setup_limit<(1<<63)-100000,
             "Wrong foreground owner or setup deadline")
@@ -171,6 +181,7 @@ def verify_prefix(data,shell,shell_cr3,prior,apics):
     require(data[pos:].startswith(reply),"Shell did not return normally")
     return pos+len(reply),{"contract":"sustained-smp-v1","root_pid":root,"parent_pid":shell,
         "root_cr3":cr3,"worker_pids":pids,"worker_cr3":exits,"start_ms":start,"end_ms":end,
+        **({"guest_idle":quiet} if passive_idle else {}),
         "deadline_ms":deadline,"released_ms":release,"finish_ms":finish,"duration_ms":DURATION,
         "windows":windows,"samples":sum(len(x) for x in all_samples),
         "payload_bytes":sum(len(x) for x in all_samples)*PAYLOAD,

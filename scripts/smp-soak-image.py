@@ -65,7 +65,7 @@ def verify_contents(control,staged,kernel,archive,stage_archive,elf,*,contract=i
                 "Missing separate native adoption client")
     return {n:{"size":len(p),"sha256":digest(p)} for n,(_,p) in sorted(original.items())}
 
-def verify_image(root,efi,commit,*,contract=images.PID1_ONLY,adoption=False):
+def verify_image(root,efi,commit,*,contract=images.PID1_ONLY,adoption=False,passive_idle=False):
     root=Path(root)
     out=root/"build"
     stage=out/DIRECTORY
@@ -76,6 +76,8 @@ def verify_image(root,efi,commit,*,contract=images.PID1_ONLY,adoption=False):
     staged=images.signed_payload((stage/"test.unsigned.efi").read_bytes(),signed)
     elf=(stage/CLIENT).read_bytes()
     load("verify-user-abi.py").verify(elf)
+    require(all((marker in elf)==passive_idle for marker in (b"IDLE-BEGIN",b"IDLE-END")),
+            "Wrong explicit separate idle-window client")
     adoption_elf=(stage/ADOPTION).read_bytes() if adoption else None
     if adoption:
         load("verify-user-abi.py").verify(adoption_elf)
@@ -92,7 +94,7 @@ def verify_image(root,efi,commit,*,contract=images.PID1_ONLY,adoption=False):
             "initramfs_sha256":evidence.sha256(stage/"test.cpio"),
             "client_sha256":digest(elf),"loader_sha256":evidence.sha256(stage/"loader.o"),
             "layout_sha256":evidence.sha256(stage/"layout.ld"),"common":common,
-            "signature_verified":True}
+            "signature_verified":True,**({"idle_window":"native-quiet-v1"} if passive_idle else {})}
 
 def build(root=ROOT):
     root=Path(root).resolve()
@@ -151,7 +153,7 @@ def build(root=ROOT):
         keys=Path(os.environ.get("XDG_DATA_HOME",str(Path.home()/".local/share")))/"agentos/stage1-test-keys"
         command("sbsign","--key",str(keys/"db.key"),"--cert",str(keys/"db.crt"),
                 "--output",str(stage/"test.efi"),str(stage/"test.unsigned.efi"))
-    identity=verify_image(root,stage/"test.efi",commit,contract=images.CURRENT_ARCHIVE,adoption=True)
+    identity=verify_image(root,stage/"test.efi",commit,contract=images.CURRENT_ARCHIVE,adoption=True,passive_idle=True)
     (stage/"identity.json").write_text(json.dumps(identity,indent=2,sort_keys=True)+"\n")
     print("Signed separate SMP soak image:",json.dumps(identity,sort_keys=True),flush=True)
 

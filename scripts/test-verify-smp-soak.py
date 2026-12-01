@@ -74,6 +74,27 @@ class SoakTests(unittest.TestCase):
             self.assertTrue(all(set(w["apics"])==apics and len(w["overlap"])==5 for w in proof["windows"]))
             self.assertTrue(all(len(row)+2<=256 for row in data.split(b"\r\n") if row.startswith(v.MARKER)))
 
+    def test_explicit_native_quiet_phase(self):
+        data,apics=transcript(4)
+        # Shift all native clock fields by 30s, not process IDs or hashes.
+        data=re.sub(rb"( (?:MS|LIMIT|START|END|DEADLINE|MID|RX)=)([0-9a-f]{16})",
+                    lambda m:m[1]+f"{int(m[2],16)+30000:016x}".encode(),data)
+        start=b"AGENTOS TEST SMP SOAK IDLE-BEGIN PID=0000000000000064 MS=0000000000000000 DEADLINE=0000000000007530\r\n"
+        end=b"AGENTOS TEST SMP SOAK IDLE-END PID=0000000000000064 MS=0000000000007530 DEADLINE=0000000000007530\r\n"
+        full=data.replace(v.MARKER+b"ROOT",start+end+v.MARKER+b"ROOT",1)
+        def check(raw,enabled=True):
+            return v.verify_prefix(raw,9,0x300000,{1,2,9},apics,passive_idle=enabled)
+        _,proof,_=check(full)
+        self.assertEqual(proof["guest_idle"],dict(pid=100,begin_ms=0,end_ms=30000,deadline_ms=30000))
+        self.assertEqual(proof["duration_ms"],60000)
+        for bad in (data,full.replace(start,b""),full.replace(end,end+end),
+                    full.replace(end,end.replace(b"0064",b"0065")),
+                    full.replace(end,end.replace(b"MS=0000000000007530",b"MS=000000000000752f"))):
+            with self.assertRaises(v.VerificationError):
+                check(bad)
+        with self.assertRaises(v.VerificationError):
+            check(full,False)
+
     def test_missing_apic_and_moved_samples_do_not_count(self):
         for n in (4,8):
             for kw in (dict(omit_apic=True),dict(moved=True)):

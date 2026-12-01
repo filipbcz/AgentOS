@@ -309,7 +309,8 @@ def drive_managed_test(process,capture,serial,variant):
 
 
 def run_session(process, capture, qmp, destination, runtime_process_regression=False,
-                supervisor_image=None, guest_oom=False, smp_soak=False, managed_test=None, *, external_frames=False):
+                supervisor_image=None, guest_oom=False, smp_soak=False, managed_test=None, *, external_frames=False,
+                idle_window=None):
     serial = destination / "com1.log"
     children = list(session.SHELL_START.finditer(serial.read_bytes()))
     if len(children) != 1:
@@ -319,12 +320,29 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
         offset=serial.stat().st_size
         print("QEMU separate sustained SMP: run /smp-soak",flush=True)
         capture.send(session.SMP_SOAK_INPUT)
+        if idle_window is None:
+            raise RuntimeError("Missing separate passive idle observer")
+        # No QMP commands, GDB stops or guest input between these two
+        # actual received native records. The original soak timeout
+        # starts only after the independent quiet phase.
+        for kind,key in (("IDLE-BEGIN","begin_ns"),("IDLE-END","end_ns")):
+            pattern=re.compile(rb"(?m)^AGENTOS TEST SMP SOAK "+kind.encode()+
+                               rb" PID=[0-9a-f]{16} MS=[0-9a-f]{16} DEADLINE=[0-9a-f]{16}\r\n")
+            observed=wait_session(process,capture,serial,lambda data:pattern.search(data[offset:]),
+                                  "native passive idle "+kind,45)
+            idle_window[key]=time.monotonic_ns()
+            match=pattern.search(observed[offset:])
+            idle_window[key+"_record"]=match[0].hex()
+            idle_window[key+"_offset"]=offset+match.start()
+            (destination/"idle-window.json").write_text(json.dumps(idle_window,sort_keys=True,indent=2)+"\n")
         reply=re.compile(rb"exit status ([0-9]+)\r\nagentos> ")
         wait_session(process,capture,serial,lambda data:reply.search(data[offset:]),
                      "bounded sustained SMP workload",150)
         status=reply.search(serial.read_bytes()[offset:])
         if status is None or status[1]!=b"0":
             raise RuntimeError("SMP soak runner did not exit normally")
+        idle_window["post_ns"]=time.monotonic_ns()
+        (destination/"idle-window.json").write_text(json.dumps(idle_window,sort_keys=True,indent=2)+"\n")
     if runtime_process_regression:
         for command, status in session.RUNTIME_PROGRAMS:
             offset = serial.stat().st_size
@@ -498,7 +516,7 @@ def boot(args):
     if smp_soak:
         soak_image=load("smp_soak_image","smp-soak-image.py")
         image_path="build/smp-soak-staging/test.efi"
-        identity=soak_image.verify_image(root,root/image_path,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True)
+        identity=soak_image.verify_image(root,root/image_path,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True)
         image_sha=identity["signed_sha256"]
     profile = f"qemu-cpu{args.cpus}"
     if args.memory_mib != 256:
@@ -556,13 +574,26 @@ def boot(args):
     if evidence.sha256(copied) != image_sha:
         raise RuntimeError("EFI on QEMU ESP differs from the signed build output")
     if basic_smp:
-        identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
+        identity=(soak_image.verify_image(root,copied,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True) if smp_soak
                   else basic.verify_image(root,copied,commit,contract=basic_archive))
     frame_observer=frame_proof=None
     if observe_frames:
         frames=load("session_frames_evidence","session-frames-evidence.py")
         frame_observer=frames.SessionObserver(root,destination,commit,image_sha,args.cpus,args.accel,
             copied,(root/image_path).with_suffix(".unsigned.efi"),ram=args.memory_mib*1024*1024)
+    idle_sites=idle_window=idle_plugin=idle_trace=None
+    if smp_soak:
+        idle=load("passive_tcg_idle","idle-trace.py")
+        idle_sites=idle.prepare(root,frame_observer.config)
+        idle_plugin=destination/"idle-trace.so"
+        idle_source=root/"scripts/tests/qemu-idle-trace.c"
+        subprocess.run(["gcc-13","-std=c11","-O2","-Wall","-Wextra","-Werror","-fPIC","-shared",
+                        "-fvisibility=hidden","-o",str(idle_plugin),str(idle_source)],check=True,cwd=root)
+        idle_trace=destination/"idle-trace.log"
+        idle_trace.unlink(missing_ok=True)
+        (destination/"idle-window.json").unlink(missing_ok=True)
+        (destination/"idle-sites.json").write_text(json.dumps(idle_sites,sort_keys=True,indent=2)+"\n")
+        idle_window={"plugin_sha256":evidence.sha256(idle_plugin),"plugin_source_sha256":evidence.sha256(idle_source)}
     vm_vars = destination / "OVMF_VARS.secboot.fd"
     if vm_vars.exists():
         vm_vars.unlink()
@@ -628,6 +659,8 @@ def boot(args):
     ]
     if observe_frames:
         qemu.extend(frame_observer.qemu_options())
+    if smp_soak:
+        qemu.extend(["-plugin",f"{idle_plugin},path={idle_trace},cpus={args.cpus}"])
     stdout = destination / "qemu-stderr.log"
     if serial.exists():
         serial.unlink()
@@ -669,9 +702,13 @@ def boot(args):
                         frame_observer.ready(qmp)
                     qmp.screenshot(destination / "shell-screen.ppm")
                     console.verify(destination / "shell-screen.ppm", aLevel="info", aOutput="both")
+                    if smp_soak:
+                        if qmp.execute("query-status")["running"] is not True:
+                            raise RuntimeError("QEMU not running before passive idle")
+                        idle_window["qemu_pid"]=process.pid
                     if args.session:
                         run_session(process, serial_capture, qmp, destination,
-                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test,external_frames=True)
+                                    getattr(args, "runtime_process_regression", False), supervisor_image,guest_oom,smp_soak,managed_test,external_frames=True,idle_window=idle_window)
                     if observe_frames:
                         frame_proof=frame_observer.finish(serial.read_bytes())
                     run_succeeded = True
@@ -778,7 +815,7 @@ def boot(args):
                                                      else session.current_service_cli(supervisor_image)),
                                         aManagedTest=managed_test,aManagedAdoption=managed_test=="test",
                                         aManagedOomLayout=managed_oom_layout,
-                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True,aDirectPid1=True,aExternalFrames=True)
+                                        aStagedRuntimeFixtures=getattr(args,"runtime_process_regression",False),aSystemIdentity=True,aDirectPid1=True,aExternalFrames=True,aPassiveIdle=smp_soak)
         if supervisor_image is not None:
             migration_result = session_result["runtime_migration"]
         elif managed_test=="test":
@@ -848,7 +885,7 @@ def boot(args):
         after=destination/"esp-after.efi"
         after.unlink(missing_ok=True)
         subprocess.run(["mcopy","-i",f"{raw}@@1048576","::EFI/BOOT/BOOTX64.EFI",str(after)],check=True)
-        after_identity=(soak_image.verify_image(root,after,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True) if smp_soak
+        after_identity=(soak_image.verify_image(root,after,commit,contract=soak_image.images.CURRENT_ARCHIVE,adoption=True,passive_idle=True) if smp_soak
                         else basic.verify_image(root,after,commit,contract=basic_archive))
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
@@ -861,6 +898,21 @@ def boot(args):
                               "oversubscribed":args.cpus>host["effective_cpu_capacity"]}
         (destination/"basic-smp.json").write_text(json.dumps(receipt["basic_smp"],indent=2,sort_keys=True)+"\n")
     if smp_soak:
+        guest=session_result["runtime_smp_soak"]["guest_idle"]
+        proof=idle.measure(idle_trace.read_bytes(),qmp_roster,idle_window["qemu_pid"],idle_sites,image_base,idle_window,guest)
+        if proof["kernel_sha256"]!=frame_observer.config["kernel_sha256"] or proof["source_tree"]!=frame_observer.config["tree"]:
+            raise RuntimeError("Idle observation is not the actual signed kernel")
+        if proof["signed_sha256"]!=frame_proof["signed_sha256"] or proof["source_commit"]!=commit:
+            raise RuntimeError("Idle observation is not the actual signed session")
+        raw_log=serial.read_bytes()
+        for key,ms in (("begin_ns",guest["begin_ms"]),("end_ns",guest["end_ms"])):
+            record=bytes.fromhex(idle_window[key+"_record"])
+            offset=idle_window[key+"_offset"]
+            if raw_log[offset:offset+len(record)]!=record or f" MS={ms:016x} ".encode() not in record:
+                raise RuntimeError("Idle host interval is not bound to actual native record")
+        receipt["passive_idle_observation"]=proof
+        (destination/"idle-observation.json").write_text(json.dumps(proof,sort_keys=True,indent=2)+"\n")
+        print("Actual passive runtime idle observation:",json.dumps(proof,sort_keys=True),flush=True)
         receipt["smp_soak_contract"]="sustained-smp-v1"
         receipt["smp_soak"]=session_result["runtime_smp_soak"]
         (destination/"smp-soak.json").write_text(json.dumps(receipt["smp_soak"],indent=2,sort_keys=True)+"\n")

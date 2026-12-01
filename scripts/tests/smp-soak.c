@@ -334,8 +334,24 @@ static int scenario(void) {
         !REPORT("FINAL","PID EMPTY MS",gRoot,(U)-10L,(U)t)) return 149;
     return 0;
 }
+/* Independent quiet phase in this separately signed native client only.
+ * No affinity, extra runnable workers, kernel hooks or host timer control.
+ * The foreground shell and manager block on the ordinary process/TTY path. */
+static int quietWindow(void) {
+    gRoot=(U)os_call(SYS_GETPID,0,0,0);
+    long begin=now();
+    if (!gRoot || begin<0 || (U)begin>0x7fffffffffffffffUL-30000) return 150;
+    U limit=(U)begin+30000;
+    if (!REPORT("IDLE-BEGIN","PID MS DEADLINE",gRoot,(U)begin,limit)) return 151;
+    if (os_call(SYS_SLEEP_UNTIL,limit,0,0)!=0) return 152;
+    long end=now();
+    if (end<0 || (U)end<limit || (U)end-(U)begin>40000 ||
+        !REPORT("IDLE-END","PID MS DEADLINE",gRoot,(U)end,limit)) return 153;
+    return 0;
+}
 int runSoak(void) {
-    int status=scenario();
+    int status=quietWindow();
+    if (status==0) status=scenario();
     if (status!=0) {
         (void)REPORT("FAIL","PID CODE",gRoot,(U)status);
         long t=now();

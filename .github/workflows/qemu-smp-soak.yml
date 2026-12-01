@@ -70,6 +70,12 @@ jobs:
               f=r["session_frames"]
               if f["contract"]!="external-session-frames-v1" or f["result"]!="pass" or len(f["apics"])!=r["cpus"] or f["signed_sha256"]!=r["signed_efi_sha256"] or f["source_commit"]!=r["source_commit"]:
                   raise SystemExit("Missing exact external sustained session frame evidence")
+              observation=r["passive_idle_observation"]
+              if (observation["contract"]!="passive-tcg-idle-v1" or observation["result"]!="observed" or
+                  observation["signed_sha256"]!=r["signed_efi_sha256"] or observation["source_commit"]!=r["source_commit"] or
+                  {c["apic"] for c in observation["cpus"]}!=set(f["apics"]) or
+                  observation["guest_clock_verified"] is not True or observation["guest_tsc_residency_verified"] is not False):
+                  raise SystemExit("Missing exact passive runtime observation")
               s=r["smp_soak"]
               if s["duration_ms"]!=60000 or len(s["windows"])!=6 or s["samples"]!=30*(r["cpus"]+2):
                   raise SystemExit("Incomplete sustained SMP proof")
@@ -98,6 +104,7 @@ jobs:
             build/db.cer
             build/db.esl
             build/smp-soak-staging/
+            build/check/qemu-cpu*-session-basic-smp-soak/idle-trace.so
             build/check/qemu-cpu*-session-basic-smp-soak/*.log
             build/check/qemu-cpu*-session-basic-smp-soak/*.json
             build/check/qemu-cpu*-session-basic-smp-soak/*.bin
