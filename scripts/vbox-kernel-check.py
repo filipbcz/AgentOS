@@ -46,12 +46,14 @@ class Core:
         self.segments = []
         with path.open("rb") as core:
             header = core.read(64)
-            require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01", "Invalid ELF64 core")
-            kind, machine = struct.unpack_from("<HH", header, 16)
+            # VirtualBox 7.1.12 writes zero to EI_VERSION but sets e_version.
+            require(len(header) == 64 and header[:6] == b"\x7fELF\x02\x01" and header[6] in (0, 1),
+                    "Invalid little-endian ELF64 core")
+            kind, machine, version = struct.unpack_from("<HHI", header, 16)
             offset = struct.unpack_from("<Q", header, 32)[0]
             size, count = struct.unpack_from("<HH", header, 54)
             file_size = path.stat().st_size
-            require(kind == 4 and machine == 62 and size == 56 and 0 < count <= 4096 and
+            require(kind == 4 and machine == 62 and version == 1 and size == 56 and 0 < count <= 4096 and
                     64 <= offset <= file_size - count * size, "Invalid VirtualBox core program headers")
             core.seek(offset)
             for _ in range(count):
@@ -187,12 +189,13 @@ def capture(start, debug, vm, directory, config, point, boot_info=None):
     return raw
 
 
-def fault_spec(case, config, summary):
+def fault_spec(case, config, captured):
     base = config["base"]
     site = base + config["sites"]["entry"]
     ro = base + config["kernel_segments"][1]["va"]
-    lower = summary["owners"][0]["ist1"] - (frames.DATA_PAGES + 1) * frames.PAGE
-    upper = summary["owners"][0]["ist1"]
+    summary = captured["protection"]
+    upper = next(owner["ist1"] for owner in summary["owners"] if owner["apic"] == captured["bsp"])
+    lower = upper - (frames.DATA_PAGES + 1) * frames.PAGE
     addresses = {"null": 0, "boot-guard": summary["boot_stack"], "lower-guard": lower, "upper-guard": upper}
     if case == "breakpoint":
         return site, b"\xcc\x0f\x0b", None, (3, 0, site + 1, None)
@@ -241,7 +244,7 @@ def trial(start, template, case, console, directory, vm, port):
         before = capture(start, debug, vm, directory, config, "entry")
         current = frames.decode(before, config)
         if case:
-            pc, stimulus, address, expected = fault_spec(case, config, current["protection"])
+            pc, stimulus, address, expected = fault_spec(case, config, current)
             if stimulus:
                 relative = pc - base
                 debug.replace(pc, code[relative:relative + len(stimulus)], stimulus)
@@ -286,7 +289,8 @@ def check_apics(text, apics):
 
 def verify_session(log):
     lines = (b"AGENTOS MANAGER SESSION START PID=0000000000000001\r\n",
-             b"AGENTOS SHELL READY\r\n", b"AGENTOS MANAGER SESSION STOP PID=0000000000000001 STATUS=0000000000000000\r\n",
+             b"AGENTOS SHELL READY\r\n", b"agentos> exit\r\n",
+             b"AGENTOS MANAGER SESSION STOP PID=0000000000000001 STATUS=0000000000000000\r\n",
              b"[INFO] INTERACTIVE SHELL STOPPED\r\n")
     require(all(log.count(line) == 1 for line in lines) and
             [log.index(line) for line in lines] == sorted(log.index(line) for line in lines) and
@@ -294,7 +298,7 @@ def verify_session(log):
             "Missing real PID 1 lifecycle or unexpected boot probe")
 
 
-def replay(start, template, directory, case):
+def replay(template, directory, case):
     log = (directory / "com1.log").read_bytes()
     result = json.loads((directory / "result.json").read_text())
     config = dict(template, base=frames.pre_session_base(log.split(b"AGENTOS USER START PID=",1)[0]))
@@ -304,7 +308,7 @@ def replay(start, template, directory, case):
     before = json.loads((directory / "frames-entry.json").read_text())
     require(snapshot(config, directory, "entry", 0, before["host_ns"]) == before, "Entry core disagrees with snapshot")
     if case:
-        _, _, _, expected = fault_spec(case, config, frames.decode(before, config)["protection"])
+        _, _, _, expected = fault_spec(case, config, frames.decode(before, config))
         require(result["fault"] == case and result["exception"] == verify_fault(log, expected), "Wrong fault result")
     else:
         after = json.loads((directory / "frames-returned.json").read_text())
@@ -318,25 +322,75 @@ def replay(start, template, directory, case):
     return result
 
 
+def host_config(start, cpus):
+    return json.loads(start.command(*start.WSL, "python3", "scripts/vbox-kernel-check.py", "--prepare",
+                                    "--cpus", str(cpus)))
+
+
+def run_case(start, config, case):
+    def observe(console, directory, vm, port):
+        return trial(start, config, case, console, directory, vm, port)
+    return start.run(config["cpus"], False, observer=observe)
+
+
+def verify_suite(start, entries):
+    expected = {(cpus, case) for cpus in (1, 2) for case in (None, *FAULTS)}
+    require(len(entries) == len(expected) and {(item["cpus"], item["fault"]) for item in entries} == expected and
+            len({item["run"] for item in entries}) == len(expected), "Incomplete or repeated VirtualBox kernel profiles")
+    configs = {cpus: host_config(start, cpus) for cpus in (1, 2)}
+    for item in entries:
+        require(re.fullmatch(r"AgentOS-start-[0-9a-f]{12}", item["run"]) is not None, "Invalid VM receipt location")
+        directory = BUILD / "runs" / item["run"]
+        replay(configs[item["cpus"]], directory, item["fault"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cpus", type=int, choices=(1, 2), required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--cpus", type=int, choices=(1, 2))
+    mode.add_argument("--suite", action="store_true")
+    mode.add_argument("--verify-suite", type=Path)
     parser.add_argument("--fault", choices=FAULTS)
     parser.add_argument("--prepare", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--replay", type=Path)
     args = parser.parse_args()
+    if not args.cpus and (args.fault or args.prepare or args.replay):
+        parser.error("--fault, --prepare and --replay require --cpus")
     if args.prepare:
         print(json.dumps(prepare(args.cpus)))
         return
     start = load("vbox-smp-start")
-    config = json.loads(start.command(*start.WSL, "python3", "scripts/vbox-kernel-check.py", "--prepare",
-                                      "--cpus", str(args.cpus)))
-    if args.replay is not None:
-        print(json.dumps(replay(start, config, args.replay, args.fault)))
+    if args.verify_suite:
+        verify_suite(start, json.loads(args.verify_suite.read_text()))
+        print("Verified all 16 VirtualBox kernel profiles", flush=True)
         return
-    def observe(console, directory, vm, port):
-        return trial(start, config, args.fault, console, directory, vm, port)
-    start.run(args.cpus, False, observer=observe)
+    if args.suite:
+        manifest = BUILD / "runs" / "vbox-kernel-acceptance.json"
+        manifest.unlink(missing_ok=True)
+        entries = []
+        errors = []
+        for cpus in (1, 2):
+            config = host_config(start, cpus)
+            for case in (None, *FAULTS):
+                print(f"Running {cpus} vCPU: {case or 'PID 1 allocator'}", flush=True)
+                try:
+                    run = run_case(start, config, case)
+                    replay(config, run, case)
+                    entries.append(dict(cpus=cpus, fault=case, run=run.name))
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    message = f"{cpus} vCPU {case or 'allocator'}: {error}"
+                    print(message, flush=True)
+                    errors.append(message)
+        require(not errors, f"Accepted {len(entries)}/16 profiles: {'; '.join(errors)}")
+        verify_suite(start, entries)
+        frames.save(manifest, entries)
+        print(f"Verified all 16 VirtualBox kernel profiles: {manifest}", flush=True)
+        return
+    config = host_config(start, args.cpus)
+    if args.replay is not None:
+        print(json.dumps(replay(config, args.replay, args.fault)))
+        return
+    run_case(start, config, args.fault)
 
 
 if __name__ == "__main__":

@@ -129,7 +129,7 @@ def fail_ap(console, directory, port):
 def run(cpus, fault, observer=None):
     vm = "AgentOS-start-" + uuid.uuid4().hex[:12]
     directory = BUILD / "runs" / vm
-    directory.mkdir()
+    directory.mkdir(parents=True)
     print(directory, flush=True)
     relative = directory.relative_to(ROOT).as_posix()
     image = BUILD / "agentos.efi"
@@ -199,6 +199,7 @@ def run(cpus, fault, observer=None):
                 command(VBOX, "controlvm", vm, "poweroff")
             if registered:
                 command(VBOX, "unregistervm", vm, "--delete")
+    return directory
 
 
 if __name__ == "__main__":
