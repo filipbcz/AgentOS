@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from lapic_roster import cpu_roster
 import re
 import subprocess
 import sys
@@ -356,7 +357,7 @@ def run_session(process, capture, qmp, destination, runtime_process_regression=F
                     return record in view
                 wait_session(process,capture,serial,collected,f"actual PID1 collection at adoption gate {step}",30)
                 capture.send(session.ADOPTION_BYTES[2*(step-1):2*step])
-            cpu_count=len(re.findall(rb"(?m)^AGENTOS TASK (?:BSP|AP) APIC=[0-9a-f]{16} TIMER-WAKES=0000000000000003\r?$",serial.read_bytes()))
+            cpu_count=len(cpu_roster(serial.read_bytes()))
             if cpu_count>1:
                 def coverage_collected(data):
                     view=data[offset:]
@@ -782,11 +783,9 @@ def boot(args):
                     physical_oom_dir=destination, source_commit=commit, external_stress=True)
     if text.splitlines().count("AGENTOS KERNEL STACK GUARD OK") != 1:
         raise RuntimeError("Missing actual guarded kernel stack fault-probe evidence")
-    marker = re.compile(r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) "
-                        r"TIMER-WAKES=0000000000000003$")
-    apics = [int(x, 16) for x in marker.findall(text)]
-    if len(apics) != args.cpus or len(set(apics)) != args.cpus:
-        raise RuntimeError(f"Missing per-CPU APIC timer evidence: {apics}")
+    apics = [cpu for _, cpu in cpu_roster(text.encode("ascii", errors="replace"))]
+    if len(apics) != args.cpus:
+        raise RuntimeError(f"Unexpected local APIC roster: {apics}")
     boot_roots=processes.verify(text, apics, ipc_staged=True, allow_ipc_workload=supervisor_image=="test" or managed_test=="test",
                                 pid1_direct_v3=True, require_shutdown=args.session,external_frames=True)
     if supervisor_image!="test" and not smp_soak and managed_test!="test":
@@ -912,7 +911,7 @@ def boot(args):
         if after_identity!=identity:
             raise RuntimeError("Distribution EFI identity changed during basic SMP session")
         progress=basic.verify_progress(text,args.cpus,qmp_roster,soak_interval=soak_interval,boot_contract="pid1-direct-v3",
-                                       physical_oom_dir=destination,source_commit=commit,external_frames=True,external_stress=True)
+                                       physical_oom_dir=destination,source_commit=commit,external_frames=True,external_stress=True,runtime_idle=True)
         if progress["boot_roots"]!=boot_roots:
             raise RuntimeError("Basic SMP boot root replay differs")
         receipt["basic_smp"]={"contract":"staged-smp-soak-adoption-v2" if smp_soak else "ordinary-smp-v1","host":host,"qmp":qmp_roster,

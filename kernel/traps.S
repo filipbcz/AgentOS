@@ -56,28 +56,7 @@ isr_common:
 9:  iretq
 
 .global timer_gate, serial_gate, keyboard_gate, reschedule_gate, spurious_gate, wait_for_irq, after_hlt
-// Only the measured HLT path leaves RDI pointing at a pair of timestamps.
-// Timestamp before saving SIMD state or acknowledging the interrupt, so its
-// handler and return path are charged to active time.
-.macro timestamp_idle_irq
-    test byte ptr [rsp+8], 3
-    jnz 8f
-    push rax
-    lea rax, [rip + idle_after_hlt]
-    cmp [rsp+8], rax
-    jne 9f
-    push rdx
-    lfence
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov [rdi+8], rax
-    pop rdx
-9:  pop rax
-8:
-.endm
 timer_gate:
-    timestamp_idle_irq
     test byte ptr [rsp+8], 3
     jz 1f
     swapgs
@@ -173,7 +152,6 @@ task_return:
     ud2
 
 spurious_gate:
-    timestamp_idle_irq
     // IRETQ must not consume a noncanonical user RSP in kernel mode.
     test byte ptr [rsp+8], 3
     jz 1f
@@ -183,18 +161,6 @@ spurious_gate:
     jmp isr_13
 1:
     iretq
-.global idle_wait
-idle_wait:
-    lfence
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov [rdi], rax
-    sti
-    hlt
-idle_after_hlt:
-    cli
-    ret
 wait_for_irq:
     sti
     hlt

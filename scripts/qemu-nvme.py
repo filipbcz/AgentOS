@@ -7,6 +7,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+from lapic_roster import cpu_roster
 import re
 import shutil
 import subprocess
@@ -223,8 +224,7 @@ def phase(args, out, raw, vars_file, esp, mode, expected_details, commit):
                                       b"AGENTOS SHELL READY\r\nagentos> ", args.timeout)
                     text = data.decode("ascii", errors="replace")
                     smoke.boot_log.verify(data, "info", "both", physical_oom_dir=out, source_commit=commit)
-                    apics = re.findall(r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) "
-                                       r"TIMER-WAKES=0000000000000003\r?$", text)
+                    apics = [f"{cpu:016x}" for _, cpu in cpu_roster(text.encode("ascii", errors="replace"))]
                     require(len(apics) == args.cpus and len(set(apics)) == args.cpus,
                             "Missing real per-CPU timer evidence after NVMe close")
                     smoke.processes.verify(text, [int(x, 16) for x in apics], ipc_staged=True, pid1_direct_v3=True)

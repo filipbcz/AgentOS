@@ -1,5 +1,6 @@
 """Explicit root-orphan-v1 boot contract. No dependency on a fault child."""
 import re
+from lapic_roster import cpu_roster
 
 HEX = r"[0-9a-f]{16}"
 TASK = re.compile(rf"AGENTOS TASK (BSP|AP) APIC=({HEX}) TIMER-WAKES=0000000000000003")
@@ -176,13 +177,14 @@ def verify_pid1(text, apic_ids, require, *, require_shutdown=False, direct=False
     require(root==int(manager[1],16)==int(begin[1],16)==1 and shell_pid>root and
             cr3>0 and cr3%4096==0 and created_at<start<begin_at<shell_at<ready_at,
             "Invalid PID1 initialization, original CR3 or shell readiness")
-    roster=[]
-    for i,line in enumerate(lines):
-        if line.startswith("AGENTOS TASK "):
-            match=TASK.fullmatch(line)
-            require(match is not None and i<created_at,"Invalid or late actual CPU roster")
-            roster.append((match[1],int(match[2],16)))
-        if i<start and line.startswith("AGENTOS USER "):
+    try:
+        roster=cpu_roster("\n".join(lines[:created_at]).encode("ascii"), allow_legacy=True)
+    except ValueError as error:
+        require(False, str(error))
+    require(not any(line.startswith(("AGENTOS TASK ", "AGENTOS LAPIC APIC="))
+                    for line in lines[created_at:]),"Late local APIC readback")
+    for i,line in enumerate(lines[:start]):
+        if line.startswith("AGENTOS USER "):
             require(i==created_at,"Unexpected boot process besides original PID1")
     require(len(roster)==len(expected) and {cpu for _,cpu in roster}==expected and
             sum(kind=="BSP" for kind,_ in roster)==1,"Missing or repeated actual BSP/AP roster")

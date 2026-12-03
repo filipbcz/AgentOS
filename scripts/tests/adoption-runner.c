@@ -5,7 +5,7 @@
 #include "../../user/abi.h"
 
 enum { parentRole=0, liveRole=1, pulseRole=2, shutdownRole=3, roleCount=4 };
-enum { zombieStatus=57, pulseStatus=58, liveStatus=59, waitMs=5000, shutdownHoldMs=60000 };
+enum { zombieStatus=57, pulseStatus=58, liveStatus=59, waitMs=5000 };
 struct Report {
     unsigned long role, step, token, aux;
     unsigned long stats[8];
@@ -117,9 +117,14 @@ static int worker(unsigned role) {
     struct Command p;
     if (os_call(SYS_IPC_RECV,gChannel[role][1],(long)&p,sizeof(p.token))!=0 ||
         !closeFd(&gChannel[role][1])) return 154;
-    long pEnd=deadline(shutdownHoldMs);
-    if (pEnd<0 || os_call(SYS_SLEEP_UNTIL,pEnd,0,0)!=0) return 155;
-    return 156; // the host must observe real shutdown before this fallback
+    // Keep an ordinary private pipe open on both ends. PID1 has to cancel
+    // the blocked read and collect this orphan during shutdown. The host
+    // owns the test deadline, including any interactive keyboard checks.
+    int pPipe[2];
+    if (os_call(SYS_PIPE,(long)pPipe,0,0)!=0) return 155;
+    char pByte;
+    (void)os_call(SYS_READ,pPipe[0],(long)&pByte,sizeof(pByte));
+    return 156; // any return before the real kill is a failed scenario
 }
 static int intermediate(void) {
     gParent=os_call(SYS_GETPID,0,0,0);

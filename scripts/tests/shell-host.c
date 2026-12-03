@@ -26,6 +26,7 @@ static const char *gMode, *gFilePath;
 static FILE *gFile;
 static unsigned gOpens, gCloses, gInputCalls, gWriteCalls;
 static unsigned gStatsCalls, gSpawns, gWaits;
+static int gSettleIdle;
 static long gForeground;
 static unsigned long gClockMs=1000;
 
@@ -49,6 +50,11 @@ static long mockCall(long aOp, long aFirst, long aSecond, long aThird) {
         gForeground=0;
         return modeIs("child-fault") ? 270 : modeIs("child-exit") ? 42 : 0;
     }
+    if (aOp == SYS_MONOTONIC_MS) {
+        if (aFirst || aSecond || aThird) abort();
+        gSettleIdle = 1;
+        return modeIs("idle-clock-error") ? -5 : (long)gClockMs;
+    }
     if (aOp == SYS_TIMER_STATS) {
         if (!aFirst || aSecond!=32 || aThird) abort();
         if (modeIs("idle-stats-error")) return -14;
@@ -62,7 +68,15 @@ static long mockCall(long aOp, long aFirst, long aSecond, long aThird) {
         return 0;
     }
     if (aOp == SYS_SLEEP_UNTIL) {
-        if (aFirst!=(long)gClockMs+5000 || aSecond || aThird) abort();
+        if (aSecond || aThird) abort();
+        if (gSettleIdle) {
+            if (aFirst!=(long)gClockMs+1000) abort();
+            gSettleIdle = 0;
+            if (modeIs("idle-settle-error")) return -5;
+            gClockMs=(unsigned long)aFirst;
+            return 0;
+        }
+        if (aFirst!=(long)gClockMs+5000) abort();
         if (modeIs("idle-wait-error")) return -5;
         gClockMs=modeIs("idle-early-wake")?gClockMs+4999:(unsigned long)aFirst;
         return 0;

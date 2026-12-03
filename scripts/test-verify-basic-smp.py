@@ -1,3 +1,4 @@
+import re
 """Synthetic tests only; QMP/COM1 fixtures never count as real guest evidence."""
 import importlib.util
 from pathlib import Path
@@ -142,6 +143,17 @@ class BasicSmpTests(unittest.TestCase):
                 self.assertTrue(proof["final_shutdown"])
                 self.assertEqual(proof["frame_accounting"]["contract"],"external-runtime-stress-v1")
                 self.assertTrue(all(not cpu["tasks"] for cpu in proof["cpus"]))
+                live="".join(row for row in current.splitlines(keepends=True) if not row.startswith("AGENTOS IDLE "))
+                live=re.sub(r"AGENTOS TASK (BSP|AP) APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003",
+                            lambda m: f"AGENTOS LAPIC APIC={m[2]} BASE={0xfee00900 if m[1]=='BSP' else 0xfee00800:016x}",
+                            live)
+                sample="AGENTOS RUNTIME IDLE MS=0000000000001388 TIMERS=0000000000000005 IDLE=0000000000000005\n"
+                live=live.replace("AGENTOS SHELL READY\n","AGENTOS SHELL READY\n"+sample)
+                self.assertTrue(basic.verify_progress(live,cpus,qmp,runtime_idle=True,**flags)["final_shutdown"])
+                for bad in (current,live.replace(sample,""),live.replace(sample,sample*2),
+                            live.replace(sample,"").replace(created,sample+created),live+"AGENTOS IDLE BEGIN"):
+                    with self.assertRaises(ValueError):
+                        basic.verify_progress(bad,cpus,qmp,runtime_idle=True,**flags)
                 for bad in (current.replace("[INFO] PROCESSORS ONLINE\n",
                             "[INFO] PROCESSORS ONLINE\nAGENTOS FRAME STRESS forged\n"),
                             current+"AGENTOS SCHED forged\n",

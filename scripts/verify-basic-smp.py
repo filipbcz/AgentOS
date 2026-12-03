@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+from lapic_roster import cpu_roster
 import re
 import subprocess
 import sys
@@ -122,7 +123,7 @@ def verify_image(root,efi,commit,*,contract="pid1-only-v2"):
             "kernel_sha256":hashlib.sha256(kernel).hexdigest(),"initramfs_sha256":build["initramfs_sha256"],
             "db_cer_sha256":build["artifacts"]["db.cer"],"entries":sorted(entries),"signature_verified":True}
 
-def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1",external_frames=False,external_stress=False):
+def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,source_commit=None,historical_boot_oom=False,boot_contract="root-orphan-v1",external_frames=False,external_stress=False,runtime_idle=False):
     require(boot_contract in ("root-orphan-v1","pid1-start-v2","pid1-direct-v3"),"Unknown explicit boot contract")
     require(not external_stress or (boot_contract=="pid1-direct-v3" and external_frames and not historical_boot_oom),
             "External stress requires the current direct PID1 and allocator contracts")
@@ -157,12 +158,18 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
     require("AGENTOS TEST " not in outside and not any(marker in text for marker in ("SMP FAILED:","SHELL FAILED","FATAL VECTOR",
                 "AGENTOS PAGE OOM","AGENTOS MIGRATION","AGENTOS USER FAULT")),
             "Unexpected failure or acceptance workload in ordinary session")
-    roster=records("AGENTOS TASK ",TASK)
-    require(len(roster)==cpus and sum(m[1]=="BSP" for _,m in roster)==1 and
-            {int(m[2],16) for _,m in roster}==expected and
-            all(i<online and int(m[3],16)==3 for i,m in roster),
-            "Actual BSP/AP timer roster differs from QOM APIC identities")
-    by_cpu={int(m[2],16):{"role":m[1],"timer_wakes":int(m[3],16),"tasks":[]} for _,m in roster}
+    if runtime_idle:
+        require("AGENTOS TASK " not in text, "Retired boot timer test executed")
+        roster = cpu_roster("\n".join(lines[:online]).encode("ascii"))
+        require({cpu for _,cpu in roster}==expected, "Local APIC roster differs from QOM identities")
+        by_cpu={cpu:{"role":role,"tasks":[]} for role,cpu in roster}
+    else:
+        roster=records("AGENTOS TASK ",TASK)
+        require(len(roster)==cpus and sum(m[1]=="BSP" for _,m in roster)==1 and
+                {int(m[2],16) for _,m in roster}==expected and
+                all(i<online and int(m[3],16)==3 for i,m in roster),
+                "Actual BSP/AP timer roster differs from QOM APIC identities")
+        by_cpu={int(m[2],16):{"role":m[1],"timer_wakes":int(m[3],16),"tasks":[]} for _,m in roster}
     if external_stress:
         require("AGENTOS FRAME STRESS" not in text and "AGENTOS SCHED " not in text,
                 "Historical stress workload in the ordinary kernel")
@@ -199,29 +206,37 @@ def verify_progress(text,cpus,qmp,*,soak_interval=None,physical_oom_dir=None,sou
             by_cpu[cpu]["tasks"].append({"slot":slot,"preemptions":preemptions,"pages":pages})
         require(seen=={(cpu,slot) for cpu in expected for slot in (0,1)},
                 "Incomplete actual per-CPU scheduler work")
-    idle_at,(hz,)=one("AGENTOS IDLE BEGIN",IDLE_BEGIN)
-    require(hz>0,"Invalid boot idle clock")
-    if boot_contract=="pid1-direct-v3":
-        created_at,_=one("AGENTOS USER START",re.compile(r"AGENTOS USER START PID=("+HEX+r") CR3=("+HEX+r")"))
-        require(frame_at<idle_at<users<created_at<ready,"PID1 created before runtime prerequisites")
-    elif boot_contract=="pid1-start-v2":
-        require(users<idle_at<ready,"Invalid historical boot idle boundary")
-        park_at,_=one("AGENTOS USER PARK",re.compile(r"AGENTOS USER PARK PID=("+HEX+r") CR3=("+HEX+r") STATUS=("+HEX+r")"))
-        require(users<park_at<idle_at,"Missing single PID1 boot handoff")
+    if runtime_idle:
+        require(boot_contract=="pid1-direct-v3" and external_stress,"Runtime idle requires direct PID1 startup")
+        require("AGENTOS IDLE " not in text,"Idle measurement executed during boot")
+        created_at,_=one("AGENTOS USER START",re.compile(r"AGENTOS USER START PID="+HEX+r" CR3="+HEX))
+        require(frame_at<users<created_at<ready,"PID1 created before runtime prerequisites")
+        runtime_log="\r\n".join(lines[ready:done]).encode("ascii")
+        load("verify-stage3-session.py").verify_idle(runtime_log,cpus)
     else:
-        require(users<idle_at<ready,"Invalid historical boot idle boundary")
-        checks=records("AGENTOS PROCESS OK ",re.compile(r"AGENTOS PROCESS OK APIC="+HEX+r" PARENT="+HEX))
-        require(len(checks)==cpus and {int(m[1],16) for _,m in checks}==expected and
-                all(users<i<idle_at for i,_ in checks),"Missing per-CPU process completion")
-    manager=unique("AGENTOS MANAGER SESSION START PID=0000000000000001")
-    idle_seen=set()
-    for i,m in records("AGENTOS IDLE APIC=",IDLE):
-        cpu,wakes,timers,total,active=(int(x,16) for x in m.groups())
-        require(idle_at<i<(users if boot_contract=="pid1-direct-v3" else manager) and cpu in expected and cpu not in idle_seen and
-                wakes>=timers>0 and total>active>0,"Missing or invalid actual CPU idle sample")
-        idle_seen.add(cpu)
-        by_cpu[cpu]["idle"]={"wakes":wakes,"timers":timers,"tsc_total":total,"tsc_active":active}
-    require(idle_seen==expected,"Incomplete per-CPU idle roster")
+        idle_at,(hz,)=one("AGENTOS IDLE BEGIN",IDLE_BEGIN)
+        require(hz>0,"Invalid boot idle clock")
+        if boot_contract=="pid1-direct-v3":
+            created_at,_=one("AGENTOS USER START",re.compile(r"AGENTOS USER START PID=("+HEX+r") CR3=("+HEX+r")"))
+            require(frame_at<idle_at<users<created_at<ready,"PID1 created before runtime prerequisites")
+        elif boot_contract=="pid1-start-v2":
+            require(users<idle_at<ready,"Invalid historical boot idle boundary")
+            park_at,_=one("AGENTOS USER PARK",re.compile(r"AGENTOS USER PARK PID=("+HEX+r") CR3=("+HEX+r") STATUS=("+HEX+r")"))
+            require(users<park_at<idle_at,"Missing single PID1 boot handoff")
+        else:
+            require(users<idle_at<ready,"Invalid historical boot idle boundary")
+            checks=records("AGENTOS PROCESS OK ",re.compile(r"AGENTOS PROCESS OK APIC="+HEX+r" PARENT="+HEX))
+            require(len(checks)==cpus and {int(m[1],16) for _,m in checks}==expected and
+                    all(users<i<idle_at for i,_ in checks),"Missing per-CPU process completion")
+        manager=unique("AGENTOS MANAGER SESSION START PID=0000000000000001")
+        idle_seen=set()
+        for i,m in records("AGENTOS IDLE APIC=",IDLE):
+            cpu,wakes,timers,total,active=(int(x,16) for x in m.groups())
+            require(idle_at<i<(users if boot_contract=="pid1-direct-v3" else manager) and cpu in expected and cpu not in idle_seen and
+                    wakes>=timers>0 and total>active>0,"Missing or invalid actual CPU idle sample")
+            idle_seen.add(cpu)
+            by_cpu[cpu]["idle"]={"wakes":wakes,"timers":timers,"tsc_total":total,"tsc_active":active}
+        require(idle_seen==expected,"Incomplete per-CPU idle roster")
     # Reuse, do not dilute, the original root/orphan lifecycle and CR3 gate.
     processes=load("verify-processes.py")
     orphans=load("verify-orphans.py")

@@ -12,21 +12,16 @@ extern "C" {
     static ap_pm: u8;
     static ap_long: u8;
     static ap_gdt: u8;
-    static after_hlt: u8;
     fn wait_for_irq();
-    fn idle_wait(stamps: *mut u64);
 }
 
 type Error = &'static [u8];
 const PAGE: usize = 4096;
 const TIMER: u32 = 0xe0;
 const MASK: u32 = 1 << 16;
-const WAKEUPS: u32 = 3;
 const AP_INITIALIZED: u32 = 1;
+const AP_RUNTIME_READY: u32 = 2;
 const AP_FAILED: u32 = 3;
-const IDLE_PHASE: u32 = 3;
-const IDLE_FINISHED: u32 = 5;
-const RUNTIME_PHASE: u32 = 4;
 const RESCHEDULE: u32 = 0xe3;
 const EMPTY_CPU: AtomicUsize = AtomicUsize::new(0);
 static gCpus: [AtomicUsize; MAX_CPUS] = [EMPTY_CPU; MAX_CPUS];
@@ -185,9 +180,6 @@ unsafe fn balanceQueues() {
 
 unsafe fn timestamp() -> u64 { crate::tsc::read() }
 
-#[derive(Default)]
-struct IdleSample { wakes: u64, timers: u32, elapsed: u64, active: u64 }
-
 #[derive(Clone, Copy)]
 struct Lapic(crate::local_apic::LocalApic);
 impl Lapic {
@@ -215,32 +207,27 @@ impl Lapic {
         Ok(())
     }
 
-    unsafe fn calibrate(self, clock: &BringupClock) -> Result<(u32, u64), Error> {
+    unsafe fn calibrate(self, clock: &BringupClock) -> Result<u32, Error> {
         // VirtualBox Minimal advertises TSC and undivided APIC kHz. Use the
         // guest clocks' nominal rates rather than assuming a short PM-timer
         // calibration remains representative during virtual-clock catch-up.
         if clock.tsc_hz().is_none() && __cpuid(1).ecx & (1 << 31) != 0 && __cpuid(0x40000000).eax >= 0x40000010 {
             let rates = __cpuid(0x40000010);
             let quantum = (rates.ebx as u64 * 1000 / (16 * 100)) as u32;
-            if rates.eax != 0 && quantum != 0 { return Ok((quantum, rates.eax as u64 * 1000)); }
+            if rates.eax != 0 && quantum != 0 { return Ok(quantum); }
         }
         self.write(0x380, u32::MAX);
-        let tsc_start = timestamp();
         let delayed = clock.delay_ns(100_000_000);
-        let tsc_delta = timestamp().checked_sub(tsc_start);
         let counted = u32::MAX - self.read(0x390);
         // Never leave the calibration timer armed on a failed reference.
         self.write(0x380, 0);
         let elapsed = delayed.map_err(|_| b"timer calibration reference stopped" as Error)?;
         if elapsed < 100_000_000 { return Err(b"timer calibration interval"); }
-        let tsc_delta = tsc_delta.ok_or(b"TSC regression" as Error)?;
         if counted == 0 || counted == u32::MAX { return Err(b"timer calibration"); }
         let per_10ms = u32::try_from(counted as u128 * 10_000_000 / elapsed as u128)
             .map_err(|_| b"LAPIC calibration overflow" as Error)?;
-        let tsc_hz = u64::try_from(tsc_delta as u128 * 1_000_000_000 / elapsed as u128)
-            .map_err(|_| b"TSC calibration overflow" as Error)?;
-        if per_10ms == 0 || tsc_hz == 0 { return Err(b"zero timer interval"); }
-        Ok((per_10ms, clock.tsc_hz().unwrap_or(tsc_hz)))
+        if per_10ms == 0 { return Err(b"zero timer interval"); }
+        Ok(per_10ms)
     }
 
     unsafe fn send_runtime(self, target: u32, command: u32) -> Result<(), Error> {
@@ -289,7 +276,6 @@ struct Cpu {
     slot: CpuSlot,
     legacy_target: LegacyDestination,
     interval: u32,
-    tsc_hz: u64,
     reference: BringupClock,
     legacy_pit_probe: bool,
     local_nmi: NmiInputs,
@@ -304,11 +290,7 @@ struct Cpu {
     fRunnable: AtomicUsize,
     fHasSlot: AtomicBool,
     runtime_idle_irqs: AtomicUsize,
-    interrupts: AtomicU32,
-    hlt_wakes: AtomicU32,
     complete: AtomicU32,
-    phase: AtomicU32,
-    idle: UnsafeCell<IdleSample>,
     descriptors: Option<Descriptors>,
     queue: UnsafeCell<Queue>,
     terminal: UnsafeCell<*mut crate::tty::Terminal>,
@@ -344,7 +326,7 @@ impl Cpu {
         }
         if aTarget.expected_id != self.expected_id { gRemoteWakeups.fetch_add(1, Ordering::Relaxed); }
     }
-    unsafe fn create(frames: &mut Frames<'_>, apic: Lapic, roster: &CpuRoster, id: u32, interval: u32, tsc_hz: u64,
+    unsafe fn create(frames: &mut Frames<'_>, apic: Lapic, roster: &CpuRoster, id: u32, interval: u32,
                      reference: BringupClock, legacy_pit_probe: bool, local_nmi:NmiInputs,
                      descriptors: Option<Descriptors>, shared_frames: &'static SharedFrames,
                      programs: &'static Programs,
@@ -354,7 +336,7 @@ impl Cpu {
         let addr = crate::ram_map::ramAddress(frames.alloc().ok_or(b"CPU allocation" as Error)?.into_address());
         let cpu = addr as *mut Self;
         cpu.write(Self { self_address: addr, syscall_user_rsp: UnsafeCell::new(0), syscall_stack: UnsafeCell::new(0),
-                         rsp0, programs, apic, expected_id: id, slot, legacy_target, interval, tsc_hz, reference, legacy_pit_probe, local_nmi,
+                         rsp0, programs, apic, expected_id: id, slot, legacy_target, interval, reference, legacy_pit_probe, local_nmi,
                          tsc: crate::tsc::Peer::new(),
                          tsc_watchdog: UnsafeCell::new(crate::tsc_watchdog::Watchdog::new()),
                          timer_policy: UnsafeCell::new(crate::timer::Timer::new(interval,
@@ -363,9 +345,8 @@ impl Cpu {
                          fQueueLocked: AtomicBool::new(false), fRuntimeReady: AtomicBool::new(false),
                          fWakePending: AtomicBool::new(false), fRunnable: AtomicUsize::new(0),
                          fHasSlot: AtomicBool::new(true), runtime_idle_irqs: AtomicUsize::new(0),
-                         interrupts: AtomicU32::new(0), hlt_wakes: AtomicU32::new(0),
-                         complete: AtomicU32::new(0), phase: AtomicU32::new(0), terminal: UnsafeCell::new(ptr::null_mut()),
-                         idle: UnsafeCell::new(IdleSample::default()), descriptors, shared_frames, queue: UnsafeCell::new(Queue::new()) });
+                         complete: AtomicU32::new(0), terminal: UnsafeCell::new(ptr::null_mut()),
+                         descriptors, shared_frames, queue: UnsafeCell::new(Queue::new()) });
         Ok(&*cpu)
     }
 
@@ -373,7 +354,7 @@ impl Cpu {
     /// ACPI calibration reference has become unresponsive. A reference
     /// that actually measured inconsistent rates must not be bypassed.
     unsafe fn qualify_tsc(&self, phase: &str) -> Option<crate::tsc::QualifiedRate> {
-        let mut maintain = || { let _ = crate::system_clock::millis(); };
+        let mut maintain = || crate::system_clock::maintain_during_bringup();
         let mandatory=self.reference.tsc_hz().is_some();
         if let BringupClock::Physical(reference)=self.reference {
             match crate::tsc::qualify_reference(reference, &mut maintain) {
@@ -452,36 +433,17 @@ impl Cpu {
         Ok(())
     }
 
-    unsafe fn run_task(&self) -> Result<(), Error> {
+    unsafe fn record_local_apic(&self) -> Result<(), Error> {
         let id = self.apic.id();
-        let mut mode=Diagnostic::new(b"AGENTOS LAPIC");
-        mode.field(b" APIC=",u64::from(id));
-        mode.field(b" BASE=",self.apic.0.base());
-        mode.publish(self);
-        self.apic.write(0x320, TIMER);    // one-shot, unmasked
-        for wakeup in 1..=WAKEUPS {
-            self.apic.write(0x380, self.interval);
-            // IF is clear on both sides. STI's interrupt shadow covers HLT.
-            loop {
-                wait_for_irq();
-                let seen = self.interrupts.load(Ordering::Acquire);
-                if seen == wakeup { break; }
-                if seen > wakeup { return Err(b"duplicate timer interrupt"); }
-            }
-        }
-        // A masked, expired one-shot still has a programmed initial
-        // count. End its ownership explicitly before another timer user
-        // changes the divider or unmasks the LVT.
-        self.apic.write(0x320, MASK | TIMER);
-        self.apic.write(0x380, 0);
-        let wakes = self.hlt_wakes.load(Ordering::Acquire);
-        if wakes != WAKEUPS { return Err(b"timer did not interrupt HLT"); }
-        serial(b"AGENTOS TASK ");
-        if self.descriptors.is_some() { serial(b"AP"); } else { serial(b"BSP"); }
-        serial(b" APIC="); hex(id as u64);
-        serial(b" TIMER-WAKES="); hex(wakes as u64);
-        serial(b"\r\n");
         if id != self.expected_id { return Err(b"wrong executing APIC ID"); }
+        let mut mode = Diagnostic::new(b"AGENTOS LAPIC");
+        mode.field(b" APIC=", u64::from(id));
+        mode.field(b" BASE=", self.apic.0.base());
+        mode.publish(self);
+        Ok(())
+    }
+
+    unsafe fn exercise_pci_irq(&self) -> Result<(), Error> {
         crate::pci_irq::exercise(self.legacy_target,self.local_reference().ok_or(b"unqualified local TSC" as Error)?)
     }
 
@@ -492,10 +454,12 @@ impl Cpu {
         }
         self.apic.write(0x320, MASK | TIMER);
         self.apic.write(0x380, 0);
+        // Enable the local watchdog policy before choosing the first deadline.
         self.fRuntimeReady.store(true, Ordering::Release);
         let now = self.runtime_clock();
         (*self.timer_policy.get()).reset(now);
         self.arm_timer(false, None, now.unwrap_or(0));
+        self.complete.store(AP_RUNTIME_READY, Ordering::Release);
         // The first IRQ records this kernel caller context before selecting
         // incoming work. Idle queues need only a real maintenance deadline.
         loop { wait_for_irq(); }
@@ -665,54 +629,7 @@ impl Cpu {
         self.output(&digits);
     }
 
-    unsafe fn measure_idle(&self) -> Result<(), Error> {
-        // Disarm the previous countdown while the LVT is masked. Changing
-        // the divider must not restart a previously expired timer.
-        self.apic.write(0x320, MASK | TIMER);
-        self.apic.write(0x380, 0);
-        let baseline = self.interrupts.load(Ordering::Acquire);
-        // 30 s at divide-by-128, using the 10 ms calibration at divide-by-16.
-        let count = self.interval.checked_mul(375).ok_or(b"idle interval overflow" as Error)?;
-        self.apic.write(0x3e0, 0xa);
-        self.apic.write(0x320, TIMER);
-        let start = timestamp();
-        // Bound even long idle intervals by the real short-counter service
-        // requirement on the BSP. Wide sources preserve the original long arm.
-        let max_count = if self.descriptors.is_none() {
-            crate::system_clock::maintenance_ms().map(|ms|
-                (self.interval as u64 * ms / 80).clamp(1, count as u64) as u32)
-                .unwrap_or(count)
-        } else { count };
-        self.apic.write(0x380, max_count);
-        let mut waiting = 0;
-        let mut wakes = 0;
-        let mut timers = 0;
-        let target = 30 * self.tsc_hz;
-        let elapsed = loop {
-            let mut stamps = [0u64; 2];
-            idle_wait(stamps.as_mut_ptr());
-            if stamps[0] < start || stamps[1] <= stamps[0] { return Err(b"idle IRQ timestamp"); }
-            waiting += stamps[1] - stamps[0];
-            wakes += 1;
-            let seen = self.interrupts.load(Ordering::Acquire).wrapping_sub(baseline);
-            if seen == timers { continue; } // a non-timer interrupt woke HLT
-            if seen != timers + 1 { return Err(b"invalid idle timer: interrupt count"); }
-            if self.apic.read(0x390) != 0 { return Err(b"invalid idle timer: current count"); }
-            timers = seen;
-            let elapsed = timestamp() - start;
-            if elapsed >= target - target / 100 { break elapsed; }
-            // A virtual APIC may advance faster than TSC while catching up.
-            // Charge every early expiration and wait for the remaining time.
-            let remaining_ms = (target - elapsed) * 1000 / self.tsc_hz;
-            self.apic.write(0x380, (count as u64 * remaining_ms / 30_000).clamp(1, max_count as u64) as u32);
-        };
-        if waiting >= elapsed { return Err(b"invalid idle accounting"); }
-        self.apic.write(0x320, MASK | TIMER);
-        self.apic.write(0x380, 0);
-        self.apic.write(0x3e0, 3);
-        self.idle.get().write(IdleSample { wakes, timers, elapsed, active: elapsed - waiting });
-        Ok(())
-    }
+
 }
 
 unsafe fn current_cpu() -> &'static Cpu {
@@ -796,8 +713,6 @@ unsafe extern "C" fn timer_interrupt(context: *mut Context) -> usize {
     if cpu.apic.read(0x170)&1!=0 {
         serial(b"SMP FAILED: timer EOI incomplete\r\n"); halt();
     }
-    if (*context).rip == ptr::addr_of!(after_hlt) as usize { cpu.hlt_wakes.fetch_add(1, Ordering::Release); }
-    cpu.interrupts.fetch_add(1, Ordering::Release);
     let (pScheduled, pIdle) = {
         let pQueue = cpu.lockQueue(); (pQueue.active, pQueue.all_blocked())
     };
@@ -1192,7 +1107,8 @@ unsafe extern "C" fn ap_main(cpu: &'static Cpu) -> ! {
             }
             cpu.tsc.publish_rate(Some(rate));
         }
-        cpu.run_task()
+        cpu.record_local_apic()?;
+        cpu.exercise_pci_irq()
     }) {
         Ok(()) => {
             cpu.complete.store(AP_INITIALIZED, Ordering::Release);
@@ -1208,19 +1124,7 @@ unsafe extern "C" fn ap_main(cpu: &'static Cpu) -> ! {
                 cpu.tsc.respond(|| crate::tsc::read());
                 spin_loop();
             }
-            // The AP retains exclusive ownership of its initially empty queue.
-            while cpu.phase.load(Ordering::Acquire) < IDLE_PHASE { spin_loop(); }
-            match cpu.measure_idle() {
-                Ok(()) => {
-                    cpu.complete.store(IDLE_FINISHED, Ordering::Release);
-                    while cpu.phase.load(Ordering::Acquire) < RUNTIME_PHASE { spin_loop(); }
-                    cpu.runtimeWorker();
-                },
-                Err(reason) => {
-                    serial(b"SMP FAILED: "); serial(reason); serial(b"\r\n");
-                    cpu.complete.store(AP_FAILED, Ordering::Release);
-                }
-            }
+            cpu.runtimeWorker();
         }
         Err(reason) => {
             serial(b"SMP FAILED: "); serial(reason); serial(b"\r\n");
@@ -1260,7 +1164,7 @@ unsafe fn start_ap(cpu: &Cpu, root: usize, base: usize, stack: usize, clock: &Br
     clock.delay_ns(200_000).map_err(|_| b"AP SIPI delay reference stopped" as Error)?;
     cpu.apic.send(cpu.expected_id, sipi, clock)?;
     clock.wait_until(2_000_000_000, || {
-        let _ = crate::system_clock::millis();
+        crate::system_clock::maintain_during_bringup();
         cpu.complete.load(Ordering::Acquire) != 0
     })
         .map_err(|error| match error {
@@ -1314,7 +1218,7 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
         (BringupClock::LocalTsc { hz:rate.hz() },Some(rate))
     };
     log.event(1, clock.name());
-    let (interval, tsc_hz) = apic.calibrate(&clock)?;
+    let interval = apic.calibrate(&clock)?;
     log.event(2, b"APIC TIMER READY");
     let storage = crate::ram_map::ramAddress(frames.alloc().ok_or(b"shared allocator storage" as Error)?.into_address()) as *mut SmpStorage;
     let programs = crate::ram_map::ramAddress(frames.alloc().ok_or(b"program storage" as Error)?.into_address()) as *mut Programs;
@@ -1324,11 +1228,12 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     let storage = &*storage;
     let shared_frames = &storage.frames;
     let boot_nmi=platform.local_nmi(bsp).ok_or(b"BSP NMI identity" as Error)?;
-    let boot_cpu = shared_frames.with(|f| Cpu::create(f, apic, roster, bsp, interval, tsc_hz, clock, platform.legacy_pit_probe, boot_nmi, None, shared_frames, programs, bsp_rsp0))?;
+    let boot_cpu = shared_frames.with(|f| Cpu::create(f, apic, roster, bsp, interval, clock, platform.legacy_pit_probe, boot_nmi, None, shared_frames, programs, bsp_rsp0))?;
     gCpus[bsp_slot.index()].store(boot_cpu.self_address, Ordering::Release);
     if let Some(rate)=boot_rate { boot_cpu.tsc.publish_rate(Some(rate)); }
     boot_cpu.initialize_local_cpu()?;
-    boot_cpu.run_task()?;
+    boot_cpu.record_local_apic()?;
+    boot_cpu.exercise_pci_irq()?;
     let bsp_proof = if let Some(rate)=boot_rate { Some(rate) } else {
         let rate=boot_cpu.qualify_tsc("bsp-optional");
         boot_cpu.tsc.publish_rate(rate);
@@ -1348,14 +1253,14 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
             let descriptors = Descriptors::new(f).ok_or(b"AP descriptors" as Error)?;
             let rsp0 = descriptors.rsp0_slot();
             let local_nmi=platform.local_nmi(id).ok_or(b"AP NMI identity" as Error)?;
-            Cpu::create(f, apic, roster, id, interval, tsc_hz, clock, platform.legacy_pit_probe, local_nmi, Some(descriptors), shared_frames, programs, rsp0)
+            Cpu::create(f, apic, roster, id, interval, clock, platform.legacy_pit_probe, local_nmi, Some(descriptors), shared_frames, programs, rsp0)
         })?;
         let stack = shared_frames.with(crate::stack::KernelStack::allocate)
             .ok_or(b"AP stack" as Error)?.into_top();
         gCpus[cpu.slot.index()].store(cpu.self_address, Ordering::Release);
         start_ap(cpu, root, base, stack, &clock)?;
         if let Some(hz) = bsp_rate {
-            let alignment=clock.synchronize(&cpu.tsc,hz,||{ let _=crate::system_clock::millis(); });
+            let alignment=clock.synchronize(&cpu.tsc,hz,|| crate::system_clock::maintain_during_bringup());
             if !physical_ready && alignment.is_none() { return Err(b"AP TSC alignment failed"); }
         }
         log.event(1, crate::tsc::Diagnostic::new(id, &cpu.tsc).bytes());
@@ -1389,24 +1294,6 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
     // before releasing the scheduler and user tasks.
     shared_frames.with(initialize_timed_devices)?;
     if crate::system_clock::millis().is_none() { return Err(b"system clock unavailable before scheduler"); }
-    // Release initialized APs after the clock and timed devices are ready.
-    // Every CPU enters runtime with its own queue; no boot stress ownership transfer.
-    gStartupReady.store(true, Ordering::Release);
-    serial(b"AGENTOS IDLE BEGIN TSC-HZ="); hex(tsc_hz); serial(b"\r\n");
-    for cpu in cpus.iter().flatten() { cpu.phase.store(IDLE_PHASE, Ordering::Release); }
-    boot_cpu.measure_idle()?;
-    for cpu in cpus.iter().flatten() {
-        if cpu.expected_id != bsp {
-            while cpu.complete.load(Ordering::Acquire) == AP_INITIALIZED { let _ = crate::system_clock::millis(); spin_loop(); }
-            if cpu.complete.load(Ordering::Acquire) != IDLE_FINISHED { return Err(b"AP idle sample"); }
-        }
-        let sample = &*cpu.idle.get();
-        serial(b"AGENTOS IDLE APIC="); hex(cpu.expected_id as u64);
-        serial(b" WAKES="); hex(sample.wakes);
-        serial(b" TIMERS="); hex(sample.timers as u64);
-        serial(b" TSC-TOTAL="); hex(sample.elapsed);
-        serial(b" TSC-ACTIVE="); hex(sample.active); serial(b"\r\n");
-    }
     // An invariant TSC cannot be a system-wide candidate unless every
     // enabled CPU has a qualified rate and bounded alignment. Monitor
     // continuously from ordinary runtime startup, including idle CPUs.
@@ -1415,24 +1302,25 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
             if crate::tsc_watchdog::MONITOR.start(bsp, hz,
                 cpus.iter().flatten().map(|cpu| cpu.expected_id)) {
                 log.event(1, b"TSC runtime watchdog enabled");
-                if crate::system_clock::attach_witness(clock_witness, reject_clock_witness) {
-                    log.event(1, b"TSC witness registered for independent clock comparison");
-                }
             }
         }
     }
-    for pCpu in cpus.iter().flatten().filter(|pCpu| pCpu.expected_id != bsp) {
-        pCpu.phase.store(RUNTIME_PHASE, Ordering::Release);
-    }
+    // Release APs only once their clock, devices and timer policy are ready.
+    // The BSP waits for runtime acknowledgement against the bring-up clock.
+    gStartupReady.store(true, Ordering::Release);
     clock.wait_until(2_000_000_000, || {
-        let _=crate::system_clock::millis();
+        crate::system_clock::maintain_during_bringup();
         cpus.iter().flatten().filter(|cpu| cpu.expected_id != bsp)
-            .all(|cpu| cpu.fRuntimeReady.load(Ordering::Acquire))
+            .all(|cpu| cpu.complete.load(Ordering::Acquire) == AP_RUNTIME_READY)
     })
         .map_err(|error| match error {
             WaitError::Timeout => b"runtime CPU startup timeout" as Error,
             WaitError::Unresponsive => b"runtime CPU startup reference clock stopped" as Error,
         })?;
+    if crate::tsc_watchdog::MONITOR.active() &&
+        crate::system_clock::attach_witness(clock_witness, reject_clock_witness) {
+        log.event(1, b"TSC witness registered for independent clock comparison");
+    }
     if crate::system_clock::millis().is_none() {
         return Err(b"system clock unavailable at runtime publication");
     }

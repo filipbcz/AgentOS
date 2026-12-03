@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from lapic_roster import cpu_roster
 import re
 import socket
 import struct
@@ -68,8 +69,7 @@ def exchange(link, records_path):
 def verify_kernel(data, cpus, *, physical_oom_dir, source_commit):
     text = data.decode("ascii",errors="replace")
     smoke.boot_log.verify(data,"info","both",physical_oom_dir=physical_oom_dir,source_commit=source_commit)
-    apics = re.findall(r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) "
-                       r"TIMER-WAKES=0000000000000003\r?$",text)
+    apics = [f"{cpu:016x}" for _, cpu in cpu_roster(text.encode("ascii", errors="replace"))]
     require(len(apics)==cpus and len(set(apics))==cpus,"Missing real per-CPU timer evidence")
     smoke.processes.verify(text,[int(x,16) for x in apics],ipc_staged=True,pid1_direct_v3=True)
     smoke.supervisor.verify_absent(text)

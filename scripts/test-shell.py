@@ -188,7 +188,7 @@ class ShellTests(unittest.TestCase):
                       b"TIMERS=0000000000000005 IDLE=0000000000000005\r\n", pOutput)
 
     def test_idle_never_reports_success_on_invalid_measurements(self):
-        for pMode in ("idle-stats-error", "idle-version-error", "idle-overflow",
+        for pMode in ("idle-clock-error", "idle-settle-error", "idle-stats-error", "idle-version-error", "idle-overflow",
                       "idle-counter-error", "idle-wait-error", "idle-early-wake"):
             with self.subTest(mode=pMode):
                 pOutput, _ = self.runShell(b"idle\necho recovered\nexit\n", aMode=pMode)

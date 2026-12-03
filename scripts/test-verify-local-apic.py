@@ -19,6 +19,17 @@ def transcript():
     return out+lapic.FINISH
 
 class LocalApicTests(unittest.TestCase):
+    def test_requires_runtime_timer_on_every_cpu(self):
+        boot = b"".join(line for line in transcript().splitlines(keepends=True)
+                        if not line.startswith(b"AGENTOS TASK "))
+        self.assertEqual([row["timers"] for row in lapic.verify(boot,[7,19],session=True,
+                                                               runtime_timers=True)], [6,3])
+        for bad in (transcript(),
+                    boot.replace(b"TIMERS=0000000000000003",b"TIMERS=0000000000000000"),
+                    boot.replace(b"APIC=0000000000000013 BASE=",b"APIC=0000000000000007 BASE=")):
+            with self.assertRaises(ValueError):
+                lapic.verify(bad,[7,19],session=True,runtime_timers=True)
+
     def test_actual_mode_and_both_directions(self):
         r=lapic.verify(transcript(),[7,19],session=True,extended=True)
         self.assertEqual([x["remote_received_lower_bound"] for x in r],[3,7])

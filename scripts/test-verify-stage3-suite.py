@@ -58,12 +58,41 @@ class SuiteTests(unittest.TestCase):
     def save(self):
         self.summary_file.write_text(json.dumps(self.summary), encoding="utf-8")
 
-    def verify(self):
+    def verify(self, *, historical=True):
         with mock.patch.object(suite.receipt, "verify_build",
                                return_value={"artifacts": {"agentos.efi": IMAGE}}), \
              mock.patch.object(suite.receipt, "verify_run",
                                side_effect=lambda root, directory: self.observed[directory.name]):
-            return suite.verify(self.root, self.summary_file)
+            return suite.verify(self.root, self.summary_file, historical=historical)
+
+    def test_current_schema_requires_a_matching_runtime_receipt(self):
+        pairs = []
+        for index, entry in enumerate(self.summary["runs"]):
+            ordinary = self.observed[entry["vm"]]
+            if ordinary["case"] != "signed":
+                pairs.append({"negative": entry})
+                continue
+            vm = f"AgentOS-signed-{index+100:010x}"
+            directory = self.runs / vm
+            directory.mkdir()
+            receipt_file = directory / "acceptance.json"
+            receipt_file.write_text("staged fixture", encoding="utf-8")
+            ordinary["stage3_runtime"] = "control"
+            self.observed[vm] = {**ordinary, "stage3_runtime":"staged"}
+            pairs.append({"control": entry, "staged":
+                          {"vm":vm,"sha256":suite.receipt.sha256(receipt_file)}})
+        self.summary.update(schema=2,runs=pairs)
+        self.save()
+        self.assertEqual(self.verify(historical=False),13)
+        signed = next(pair for pair in pairs if "staged" in pair)
+        runtime = self.observed[signed["staged"]["vm"]]
+        runtime["cpus"] = 3-runtime["cpus"]
+        with self.assertRaisesRegex(suite.receipt.EvidenceError,"Runtime proof"):
+            self.verify(historical=False)
+        del signed["staged"]
+        self.save()
+        with self.assertRaisesRegex(suite.receipt.EvidenceError,"related distribution and staged"):
+            self.verify(historical=False)
 
     def rejects(self):
         with self.assertRaises((suite.receipt.EvidenceError, OSError)):
@@ -78,7 +107,7 @@ class SuiteTests(unittest.TestCase):
         with mock.patch.object(suite.receipt, "verify_build",
                                return_value={"profile": "nvme-block", "artifacts": {"agentos.efi": IMAGE}}):
             with self.assertRaises(suite.receipt.EvidenceError):
-                suite.verify(self.root, self.summary_file)
+                suite.verify(self.root, self.summary_file, historical=True)
 
     def test_missing_run_or_duplicate_run_fails(self):
         original = self.summary["runs"].pop()
@@ -122,7 +151,7 @@ class SuiteTests(unittest.TestCase):
                                    (_ for _ in ()).throw(suite.receipt.EvidenceError("failed VM"))
                                    if directory.name == vm else self.observed[directory.name]):
             with self.assertRaises(suite.receipt.EvidenceError):
-                suite.verify(self.root, self.summary_file)
+                suite.verify(self.root, self.summary_file, historical=True)
 
     def test_wrong_source_or_signed_efi_fails(self):
         for key, value in (("source_commit", "f" * 40),

@@ -65,7 +65,13 @@ static int measureIdle(void) {
         unsigned long fVersion, fMonotonicMs, fTimerIrqs, fIdleTimerIrqs;
     } pBefore, pAfter;
     _Static_assert(sizeof(struct timerSample)==32,"native timer statistics v2");
-    long pResult=os_call(SYS_TIMER_STATS,(long)&pBefore,sizeof(pBefore),0);
+    // Let the console render the input before sampling the idle interval.
+    // The following five seconds still include all scheduler activity.
+    const long pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
+    if (pNow<0 || pNow>0x7fffffffffffffffL-1000) return writeError("idle: invalid clock",-5);
+    long pResult=os_call(SYS_SLEEP_UNTIL,pNow+1000,0,0);
+    if (pResult!=0) return writeError("idle: wait failed",pResult);
+    pResult=os_call(SYS_TIMER_STATS,(long)&pBefore,sizeof(pBefore),0);
     if (pResult<0) return writeError("idle: statistics failed",pResult);
     if (pBefore.fVersion!=2 || pBefore.fMonotonicMs>0x7fffffffffffffffUL-5000)
         return writeError("idle: invalid clock",-5);

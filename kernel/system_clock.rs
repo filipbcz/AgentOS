@@ -1124,6 +1124,13 @@ pub(crate) fn enable_hpet_recovery(restart: fn(ReferenceClock) -> bool) {
 
 pub fn millis() -> Option<u64> { snapshot().map(|s| s.millis) }
 
+/// Service short hardware counters without waiting behind a CPU whose
+/// startup the caller is timing. Used with local IRQs masked, before the
+/// runtime witness and HPET recovery hooks have been attached.
+pub(crate) unsafe fn maintain_during_bringup() {
+    CLOCK.try_maintain();
+}
+
 /// The physical reference for the watchdog is deliberately absent
 /// during TSC holdover. Consumers still receive the shared ABI time,
 /// but must never use that time as independent TSC rate evidence.
@@ -1139,6 +1146,13 @@ pub(crate) fn snapshot() -> Option<ClockSnapshot> {
 }
 
 impl SharedClock {
+    fn try_maintain(&self) {
+        if self.gate.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            let _ = self.snapshot_locked(unsafe { &mut *self.clocks.get() });
+            self.gate.store(false, Ordering::Release);
+        }
+    }
+
     fn snapshot_locked(&self,state:&mut ClockState)->Option<ClockSnapshot> {
         if state.fallback.local.is_some() {
             let fallback=&mut state.fallback;

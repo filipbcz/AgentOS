@@ -36,7 +36,7 @@ PHYSICAL_OOM_ARTIFACTS = frozenset({"physical-oom.log", "physical-oom.json"})
 
 ARTIFACTS = frozenset({
     "esp.raw", "esp.vdi", "changed.efi", "serial-com1.log", "com1-input.bin",
-    "display.png", "shell-before.png", "shell-keyboard.png", "idle.csv", "failure.png", "vbox-pci.txt",
+    "display.png", "shell-before.png", "shell-keyboard.png", "idle.csv", "idle-before.txt", "idle-after.txt", "failure.png", "vbox-pci.txt",
     "dma.raw", "dma.vdi", "vbox-ahci.log"
 }) | BLOCK_ARTIFACTS | NVME_ARTIFACTS | PHYSICAL_OOM_ARTIFACTS
 BUILD_ARTIFACTS = frozenset({
@@ -172,9 +172,16 @@ def verify_run(root, run_dir, require_pass=True, *, legacy_traces=False, histori
         require(case == "signed" and data.get("pci_chipset") in ("piix3", "ich9"),
                 "Missing or invalid VirtualBox PCI profile")
         expected.add("vbox-pci.txt")
+    runtime = data.get("stage3_runtime")
+    require("stage3_runtime" not in data or (case == "signed" and runtime in ("control","staged") and
+            image.get("profile","default") == "default" and not historical and
+            not any(data.get(field) for field in ("ahci_block","nvme_block","ahci_dma","pci_chipset"))),
+            "Invalid separate stage-3 runtime profile")
+    if runtime:
+        expected.update(("idle.csv","idle-before.txt","idle-after.txt"))
     if case != "signed":
         expected.add("changed.efi")
-    elif shell:
+    elif shell or runtime:
         expected.add("shell-before.png")
         # Keyboard profiles also run the full UART service/idle sequence,
         # then inject editing and exit through the independent PS/2 path.
@@ -191,8 +198,9 @@ def verify_run(root, run_dir, require_pass=True, *, legacy_traces=False, histori
             raise EvidenceError(f"Missing VM artifact {name}: {error}") from error
         require(measured == digest, f"VM artifact altered: {name}")
     if case == "signed":
-        require(data.get("boot_image_sha256") == image["artifacts"]["agentos.efi"],
-                "VM boot image is not the signed build artifact")
+        expected_image = (sha256(root / "build/vbox-stage3/test.efi") if runtime=="staged"
+                          else image["artifacts"]["agentos.efi"])
+        require(data.get("boot_image_sha256")==expected_image,"VM boot image is not the correct signed artifact")
         log = (run_dir / "serial-com1.log").read_bytes()
         if not historical:
             import physical_oom_evidence as physical_oom
@@ -231,6 +239,19 @@ def verify_run(root, run_dir, require_pass=True, *, legacy_traces=False, histori
                 raise EvidenceError(f"Invalid PCI inventory: {error}") from error
         require(b"AGENTOS KERNEL OK STAGE 1\r\n" in log,
                 "Signed VM receipt lacks final kernel boot marker")
+        if runtime:
+            from vbox_stage3_session import replay
+            from lapic_roster import cpu_roster
+            from verify_stage3_vbox_boot import verify_boot
+            verify_boot(root, run_dir, data, log)
+            cpu_roster(log)
+            require(not any(marker in log for marker in (b"AGENTOS SCHED ", b"AGENTOS FRAME STRESS ",
+                                                         b"AGENTOS IDLE BEGIN")),
+                    "Retired boot test in runtime evidence")
+            require(runtime == "staged" or b"VBOX PREEMPT " not in log,
+                    "Separate scheduling client appeared in the distribution")
+            replay(log,(run_dir / "com1-input.bin").read_bytes(),cpus,keyboard,runtime=="staged")
+            return data
         has_demand = b"AGENTOS DEMAND" in log
         has_migration = b"AGENTOS MIGRATION" in log
         if not legacy_traces:

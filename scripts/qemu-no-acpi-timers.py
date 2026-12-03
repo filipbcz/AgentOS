@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from lapic_roster import cpu_roster
 import re
 import shutil
 import struct
@@ -588,9 +589,9 @@ def scenario(args):
                 expected=("ACPI PM24","ACPI PM32") if args.profile=="chain" else ("TSC (qualified invariant clocksource)",)
                 require(len(clocks)==1 and clocks[0] in expected,
                         "No unique expected actual clock selection")
-                apics=[int(x,16) for x in re.findall(
-                    r"(?m)^AGENTOS TASK (?:BSP|AP) APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003\r?$",text)]
-                require(len(apics)==len(set(apics))==args.cpus,"Missing actual per-CPU timer wakes")
+                roster=cpu_roster(text.encode("ascii", errors="replace"))
+                apics=[cpu for _,cpu in roster]
+                require(len(apics)==args.cpus,"Missing actual local APIC roster")
                 if args.profile!="chain":
                     # Ordinary diagnostics of the actual boot-qualified
                     # fleet, not fabricated test-only CPU capabilities.
@@ -599,7 +600,7 @@ def scenario(args):
                         r"(?m)^\[INFO\] TSC APIC=(\d+) HZ=(\d+) OFFSET=(-?\d+) ERROR-TICKS=(\d+)\r?$",text):
                         qualified[int(cpu)]=(int(hz),int(offset),int(error))
                     require(set(qualified)==set(apics),"Incomplete qualified TSC diagnostic roster")
-                    bsp=int(re.search(r"(?m)^AGENTOS TASK BSP APIC=([0-9a-f]{16}) ",text)[1],16)
+                    bsp=next(cpu for role,cpu in roster if role=="BSP")
                     rate=qualified[bsp][0]
                     require(rate>0 and qualified[bsp][1:]==(0,0),"Invalid BSP TSC qualification")
                     require(all(hz>0 and abs(hz-rate)*1000<=min(hz,rate) and
@@ -683,7 +684,7 @@ def scenario(args):
                     lines=data.decode("ascii",errors="replace").splitlines()
                     receipt["clock_diagnostics"]=[line for line in lines if
                         any(key in line for key in ("SYSTEM CLOCK:","BRINGUP CLOCK:",
-                            "TSC-HZ=","TSC APIC=","TSC CPU","PIT TSC APIC=","AGENTOS TASK ","SMP FAILED"))][:80]
+                            "TSC-HZ=","TSC APIC=","TSC CPU","PIT TSC APIC=","AGENTOS LAPIC ","SMP FAILED"))][:80]
                     receipt["fallback_selected"]=("[INFO] SYSTEM CLOCK: TSC (qualified invariant clocksource)" in lines)
                     receipt["shell_ready"]=b"AGENTOS SHELL READY\r\nagentos> " in data
                     print("Actual clock/CPU diagnostics:",json.dumps(receipt["clock_diagnostics"]),flush=True)

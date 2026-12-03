@@ -3,8 +3,16 @@
 /* Real native processes exercise the ordinary balancing policy. There is no
  * test affinity, forced-move syscall, fixed PID or shared userspace address
  * space. Every protocol wait and CPU-work phase has a finite HPET deadline. */
+#ifndef MIGRATION_SLEEP_MS
+#define MIGRATION_SLEEP_MS 5000
+#define MIGRATION_TIMEOUT_MS 15000
+#endif
+#ifndef MIGRATION_DEADLINE_SPACING_MS
+#define MIGRATION_DEADLINE_SPACING_MS 0
+#define MIGRATION_ARM_LEAD_MS 0
+#endif
 enum { pWorkers = 4, pRounds = 6, pPage = 4096, pWorkMs = 150,
-       pSleepMs = 5000, pSleepWindowMs = 250, pTimeoutMs = 15000, pArmWorkMs = 50, pKillMs = 5000 };
+       pSleepMs = MIGRATION_SLEEP_MS, pSleepWindowMs = 250, pTimeoutMs = MIGRATION_TIMEOUT_MS, pArmWorkMs = 50, pKillMs = 5000 };
 enum { pReady = 1, pWork = 2, pRead = 3, pFinish = 4, pExit = 5, pArm = 6 };
 static volatile unsigned char gMigrationMemory[8 * pPage] __attribute__((aligned(4096)));
 static int gChannels[pWorkers][2], gPipe[2];
@@ -212,8 +220,14 @@ static int workUntil(struct Progress *aProgress, unsigned long aLimit) {
 
 static int sleepToDeadline(struct Progress *aProgress) {
     long pWindow = (long)aProgress->fUntil - pSleepWindowMs;
-    if (os_call(SYS_SLEEP_UNTIL, pWindow, 0, 0) != 0) return 0;
+    if (os_call(SYS_SLEEP_UNTIL, pWindow-MIGRATION_ARM_LEAD_MS, 0, 0) != 0) return 0;
     long pEntry = now();
+    // Let siblings finish serial output before this process approaches
+    // the same narrow entry window used by the independent verifier.
+    while (MIGRATION_ARM_LEAD_MS && pEntry >= 0 && pEntry < pWindow) {
+        if (os_call(SYS_YIELD,0,0,0) != 0) return 0;
+        pEntry = now();
+    }
     if (pEntry < pWindow || (unsigned long)pEntry >= aProgress->fUntil ||
         os_call(SYS_SLEEP_UNTIL, aProgress->fUntil, 0, 0) != 0) return 0;
     long pWake = now();
@@ -278,7 +292,7 @@ static void worker(unsigned aSlot) {
     if (pNow < 0 || pNow > 0x7fffffffffffffffL - pTimeoutMs ||
         !scheduleStats(&pStats) || pStats.fParent != (unsigned long)gRoot) childExit(153);
     struct Progress pProgress = {aSlot, pStats.fPid, pStats.fCpu, pStats.fMoves,
-                                1, pNow, pNow + pSleepMs, 0};
+                                1, pNow, pNow + pSleepMs + aSlot*MIGRATION_DEADLINE_SPACING_MS, 0};
     long pTimeout = pNow + pTimeoutMs;
     if (!event("START", &pProgress, 0, 0) || !sendReport(pReady, &pProgress, 0)) childExit(154);
     unsigned pLastRound = 0;

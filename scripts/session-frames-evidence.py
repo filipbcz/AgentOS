@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from lapic_roster import cpu_roster
 import re
 import struct
 import subprocess
@@ -514,9 +515,7 @@ def read_proof(destination, config, roster, cpu_ids, bsp):
 
 
 def session_bsp(log):
-    values=re.findall(rb"(?m)^AGENTOS TASK BSP APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003\r?$",log)
-    require(len(values)==1,"Missing unique actual BSP")
-    return int(values[0],16)
+    return next(cpu for role,cpu in cpu_roster(log, allow_legacy=True) if role=="BSP")
 
 
 def replay(root, destination, commit, signed_sha, cpus, accel, signed_image, unsigned_image, *, ram=256*1024*1024):

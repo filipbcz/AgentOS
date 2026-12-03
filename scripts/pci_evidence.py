@@ -1,5 +1,6 @@
 """Compare the guest's PCI discovery with independent VirtualBox config-space dumps."""
 import re
+from lapic_roster import cpu_roster
 
 
 def require(condition, reason):
@@ -89,12 +90,11 @@ def verify_device_irqs(log, dump, cpus):
     require(re.search(rf"(?m)^AGENTOS PCI DEV {re.escape(bdf)} ID=1415:c308 CLASS=070002 "
                       r"REV=.. MSI=(?!00)[0-9a-f]{2} MSIX=(?!00)[0-9a-f]{2} ", log),
             "Oxford did not expose MSI and MSI-X")
-    tasks = re.findall(r"(?m)^AGENTOS TASK (BSP|AP) APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003\r?$", log)
+    tasks = cpu_roster(log.encode("ascii", errors="replace"), allow_legacy=True)
     require([role for role, _ in tasks] == ["BSP"] + ["AP"] * (cpus - 1) and
             len({apic for _, apic in tasks}) == cpus, "Missing CPU identity for device delivery")
     expected = []
-    for _, apic in tasks:
-        cpu = int(apic, 16)
+    for _, cpu in tasks:
         for mode, vector in (("MSI", 0xe4), ("MSIX", 0xe5)):
             for pattern in (0x53, 0xa6):
                 byte = pattern ^ cpu ^ vector

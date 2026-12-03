@@ -54,7 +54,9 @@ def expectedDigest(aOffset):
     return pDigest
 
 
-def verify(aText, aCpus=None, *, foreground=None):
+def verify(aText, aCpus=None, *, foreground=None, vbox=False):
+    workload_ms, timeout_ms = (10000, 24000) if vbox else (5000, 15000)
+    require(not vbox or foreground is not None, "VirtualBox deadline needs authenticated foreground execution")
     pLines = aText.splitlines()
     pMarkers = [(pIndex, gBoundary.fullmatch(pLine)) for pIndex, pLine in enumerate(pLines)
                 if pLine.startswith(("AGENTOS MIGRATION BEGIN", "AGENTOS MIGRATION ENDED"))]
@@ -123,7 +125,7 @@ def verify(aText, aCpus=None, *, foreground=None):
             pWorkerCpus.add(pCpuId)
             if pKind == "START":
                 require(pSlot not in pStates and pChild not in pPids and pChild not in pPriorPids and
-                        pUntil - pNow == 5000 and pWork == 1,
+                        pUntil - pNow == workload_ms + (750*pSlot if vbox else 0) and pWork == 1,
                         "Duplicate/reused worker or missing pre-migration absolute deadline")
                 pStates[pSlot] = {"pid": pChild, "cpu": pCpuId, "moves": pTaskMoves,
                     "startMoves": pTaskMoves, "work": pWork, "now": pNow, "until": pUntil,
@@ -271,7 +273,7 @@ def verify(aText, aCpus=None, *, foreground=None):
             pIoOrder == pAuthOrder == pReapOrder == list(range(pWorkers)) and
             pEndTime >= max(pState["now"] for pState in pStates.values()) and
             pEndTime >= pKill["collectNow"] and pEndMoves >= pKill["total"] and
-            pEndTime - pStartTime < 15000 and pEndMoves - pMoves >=
+            pEndTime - pStartTime < timeout_ms and pEndMoves - pMoves >=
             sum(pState["moves"] for pState in pStates.values()) and pEndWakes >= pWakeups,
             "Migration interval did not finish all workers, I/O, deadlines and reaping consistently")
     if aCpus == 1:
@@ -308,7 +310,7 @@ def verify_boot(text, *, allow_foreground=False):
 
 
 def verify_foreground(data, shell, shell_cr3, prior_pids, apics, *,
-                      managed=False, additional_live_cr3=()):
+                      managed=False, additional_live_cr3=(), vbox=False):
     """Consume actual foreground bytes immediately after the command echo.
 
     Legacy verify() remains bound to the original parked PID1. The current
@@ -342,7 +344,7 @@ def verify_foreground(data, shell, shell_cr3, prior_pids, apics, *,
         require(record.startswith(("AGENTOS MIGRATION ", "AGENTOS USER ")),
                 "Unexpected foreground migration record")
     result = verify(data[begin:pos].decode("ascii", errors="replace"), len(apics),
-                    foreground=(root, set(apics), set(prior_pids)))
+                    foreground=(root, set(apics), set(prior_pids)), vbox=vbox)
     clean, pos = line(pos)
     m = gOwner.fullmatch(clean)
     require(m is not None and m[1] == "CLEAN", "Missing foreground descriptor/child cleanup")

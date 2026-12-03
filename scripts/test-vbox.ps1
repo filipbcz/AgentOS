@@ -8,7 +8,11 @@ param([ValidateSet('signed','loader','kernel','initrd')][string]$Case='signed',
       [switch]$DeviceIrq,
       [switch]$AhciDma,
       [switch]$AhciBlock,
-      [switch]$NvmeBlock)
+      [switch]$NvmeBlock,
+      [ValidateSet('control','staged')][string]$Stage3)
+if ($Stage3 -and ($Case -ne 'signed' -or $AhciDma -or $AhciBlock -or $NvmeBlock -or $DeviceIrq -or $PciChipset)) {
+    throw 'Stage-3 runtime requires an ordinary signed VM profile'
+}
 $ErrorActionPreference='Stop'
 if ($Shell -and $Case -ne 'signed') { throw '-Shell requires the signed case' }
 if ($Keyboard -and !$Shell) { throw '-Keyboard requires -Shell' }
@@ -25,6 +29,7 @@ $root=Split-Path $PSScriptRoot
 Set-Location $root
 # Prevent simultaneous VirtualBox/NEM power-on from this workspace.
 $lock=[IO.File]::Open((Join-Path $root 'build/test.lock'),'OpenOrCreate','ReadWrite','None')
+$interactive=$Shell -or [bool]$Stage3
 $serial=$null
 $vmRegistered=$false
 $previousPowerState=0
@@ -67,6 +72,10 @@ function Wait-Serial($State,[string]$Pattern,[int]$Offset=0,[int]$Seconds=10) {
         $clean=$text
         if ($null -ne $sessionPlan) { $clean=[regex]::Replace($text,$sessionPlan.kernel_event_pattern,'') }
         if ([regex]::IsMatch($clean,$Pattern)) { return }
+        if ($Pattern -eq 'exit status 0\r\nagentos> ' -and
+            $clean -match 'exit status ([1-9][0-9]*)\r\nagentos> ') {
+            throw "Foreground program exited with status $($Matches[1]): $dir"
+        }
         if ($text -match 'SMP FAILED|FATAL VECTOR|SHELL FAILED|AGENTOS PCI FAILED|BdsDxe: No bootable option') { throw "Guest failed while waiting for $Pattern" }
         Start-Sleep -Milliseconds 25
     } while ($wait.Elapsed.TotalSeconds -lt $Seconds)
@@ -216,7 +225,7 @@ if ($LASTEXITCODE -ne 0 -or $vboxVersion -notmatch '^7\.1\.12(?:r[0-9]+)?$') {
 }
 $buildReceiptHash=(Get-FileHash (Join-Path $root 'build/build-provenance.json') -Algorithm SHA256).Hash.ToLowerInvariant()
 $harnessHash=(Get-FileHash (Join-Path $PSScriptRoot 'test-vbox.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
-$efi='build/agentos.efi'
+$efi=if ($Stage3 -eq 'staged') { 'build/vbox-stage3/test.efi' } else { 'build/agentos.efi' }
 if ($Case -ne 'signed') {
     & python scripts/tamper.py $efi "$relative/changed.efi" $Case
     if ($LASTEXITCODE) { throw 'mutation failed' }
@@ -249,7 +258,7 @@ function Open-Serial([string]$filename) {
     $state.Stream=[IO.Pipes.NamedPipeServerStream]::new($vm,'InOut',1,'Byte','Asynchronous',65536,65536)
     $state.Connection=$state.Stream.WaitForConnectionAsync()
     $state.Log=[IO.File]::Open("$dir\$filename",'CreateNew','Write','ReadWrite')
-    if ($Shell -and $filename -eq 'serial-com1.log') {
+    if ($interactive -and $filename -eq 'serial-com1.log') {
         $state.Input=[IO.File]::Open("$dir\com1-input.bin",'CreateNew','Write','ReadWrite')
     }
     return $state
@@ -335,31 +344,26 @@ try {
         $serial.Stream.WriteByte(82) # R, verify from a fresh kernel
     }
     Receive-Serial $serial
-    $idleStart=$null
     $found=$false
     do {
         Start-Sleep -Milliseconds 500
         Receive-Serial $serial
         $bootText=$serial.Text.ToString()
-        if ($Case -eq 'signed' -and $null -eq $idleStart -and
-            $bootText.Contains('AGENTOS IDLE BEGIN')) {
-            $idleStart=$timer.Elapsed.TotalSeconds
-        }
         $found=$bootText.Contains('AGENTOS KERNEL OK STAGE 1')
         if ($Case -eq 'signed' -and $bootText -match 'SMP FAILED|FATAL VECTOR|ACPI DISCOVERY FAILED|AGENTOS PCI FAILED') {
             throw "Guest reported a boot failure: $dir"
         }
         if ($found -and $Case -eq 'signed') {
-            if ($null -eq $idleStart) { throw "Kernel marker preceded idle marker: $dir" }
-            $hostIdleSeconds=$timer.Elapsed.TotalSeconds-$idleStart
             break
         }
         if ($found -and $Case -ne 'signed') { throw 'Firmware accepted a modified boot image' }
-        if ($Case -ne 'signed' -and $bootText -match 'Security Violation|Access Denied') { break }
-    } while (($null -eq $idleStart -and $timer.Elapsed.TotalSeconds -lt 120) -or
-             ($null -ne $idleStart -and ($timer.Elapsed.TotalSeconds - $idleStart) -lt 60))
+        if ($Case -ne 'signed' -and $bootText -match 'BdsDxe: failed to load [^\r\n]*HARDDISK[^\r\n]*(Access Denied|Security Violation)') { break }
+    } while ($timer.Elapsed.TotalSeconds -lt 240)
     if ($Case -eq 'signed' -and !$found) {
         throw "Kernel marker missing in COM1 capture (received $($serial.Text.Length) characters): $dir"
+    }
+    if ($Case -ne 'signed' -and $serial.Text.ToString() -notmatch 'BdsDxe: failed to load [^\r\n]*HARDDISK[^\r\n]*(Access Denied|Security Violation)') {
+        throw "Missing firmware rejection in COM1 capture; timeout is inconclusive: $dir"
     }
     if ($Case -eq 'signed') {
         # The guest always enters its operational TTY. Capture its explicit
@@ -374,6 +378,11 @@ try {
             Start-Sleep -Milliseconds 25
         } while ($readyTimer.Elapsed.TotalSeconds -lt 30)
         if ($readyText -notmatch 'AGENTOS SHELL READY\r\nagentos> ') { throw 'Operational shell did not become ready' }
+        if ($readyText.Contains('AGENTOS IDLE BEGIN') -or $readyText.Contains('AGENTOS IDLE APIC=')) {
+            throw 'Idle measurement executed during boot'
+        }
+        & python "$PSScriptRoot/vbox_runtime_idle.py" --vm $vm --cpus $Cpus --directory $dir
+        if ($LASTEXITCODE) { throw 'VirtualBox runtime idle measurement failed' }
     }
     VBox controlvm $vm screenshotpng "$dir\display.png"
     if ($PciChipset) {
@@ -388,29 +397,27 @@ try {
     $serial.Log.Dispose()
     $serial.Log=$null
     if ($Case -eq 'signed') {
-        $tasks = @(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern '^AGENTOS TASK (BSP|AP) APIC=([0-9a-f]{16}) TIMER-WAKES=0000000000000003$')
-        $ids = @($tasks | ForEach-Object { $_.Matches[0].Groups[2].Value } | Sort-Object -Unique)
-        $bootstrap = @($tasks | Where-Object { $_.Matches[0].Groups[1].Value -eq 'BSP' })
-        if ($tasks.Count -ne $Cpus -or $ids.Count -ne $Cpus -or $bootstrap.Count -ne 1) {
-            throw "Expected one task with three timer wakeups on each of $Cpus distinct CPUs: $dir"
-        }
-        $workers = @(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern '^AGENTOS SCHED APIC=([0-9a-f]{16}) TASK=(000000000000000[01]) PREEMPTIONS=([0-9a-f]{16}) PAGES=0000000000001000$')
-        $seen = @{}
-        foreach ($worker in $workers) {
-            $fields = $worker.Matches[0].Groups
-            $key = $fields[1].Value + '/' + $fields[2].Value
-            if ($ids -notcontains $fields[1].Value -or $seen.ContainsKey($key) -or
-                [Convert]::ToUInt64($fields[3].Value,16) -lt 2) {
-                throw "Invalid preemption record: $worker"
+        $ids = @(& python "$PSScriptRoot/lapic_roster.py" "$dir/serial-com1.log" $Cpus)
+        if ($LASTEXITCODE -ne 0) { throw "Local APIC roster check failed: $dir" }
+        if (!$Stage3) {
+            $workers = @(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern '^AGENTOS SCHED APIC=([0-9a-f]{16}) TASK=(000000000000000[01]) PREEMPTIONS=([0-9a-f]{16}) PAGES=0000000000001000$')
+            $seen = @{}
+            foreach ($worker in $workers) {
+                $fields = $worker.Matches[0].Groups
+                $key = $fields[1].Value + '/' + $fields[2].Value
+                if ($ids -notcontains $fields[1].Value -or $seen.ContainsKey($key) -or
+                    [Convert]::ToUInt64($fields[3].Value,16) -lt 2) {
+                    throw "Invalid preemption record: $worker"
+                }
+                $seen[$key] = $true
             }
-            $seen[$key] = $true
+            if ($seen.Count -ne 2 * $Cpus) { throw "Missing preempted workers: $dir" }
+            $stress = @(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern '^AGENTOS FRAME STRESS BITMAP OK HELD=([0-9a-f]{16}) FREE-BEFORE=([0-9a-f]{16}) FREE-AFTER=([0-9a-f]{16})$')
+            if ($stress.Count -ne 1) { throw "Missing final bitmap comparison: $dir" }
+            $fields = $stress[0].Matches[0].Groups
+            if ([Convert]::ToUInt64($fields[1].Value,16) -ne 16 * $Cpus -or
+                $fields[2].Value -ne $fields[3].Value) { throw "Incorrect frame accounting: $dir" }
         }
-        if ($seen.Count -ne 2 * $Cpus) { throw "Missing preempted workers: $dir" }
-        $stress = @(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern '^AGENTOS FRAME STRESS BITMAP OK HELD=([0-9a-f]{16}) FREE-BEFORE=([0-9a-f]{16}) FREE-AFTER=([0-9a-f]{16})$')
-        if ($stress.Count -ne 1) { throw "Missing final bitmap comparison: $dir" }
-        $fields = $stress[0].Matches[0].Groups
-        if ([Convert]::ToUInt64($fields[1].Value,16) -ne 16 * $Cpus -or
-            $fields[2].Value -ne $fields[3].Value) { throw "Incorrect frame accounting: $dir" }
         foreach ($pattern in @('AGENTOS OWN CR3=[0-9a-f]{13}000', 'AGENTOS IDT OK: BP PF-NULL PF-GUARD PF-WP PF-NX')) {
             if (!(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern $pattern -Quiet)) { throw "Missing $pattern in $dir" }
         }
@@ -422,21 +429,22 @@ try {
         }
         & python "$PSScriptRoot/verify-boot-log.py" --log "$dir\serial-com1.log" --level $LogLevel --output $LogOutput --physical-oom-dir $dir --source-commit $sourceCommit
         if ($LASTEXITCODE -ne 0) { throw "BOOT.LOG sink/severity verification failed: $dir" }
-        & "$PSScriptRoot/verify-processes.ps1" -Log "$dir\serial-com1.log" -ApicIds $ids
-        & python "$PSScriptRoot/verify-supervisor.py" --log "$dir\serial-com1.log" --cpus $Cpus
-        if ($LASTEXITCODE -ne 0) { throw "Service supervision verification failed: $dir" }
-        & python "$PSScriptRoot/verify-orphans.py" --log "$dir\serial-com1.log" --cpus $Cpus
-        if ($LASTEXITCODE -ne 0) { throw "Orphan reparenting verification failed: $dir" }
-        & python "$PSScriptRoot/verify-cow.py" --log "$dir\serial-com1.log" --cpus $Cpus
-        if ($LASTEXITCODE -ne 0) { throw "Fork/COW page isolation failed: $dir" }
-        & python "$PSScriptRoot/verify-demand-paging.py" --log "$dir\serial-com1.log" --cpus $Cpus
-        if ($LASTEXITCODE -ne 0) { throw "Demand paging and lazy syscall isolation failed: $dir" }
-        & python "$PSScriptRoot/verify-migration.py" --log "$dir\serial-com1.log" --cpus $Cpus
-        if ($LASTEXITCODE -ne 0) { throw "Actual process migration and cross-CPU state preservation failed: $dir" }
-        & python "$PSScriptRoot/verify-service-manager.py" --log "$dir\serial-com1.log"
-        if ($LASTEXITCODE -ne 0) { throw "Persistent service registry readiness/restart evidence failed: $dir" }
-        & "$PSScriptRoot/verify-idle.ps1" -RunDir $dir -ApicIds $ids -HostSeconds $hostIdleSeconds -SourceCommit $sourceCommit
-        if ($Shell) {
+        if (!$Stage3) {
+            & "$PSScriptRoot/verify-processes.ps1" -Log "$dir\serial-com1.log" -ApicIds $ids
+            & python "$PSScriptRoot/verify-supervisor.py" --log "$dir\serial-com1.log" --cpus $Cpus
+            if ($LASTEXITCODE -ne 0) { throw "Service supervision verification failed: $dir" }
+            & python "$PSScriptRoot/verify-orphans.py" --log "$dir\serial-com1.log" --cpus $Cpus
+            if ($LASTEXITCODE -ne 0) { throw "Orphan reparenting verification failed: $dir" }
+            & python "$PSScriptRoot/verify-cow.py" --log "$dir\serial-com1.log" --cpus $Cpus
+            if ($LASTEXITCODE -ne 0) { throw "Fork/COW page isolation failed: $dir" }
+            & python "$PSScriptRoot/verify-demand-paging.py" --log "$dir\serial-com1.log" --cpus $Cpus
+            if ($LASTEXITCODE -ne 0) { throw "Demand paging and lazy syscall isolation failed: $dir" }
+            & python "$PSScriptRoot/verify-migration.py" --log "$dir\serial-com1.log" --cpus $Cpus
+            if ($LASTEXITCODE -ne 0) { throw "Actual process migration and cross-CPU state preservation failed: $dir" }
+            & python "$PSScriptRoot/verify-service-manager.py" --log "$dir\serial-com1.log"
+            if ($LASTEXITCODE -ne 0) { throw "Persistent service registry readiness/restart evidence failed: $dir" }
+        }
+        if ($interactive) {
             # Resume the same COM1 log after all boot-time file verifiers.
             $serial.Log=[IO.File]::Open("$dir\serial-com1.log",'Append','Write','ReadWrite')
             Receive-Serial $serial
@@ -445,17 +453,44 @@ try {
             $shellPid=[Convert]::ToUInt64($match.Groups[1].Value,16)
             $planArgs=@('--plan-pid',[string]$shellPid)
             if ($Keyboard) { $planArgs+='--keyboard' }
-            $planJson=& python "$PSScriptRoot/verify-stage3-session.py" @planArgs
+            if ($Stage3) {
+                $planArgs+=@('--cpus',[string]$Cpus)
+                if ($Stage3 -eq 'staged') { $planArgs+='--staged' }
+                $planJson=& python "$PSScriptRoot/vbox_stage3_session.py" @planArgs
+            } else {
+                $planJson=& python "$PSScriptRoot/verify-stage3-session.py" @planArgs
+            }
             if ($LASTEXITCODE -ne 0) { throw 'Could not load the shared stage-3 input plan' }
             $sessionPlan=$planJson | ConvertFrom-Json
             VBox controlvm $vm screenshotpng "$dir\shell-before.png"
             Verify-Console "$dir\shell-before.png"
             foreach ($step in $sessionPlan.steps) {
                 if ($step.screenshot) { VBox controlvm $vm screenshotpng "$dir\shell-before.png" }
+                # The idle measurement starts after the console has rendered
+                # the previous management response and deferred reaps settle.
+                if ($Stage3 -and $step.command -eq 'idle') {
+                    $quiet=[Diagnostics.Stopwatch]::StartNew()
+                    do {
+                        Receive-Serial $serial
+                        Start-Sleep -Milliseconds 25
+                    } while ($quiet.Elapsed.TotalSeconds -lt 2)
+                }
                 $offset=$serial.Text.Length
                 if ($step.transport -eq 'keyboard') { Send-Keyboard $step.command }
                 else { Send-Serial $serial $step.command }
-                Wait-Serial $serial $step.pattern $offset 20
+                $seconds=if ($step.seconds) { $step.seconds } else { 20 }
+                Wait-Serial $serial $step.pattern $offset $seconds
+                if ($step.adoption_gate) {
+                    $match=[regex]::Match($serial.Text.ToString().Substring($offset),$step.pattern)
+                    if ($match.Value -match 'STEP=0000000000000004') {
+                        for ($status=60; $status -lt (62+$Cpus); $status++) {
+                            Wait-Serial $serial ('AGENTOS MANAGER REAP ROOT=0000000000000001 PID=[0-9a-f]{{16}} STATUS={0:x16}' -f $status) $offset 45
+                        }
+                    } else {
+                        $stepNumber=[int](($match.Value -replace '.*STEP=0*([1-3]) .*','$1').Trim())
+                        Wait-Serial $serial ('AGENTOS MANAGER REAP ROOT=0000000000000001 PID={0} STATUS={1:x16}' -f $match.Groups[1].Value,(56+$stepNumber)) $offset 30
+                    }
+                }
                 if ($step.wait_exits -gt 0) { Wait-WorkerExits $serial $offset $step.wait_exits }
                 if ($step.screenshot) {
                     VBox controlvm $vm screenshotpng "$dir\shell-keyboard.png"
@@ -463,6 +498,10 @@ try {
                 }
             }
             Wait-Serial $serial $sessionPlan.stop_pattern 0 15
+            if ($Stage3) {
+                $irq='AGENTOS LAPIC IRQ APIC=[0-9a-f]{16} SELF=[0-9a-f]{16} REMOTE=[0-9a-f]{16} HANDLED=[0-9a-f]{16} TIMERS=[0-9a-f]{16}\r\n'
+                Wait-Serial $serial ("(?:{0}){{{1}}}" -f $irq,$Cpus) 0 15
+            }
             if ($LogLevel -in @('info','debug') -and $LogOutput -in @('serial','both')) {
                 # This structured write follows the native stop record.
                 # Drain it completely before hashing or powering off; a pipe
@@ -473,9 +512,16 @@ try {
             $serial.Log.Flush()
             $serial.Log.Dispose()
             $serial.Log=$null
-            $verifyArgs=@('--log',"$dir\serial-com1.log",'--input',"$dir\com1-input.bin",'--cpus',[string]$Cpus)
-            if ($Keyboard) { $verifyArgs+='--keyboard' }
-            & python "$PSScriptRoot/verify-stage3-session.py" @verifyArgs
+            if ($Stage3) {
+                $verifyArgs=@('--directory',$dir,'--cpus',[string]$Cpus)
+                if ($Keyboard) { $verifyArgs+='--keyboard' }
+                if ($Stage3 -eq 'staged') { $verifyArgs+='--staged' }
+                & python "$PSScriptRoot/vbox_stage3_session.py" @verifyArgs
+            } else {
+                $verifyArgs=@('--log',"$dir\serial-com1.log",'--input',"$dir\com1-input.bin",'--cpus',[string]$Cpus)
+                if ($Keyboard) { $verifyArgs+='--keyboard' }
+                & python "$PSScriptRoot/verify-stage3-session.py" @verifyArgs
+            }
             if ($LASTEXITCODE -ne 0) { throw "Stage-3 interactive verification failed: $dir" }
             & python "$PSScriptRoot/verify-boot-log.py" --log "$dir\serial-com1.log" --level $LogLevel --output $LogOutput --physical-oom-dir $dir --source-commit $sourceCommit
             if ($LASTEXITCODE -ne 0) { throw 'BOOT.LOG policy violated during interactive session' }
@@ -550,7 +596,7 @@ try {
             }
             foreach ($name in @('esp.raw','esp.vdi','changed.efi','serial-com1.log',
                                 'com1-input.bin','display.png','shell-before.png',
-                                'shell-keyboard.png','idle.csv','failure.png','vbox-pci.txt','dma.raw','dma.vdi','vbox-ahci.log',
+                                'shell-keyboard.png','idle.csv','idle-before.txt','idle-after.txt','failure.png','vbox-pci.txt','dma.raw','dma.vdi','vbox-ahci.log',
                                 'physical-oom.log','physical-oom.json') + $blockFiles) {
                 $file=Join-Path $dir $name
                 if (Test-Path -LiteralPath $file -PathType Leaf) {
@@ -581,6 +627,7 @@ try {
             }
             $receiptFile=Join-Path $dir 'acceptance.json'
             if ($Case -eq 'signed') { $receipt.physical_oom_contract='host-shared-allocator-v2' }
+            if ($Stage3) { $receipt.stage3_runtime=$Stage3 }
             if ($PciChipset) { $receipt.pci_chipset=$PciChipset }
             if ($DeviceIrq) { $receipt.device_irqs=$true }
             if ($AhciDma) { $receipt.ahci_dma=$true }

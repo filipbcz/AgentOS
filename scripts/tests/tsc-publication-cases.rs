@@ -26,6 +26,11 @@ fn peer()->&'static Peer {
 #[test]
 fn publication_gate_hides_partial_history_and_failure_preserves_state() {
     let clock=SharedClock::new();
+    // A nonresponding peer may own the clock gate during AP bring-up.
+    clock.with_locked(|_| clock.try_maintain());
+    clock.try_maintain();
+    assert!(!clock.gate.load(Ordering::Acquire));
+
     let bsp=peer();
     let ap=peer();
     let high=peer();

@@ -9,6 +9,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+from lapic_roster import cpu_roster
 import re
 import sys
 
@@ -333,15 +334,16 @@ def bootCpuRoster(aLog, aCpus, *, aBasicSmp=False):
     require(type(aCpus) is int and aCpus in ((4,8) if aBasicSmp else (1,2)), "Invalid configured CPU count")
     shell = SHELL_START.search(aLog)
     require(shell is not None, "Missing shell boundary for actual CPU roster")
-    roster = re.findall(rb"(?m)^AGENTOS TASK (BSP|AP) APIC=("+HEX+
-                        rb") TIMER-WAKES=0000000000000003\r?$",aLog[:shell.start()])
-    ids = [int(v,16) for _,v in roster]
-    require(len(roster)==len(set(ids))==aCpus and all(0<=v<255 for v in ids)
-            and sum(role==b"BSP" for role,_ in roster)==1,"Missing actual boot CPU roster")
+    try:
+        roster = cpu_roster(aLog[:shell.start()], allow_legacy=True)
+    except ValueError as error:
+        raise VerificationError(str(error)) from error
+    ids = [cpu for _,cpu in roster]
+    require(len(ids)==aCpus and all(0<=cpu<255 for cpu in ids),"Missing actual boot CPU roster")
     return set(ids)
 
 
-def migration_prefix(data, shell, shell_cr3, prior_pids, variant, apics):
+def migration_prefix(data, shell, shell_cr3, prior_pids, variant, apics, *, vbox=False):
     echo = (MIGRATION_COMMAND+"\r\n").encode("ascii")
     require(data.startswith(echo),"Missing migration foreground command echo")
     if variant=="control":
@@ -353,7 +355,7 @@ def migration_prefix(data, shell, shell_cr3, prior_pids, variant, apics):
     verifier=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(verifier)
     try:
-        consumed,result,pids=verifier.verify_foreground(data[len(echo):],shell,shell_cr3,prior_pids,apics)
+        consumed,result,pids=verifier.verify_foreground(data[len(echo):],shell,shell_cr3,prior_pids,apics,vbox=vbox)
     except verifier.VerificationError as error:
         raise VerificationError(f"Invalid foreground migration evidence: {error}") from error
     return len(echo)+consumed,result,pids
@@ -486,7 +488,7 @@ def verify_optional_service_events(data, root, shell, shell_cr3, prior, present)
 def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceMs=1000,
            aRuntimeProcess=False, aSupervisorImage=None, aHistoricalBootMemory=False, aMigrationStaged=False,
            aFaultStaged=False, aOomLayout=None, aBasicSmp=False,aSmpSoak=False,aAdoptionContract=ADOPTION_HISTORICAL,aServiceCli=SERVICE_CLI_HISTORICAL,
-           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False,aDirectPid1=False,aExternalFrames=False,aPassiveIdle=False,aTimedWake=False):
+           aManagedTest=None,aManagedAdoption=False,aManagedOomLayout=None,aStagedRuntimeFixtures=False,aSystemIdentity=False,aDirectPid1=False,aExternalFrames=False,aPassiveIdle=False,aTimedWake=False,aVBoxPreemption=False):
     require(not aPassiveIdle or aSmpSoak,"Passive idle requires its separate signed soak workload")
     require(not aTimedWake or aPassiveIdle,"Timed worker wake requires the explicit quiet-window contract")
     require(not aExternalFrames or aDirectPid1,"External frames require direct PID1")
@@ -603,6 +605,21 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
     pManagedProof=None
     pManagedInput=b""
     pManagedRootCr3=None
+    pVBoxProof=None
+    pVBoxPids=set()
+    if aVBoxPreemption:
+        import vbox_stage3_preemption as vbox
+        require(aRuntimeProcess and aSupervisorImage=="test" and aExternalFrames and aDirectPid1,
+                "VirtualBox preemption requires a separate native workload session")
+        try:
+            consumed,pVBoxProof,pVBoxPids=vbox.verify_prefix(
+                pInteractive,bootCpuRoster(aLog,aCpus),{pRoot,pCorePid,pShell},
+                {pDirectRootCr3,int(pShellExits[0][2],16)})
+        except ValueError as error:
+            raise VerificationError(str(error)) from error
+        require(aLog.count(vbox.PREFIX)==pInteractive[:consumed].count(vbox.PREFIX),
+                "Scheduling evidence outside its authenticated foreground interval")
+        pInteractive=pInteractive[consumed:]
     if aManagedTest is not None:
         if aDirectPid1:
             pManagedRootCr3=pDirectRootCr3
@@ -649,7 +666,7 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         pPrior={int(m[1],16) for m in re.finditer(
             rb"AGENTOS USER (?:EXIT|FAULT|PARK|KILL) PID=("+HEX+rb")",
             aLog[:pChildren[0].end()])}
-        pPrior.update((pRoot,pShell,pCorePid))
+        pPrior.update({pRoot,pShell,pCorePid} | pVBoxPids)
         spec=importlib.util.spec_from_file_location("smp_soak",Path(__file__).with_name("verify-smp-soak.py"))
         verifier=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
@@ -686,15 +703,12 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         pInteractive=pInteractive[pConsumed:]
         pPrefixPids={r["pid"] for r in pRuntimeRecords if "pid" in r}
         if aSupervisorImage is not None:
-            pApicList=[int(m[1],16) for m in re.finditer(
-                rb"(?m)^AGENTOS TASK (?:BSP|AP) APIC=("+HEX+rb") TIMER-WAKES=0000000000000003\r?$",
-                aLog[:pChildren[0].start()])]
-            require(len(pApicList)==len(set(pApicList))==aCpus,"Missing actual boot CPU roster")
+            pApicList=bootCpuRoster(aLog,aCpus)
             pMigrationLog=b""
             if aMigrationStaged:
                 pConsumed,pMigration,pNewPids=migration_prefix(
                     pInteractive,pShell,int(pShellExits[0][2],16),
-                    pPrior | pPrefixPids,aSupervisorImage,bootCpuRoster(aLog,aCpus))
+                    pPrior | pPrefixPids,aSupervisorImage,bootCpuRoster(aLog,aCpus),vbox=aVBoxPreemption)
                 pMigrationLog=pInteractive[:pConsumed]
                 pPrefixPids.update(pNewPids)
                 pInteractive=pInteractive[pConsumed:]
@@ -766,6 +780,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
         require(aInput is not None,"Separate process regression requires actual transmitted bytes")
     if aInput is not None:
         pPrefix=(SMP_SOAK_INPUT if aSmpSoak else runtime_input() if aRuntimeProcess else b"")
+        if aVBoxPreemption:
+            pPrefix=vbox.INPUT+pPrefix
         if aSmpSoak and aAdoptionContract==ADOPTION_COVERAGE:
             pPrefix+=ADOPTION_INPUT+adoption_bytes(aCpus,aAdoptionContract)
         if aSupervisorImage is not None:
@@ -864,6 +880,8 @@ def verify(aLog, aInput=None, aKeyboard=False, aCpus=None, *, aClockMaintenanceM
                 "Unexpected data after kernel session completion")
     result={"root_pid":pRoot,"shell_pid":pShell,"core_pid":pCorePid,
             "restarted_pids":sorted(int(pMatch[1],16) for pMatch in pExits),"idle":pIdle}
+    if aVBoxPreemption:
+        result["vbox_preemption"]=pVBoxProof
     if aDirectPid1:
         result["pid1_contract"]="pid1-direct-v3"
     if aSystemIdentity:

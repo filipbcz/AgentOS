@@ -1,4 +1,4 @@
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [ValidateRange(1,3)][int]$Attempts=1)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 Set-Location $root
@@ -32,15 +32,21 @@ Remove-Item -LiteralPath $summaryPath -Force -ErrorAction SilentlyContinue
 if (!$SkipBuild) {
     & wsl -d Ubuntu-24.04 -- bash scripts/check-build.sh
     if ($LASTEXITCODE -ne 0) { throw 'Stage-3 host regression gate failed' }
-    & wsl -d Ubuntu-24.04 -- bash scripts/build.sh
+    & wsl -d Ubuntu-24.04 -- bash scripts/build.sh --supervisor-staging
     if ($LASTEXITCODE -ne 0) { throw 'Pinned stage-1 signed EFI build failed' }
 }
+$stageArgs=@('scripts/vbox_stage3_image.py')
+if (!$SkipBuild) { $stageArgs+='--build' }
+& wsl -d Ubuntu-24.04 -- python3 @stageArgs
+if ($LASTEXITCODE -ne 0) { throw 'Stage-3 signed test image identity failed' }
 $revision=(& git -C $root rev-parse --verify HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Source revision unavailable' }
 & python "$PSScriptRoot/verify-vm-evidence.py" --root $root --commit $revision
 if ($LASTEXITCODE -ne 0) { throw 'Signed image is stale or lacks clean-tree provenance' }
 
 $results=@()
+$errorsFound=@()
+$profileNumber=0
 foreach ($profile in $profiles) {
     $arguments=@{
         Case=$profile.Case
@@ -50,25 +56,44 @@ foreach ($profile in $profiles) {
         LogLevel=$profile.LogLevel
         LogOutput=$profile.LogOutput
     }
+    $profileNumber++
     Write-Host ("Running VM acceptance {0}/{1}: {2} {3} vCPU shell={4} keyboard={5} BOOT.LOG={6}/{7}" -f
-                ($results.Count+1),$profiles.Count,$profile.Case,$profile.Cpus,
+                $profileNumber,$profiles.Count,$profile.Case,$profile.Cpus,
                 $profile.Shell,$profile.Keyboard,$profile.LogLevel,$profile.LogOutput)
-    $output=@(& "$PSScriptRoot/test-vbox.ps1" @arguments)
-    foreach ($line in $output) { Write-Host $line }
-    $markers=@($output | Where-Object { $_ -is [string] -and $_.StartsWith('VM_ACCEPTANCE_JSON=') })
-    if ($markers.Count -ne 1) { throw "VM did not produce exactly one validated receipt for $($profile.Case)" }
-    $receiptPath=$markers[0].Substring('VM_ACCEPTANCE_JSON='.Length)
-    $receiptDir=Split-Path -Parent $receiptPath
-    $vmName=Split-Path -Leaf $receiptDir
-    if ($vmName -notmatch '^AgentOS-(signed|loader|kernel|initrd)-[0-9a-f]{10}$') {
-        throw "Invalid VirtualBox acceptance directory: $receiptDir"
+    $entry=[ordered]@{}
+    $variants=if ($profile.Case -eq 'signed') { @('control','staged') } else { @('negative') }
+    foreach ($variant in $variants) {
+        for ($attempt=1; $attempt -le $Attempts; $attempt++) {
+            try {
+                if ($variant -ne 'negative') { $arguments.Stage3=$variant }
+                $output=@(& "$PSScriptRoot/test-vbox.ps1" @arguments)
+                foreach ($line in $output) { Write-Host $line }
+                $markers=@($output | Where-Object { $_ -is [string] -and $_.StartsWith('VM_ACCEPTANCE_JSON=') })
+                if ($markers.Count -ne 1) { throw 'VM did not produce exactly one validated receipt' }
+                $receiptPath=$markers[0].Substring('VM_ACCEPTANCE_JSON='.Length)
+                $vmName=Split-Path -Leaf (Split-Path -Parent $receiptPath)
+                if ($vmName -notmatch '^AgentOS-(signed|loader|kernel|initrd)-[0-9a-f]{10}$') {
+                    throw "Invalid VirtualBox acceptance directory: $vmName"
+                }
+                $receiptHash=(Get-FileHash -LiteralPath $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $entry[$variant]=@{vm=$vmName;sha256=$receiptHash}
+                break
+            } catch {
+                $problem="Profile {0}, {1}, attempt {2}/{3}: {4}" -f $profileNumber,$variant,$attempt,$Attempts,$_.Exception.Message
+                Write-Warning $problem
+                if ($attempt -eq $Attempts) { $errorsFound+=$problem }
+            }
+        }
     }
-    $receiptHash=(Get-FileHash -LiteralPath $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $results+=@{ vm=$vmName; sha256=$receiptHash }
+    if ($entry.Count -eq $variants.Count) { $results+=$entry }
 }
+if ($errorsFound.Count) {
+    throw ("Stage-3 matrix accepted {0}/{1} profiles. {2}" -f $results.Count,$profiles.Count,($errorsFound -join ' | '))
+}
+
 $buildJson=Get-Content (Join-Path $root 'build/build-provenance.json') -Raw | ConvertFrom-Json
 $summary=[ordered]@{
-    schema=1
+    schema=2
     source_commit=$revision
     signed_efi_sha256=$buildJson.artifacts.'agentos.efi'
     runs=$results
