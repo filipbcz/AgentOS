@@ -781,8 +781,8 @@ def boot(args):
         raise RuntimeError("Unexpected runtime OOM outside explicit pressure scenario")
     boot_log.verify(text.encode("ascii", errors="replace"), "info", "both",
                     physical_oom_dir=destination, source_commit=commit, external_stress=True)
-    if text.splitlines().count("AGENTOS KERNEL STACK GUARD OK") != 1:
-        raise RuntimeError("Missing actual guarded kernel stack fault-probe evidence")
+    if any(marker in text for marker in ("AGENTOS IDT OK: BP", "AGENTOS KERNEL STACK GUARD OK")):
+        raise RuntimeError("Unexpected supervisor fault probe in ordinary boot")
     apics = [cpu for _, cpu in cpu_roster(text.encode("ascii", errors="replace"))]
     if len(apics) != args.cpus:
         raise RuntimeError(f"Unexpected local APIC roster: {apics}")

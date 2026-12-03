@@ -408,8 +408,12 @@ def inspect_protection(raw,config,read_page):
 
 def verify_protection(raw,config):
     p=raw["protection"]
-    require(p["physical_mode"]==["0","OK","1","OK","0"],
-            "Missing physical-memory capture mode transitions")
+    if config.get("capture_backend") == "virtualbox-core-v1":
+        require(p["physical_mode"] == ["elf-physical-load-segments"],
+                "Missing VirtualBox physical-memory capture mode")
+    else:
+        require(p["physical_mode"]==["0","OK","1","OK","0"],
+                "Missing physical-memory capture mode transitions")
     pages=p["tables"]
     def read(address,length):
         require(length==PAGE and str(address) in pages,"Missing physical table capture")

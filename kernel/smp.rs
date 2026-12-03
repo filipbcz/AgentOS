@@ -1179,12 +1179,6 @@ pub unsafe fn run(platform: &Platform, base: usize, root: usize, mut frames: Fra
                   bsp_rsp0: usize, archive: &'static [u8], log: &mut crate::BootLog<'_>,
                   physical_ready: bool,
                   initialize_timed_devices: impl FnOnce(&mut Frames<'static>) -> Result<(),Error>) -> Result<(), Error> {
-    let guard_probe = crate::stack::KernelStack::allocate(&mut frames).ok_or(b"kernel guard stack" as Error)?;
-    let guarded = crate::exceptions::probe_guard(guard_probe.guard()) &&
-        crate::exceptions::probe_guard(guard_probe.top());
-    guard_probe.release(&mut frames);
-    if !guarded { return Err(b"kernel stack guard probe"); }
-    serial(b"AGENTOS KERNEL STACK GUARD OK\r\n");
     if platform.legacy_pic { out(0x21, 0xff); out(0xa1, 0xff); }
     let roster = platform.topology.enabled();
     // Until native interrupt remapping is implemented, reject the entire

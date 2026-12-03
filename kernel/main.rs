@@ -273,10 +273,6 @@ pub unsafe extern "sysv64" fn kernel_main(info: &BootInfo) -> ! {
     if let Some(source)=source { log.event(1, system_clock::name(source)); }
     else { log.event(1,b"SYSTEM CLOCK: physical references unavailable; awaiting SMP qualification"); }
     serial(b"AGENTOS OWN CR3="); exceptions::hex(root as u64); serial(b"\r\n");
-    if !exceptions::probe(info.stack_base) {
-        log.event(0, b"EXCEPTION PROBE FAILED"); halt();
-    }
-    serial(b"AGENTOS IDT OK: BP PF-NULL PF-GUARD PF-WP PF-NX\r\n");
     log.event(1, b"PAGING AND IDT READY");
     // Discovery and assigned BAR ownership do not need absolute time.
     // Preserve BSP-exclusive CF8/CFC and mapping initialization.

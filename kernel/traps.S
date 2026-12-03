@@ -33,7 +33,6 @@ isr_common:
     mov rbx, rsp
     lea rdi, [rbx+80]       // vector, error, saved RIP, CS, RFLAGS, RSP, SS
     mov rsi, cr2
-    mov rdx, [rbx+40]       // interrupted RDI: probe operand
     and rsp, -16
     sub rsp, 512
     fxsave64 [rsp]
@@ -185,33 +184,7 @@ reload_cs:
     lidt [rsi]
     ret
 
-// A successful recovery redirects to probe_pass; the ordinary path returns 0.
-.global probe_break, after_break, probe_read, read_site, probe_ro, write_site
-.global probe_nx, nx_target, probe_pass
-probe_break:
-    int3
-after_break:
-    xor eax, eax
-    ret
-probe_read:
-read_site:
-    mov rax, [rdi]
-    xor eax, eax
-    ret
-probe_ro:
-write_site:
-    mov byte ptr [rdi], 0xc3
-    xor eax, eax
-    ret
-probe_nx:
-    xor eax, eax
-    jmp rdi
-probe_pass:
-    mov eax, 1
-    ret
 .section .rodata.traps,"a"
-nx_target:
-    .byte 0xc3
 .balign 8
 .global vectors
 vectors:

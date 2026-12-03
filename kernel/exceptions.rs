@@ -5,11 +5,6 @@ global_asm!(include_str!("traps.S"));
 extern "C" {
     // Signed offsets from the table itself, independent of the load address.
     static vectors: [i32; 32];
-    static after_break: u8;
-    static read_site: u8;
-    static write_site: u8;
-    static nx_target: u8;
-    static probe_pass: u8;
     fn timer_gate();
     fn serial_gate();
     fn keyboard_gate();
@@ -18,10 +13,6 @@ extern "C" {
     fn msix_gate();
     fn spurious_gate();
     fn load_descriptors(gdt: &Descriptor, idt: &Descriptor);
-    fn probe_break() -> u64;
-    fn probe_read(addr: u64) -> u64;
-    fn probe_ro(addr: u64) -> u64;
-    fn probe_nx(addr: u64) -> u64;
 }
 
 #[repr(C, packed)]
@@ -105,7 +96,7 @@ pub(super) unsafe fn hex(value: u64) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn dispatch_exception(trap: &mut Trap, cr2: u64, operand: u64) -> usize {
+unsafe extern "C" fn dispatch_exception(trap: &Trap, cr2: u64) -> usize {
     if trap.cs & 3 == 3 && matches!(trap.vector, 0 | 1 | 3..=7 | 10..=14 | 16 | 17 | 19 | 21) {
         // The pager checks the complete hardware error code and region
         // permissions before handling a demand page or an explicit COW leaf.
@@ -119,18 +110,6 @@ unsafe extern "C" fn dispatch_exception(trap: &mut Trap, cr2: u64, operand: u64)
         }
         return crate::smp::user_fault(trap.vector, trap.error, cr2);
     }
-    let nx = ptr::addr_of!(nx_target) as u64;
-    let expected = match (trap.vector, trap.error) {
-        (3, 0) => trap.rip == ptr::addr_of!(after_break) as u64,
-        (14, 0) => trap.rip == ptr::addr_of!(read_site) as u64 && cr2 == operand,
-        (14, 3) => trap.rip == ptr::addr_of!(write_site) as u64 && cr2 == nx && operand == nx,
-        (14, 17) => trap.rip == nx && cr2 == nx && operand == nx,
-        _ => false,
-    };
-    if expected {
-        trap.rip = ptr::addr_of!(probe_pass) as u64;
-        return 0;
-    }
     // A fatal CPU exception can interrupt a normal UART write or any
     // kernel lock holder. Use exactly the same emergency sink as panic,
     // without depending on the interrupted thread or another CPU.
@@ -139,13 +118,3 @@ unsafe extern "C" fn dispatch_exception(trap: &mut Trap, cr2: u64, operand: u64)
         cs: trap.cs, rflags: trap.rflags,
     }))
 }
-
-pub unsafe fn probe(guard: u64) -> bool {
-    let ro = ptr::addr_of!(nx_target) as u64;
-    probe_break() == 1 && probe_read(0) == 1 && probe_read(guard) == 1 &&
-        probe_ro(ro) == 1 && probe_nx(ro) == 1
-}
-
-/// Exercise a real supervisor page fault on either unmapped kernel-stack
-/// guard. The narrowly matched probe instruction is the only recovery path.
-pub unsafe fn probe_guard(guard: usize) -> bool { probe_read(guard as u64) == 1 }

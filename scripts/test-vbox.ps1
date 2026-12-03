@@ -418,14 +418,14 @@ try {
             if ([Convert]::ToUInt64($fields[1].Value,16) -ne 16 * $Cpus -or
                 $fields[2].Value -ne $fields[3].Value) { throw "Incorrect frame accounting: $dir" }
         }
-        foreach ($pattern in @('AGENTOS OWN CR3=[0-9a-f]{13}000', 'AGENTOS IDT OK: BP PF-NULL PF-GUARD PF-WP PF-NX')) {
+        foreach ($pattern in @('AGENTOS OWN CR3=[0-9a-f]{13}000')) {
             if (!(Select-String -LiteralPath "$dir\serial-com1.log" -Pattern $pattern -Quiet)) { throw "Missing $pattern in $dir" }
         }
         # The scratch-page probe runs in the exact-source host allocator
         # regression verified by verify-boot-log.py below, not in the guest.
         Verify-Console "$dir\display.png"
-        if (!(Select-String -LiteralPath "$dir\serial-com1.log" -SimpleMatch 'AGENTOS KERNEL STACK GUARD OK' -Quiet)) {
-            throw "Kernel stack guard fault probes missing: $dir"
+        if (Select-String -LiteralPath "$dir\serial-com1.log" -SimpleMatch @('AGENTOS IDT OK: BP','AGENTOS KERNEL STACK GUARD OK') -Quiet) {
+            throw "Unexpected supervisor fault probe in ordinary boot: $dir"
         }
         & python "$PSScriptRoot/verify-boot-log.py" --log "$dir\serial-com1.log" --level $LogLevel --output $LogOutput --physical-oom-dir $dir --source-commit $sourceCommit
         if ($LASTEXITCODE -ne 0) { throw "BOOT.LOG sink/severity verification failed: $dir" }

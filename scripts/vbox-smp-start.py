@@ -126,7 +126,7 @@ def fail_ap(console, directory, port):
 
 
 
-def run(cpus, fault):
+def run(cpus, fault, observer=None):
     vm = "AgentOS-start-" + uuid.uuid4().hex[:12]
     directory = BUILD / "runs" / vm
     directory.mkdir()
@@ -150,7 +150,7 @@ def run(cpus, fault):
             command(VBOX, "convertfromraw", directory / "esp.raw", vdi, "--format", "VDI")
             command(VBOX, "createvm", "--name", vm, "--basefolder", directory, "--ostype", "Other_64", "--register")
             registered = True
-            if fault:
+            if fault or observer is not None:
                 with socket.socket() as reserve:
                     reserve.bind(("127.0.0.1", 0))
                     port = reserve.getsockname()[1]
@@ -171,7 +171,9 @@ def run(cpus, fault):
             stream, _ = listener.accept()
             with stream, (directory / "com1.log").open("xb") as log:
                 console = Console(stream, log)
-                if fault:
+                if observer is not None:
+                    result = observer(console, directory, vm, port)
+                elif fault:
                     result = fail_ap(console, directory, port)
                 else:
                     console.until(b"[INFO] KERNEL ENTRY\r\n", seconds=180)
