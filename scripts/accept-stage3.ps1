@@ -44,6 +44,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Source revision unavailable' }
 & python "$PSScriptRoot/verify-vm-evidence.py" --root $root --commit $revision
 if ($LASTEXITCODE -ne 0) { throw 'Signed image is stale or lacks clean-tree provenance' }
 
+$kernelManifest=Join-Path $root 'build/runs/vbox-kernel-acceptance.json'
+$kernelEvidence=$false
+if (Test-Path -LiteralPath $kernelManifest) {
+    & python "$PSScriptRoot/vbox-kernel-check.py" --verify-suite $kernelManifest
+    $kernelEvidence=$LASTEXITCODE -eq 0
+}
+if (!$kernelEvidence) {
+    & python "$PSScriptRoot/vbox-kernel-check.py" --suite
+    if ($LASTEXITCODE -ne 0) { throw 'External supervisor and PID 1 frame acceptance failed' }
+}
+
 $results=@()
 $errorsFound=@()
 $profileNumber=0
@@ -93,9 +104,10 @@ if ($errorsFound.Count) {
 
 $buildJson=Get-Content (Join-Path $root 'build/build-provenance.json') -Raw | ConvertFrom-Json
 $summary=[ordered]@{
-    schema=2
+    schema=3
     source_commit=$revision
     signed_efi_sha256=$buildJson.artifacts.'agentos.efi'
+    kernel_evidence_sha256=(Get-FileHash -LiteralPath $kernelManifest -Algorithm SHA256).Hash.ToLowerInvariant()
     runs=$results
 }
 $json=$summary | ConvertTo-Json -Depth 6

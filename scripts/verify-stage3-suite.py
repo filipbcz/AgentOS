@@ -59,11 +59,22 @@ def verify_current_checkout(root, source):
                     "Current acceptance requires a clean checkout without modified/untracked source")
 
 
+def verify_kernel_evidence(root, digest):
+    root = root.resolve()
+    path = root / "build/runs/vbox-kernel-acceptance.json"
+    receipt.require(isinstance(digest, str) and receipt.HEX_SHA.fullmatch(digest) and
+                    path.is_file() and receipt.sha256(path) == digest,
+                    "Missing or modified external supervisor and allocator evidence")
+    checked = subprocess.run([sys.executable, str(root / "scripts/vbox-kernel-check.py"),
+                              "--verify-suite", str(path.resolve())], cwd=root)
+    receipt.require(checked.returncode == 0, "External supervisor and allocator replay failed")
+
+
 def verify(root, manifest_path, *, historical=False):
     root = Path(root)
     manifest_path = Path(manifest_path)
     data = receipt.json_file(manifest_path)
-    receipt.require(data.get("schema") == (1 if historical else 2), "Unsupported stage-3 suite schema")
+    receipt.require(data.get("schema") == (1 if historical else 3), "Unsupported stage-3 suite schema")
     source = data.get("source_commit")
     receipt.require(isinstance(source, str) and receipt.HEX_COMMIT.fullmatch(source),
                     "Invalid suite commit")
@@ -74,6 +85,8 @@ def verify(root, manifest_path, *, historical=False):
     receipt.require(data.get("signed_efi_sha256") ==
                     build["artifacts"]["agentos.efi"],
                     "Suite signed image differs from its original build")
+    if not historical:
+        verify_kernel_evidence(root, data.get("kernel_evidence_sha256"))
     records = data.get("runs")
     receipt.require(isinstance(records, list) and len(records) == len(EXPECTED),
                     f"Suite must contain exactly {len(EXPECTED)} accepted VM runs")

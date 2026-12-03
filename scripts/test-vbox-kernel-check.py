@@ -1,4 +1,5 @@
 import importlib.util
+import io
 from pathlib import Path
 import struct
 import tempfile
@@ -11,6 +12,31 @@ spec.loader.exec_module(check)
 
 
 class KernelEvidence(unittest.TestCase):
+    def test_native_all_stop_consumes_both_events_before_selecting_bsp(self):
+        class Console:
+            data = bytearray(b"VBoxDbg> ")
+            log = io.BytesIO()
+            pending = iter((b"dbgf event/1: CPU 1 has halted! (other)\r\n"
+                            b"u: error: Too many disassembly failures: VERR_PAGE_TABLE_NOT_PRESENT\r\nVBoxDbg> ",
+                            b"dbgf event/0: CPU 0 has halted! (hwaccl)\r\nVBoxDbg> "))
+
+            def until(self, token, offset=0, seconds=15):
+                while token not in self.data[offset:]:
+                    self.data.extend(next(self.pending))
+
+        console = Console()
+        commands = []
+
+        class Wire:
+            def sendall(self, cmd):
+                commands.append(cmd)
+                if cmd == b"cpu 0\n":
+                    assert b"CPU 0 has halted!" in console.data and b"CPU 1 has halted!" in console.data
+                    console.data.extend(b"Changed CPU from 1 to 0.\r\nVBoxDbg> ")
+
+        check.Debugger(console, Wire(), 2).stop()
+        self.assertEqual(commands, [b"stop\n", b"cpu 0\n"])
+
     def test_core_reads_physical_load_range_and_rejects_truncation(self):
         header = bytearray(64)
         header[:7] = b"\x7fELF\x02\x01\x01"

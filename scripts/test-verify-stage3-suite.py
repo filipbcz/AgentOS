@@ -81,8 +81,17 @@ class SuiteTests(unittest.TestCase):
             self.observed[vm] = {**ordinary, "stage3_runtime":"staged"}
             pairs.append({"control": entry, "staged":
                           {"vm":vm,"sha256":suite.receipt.sha256(receipt_file)}})
-        self.summary.update(schema=2,runs=pairs)
+        self.summary.update(schema=3,runs=pairs)
         self.save()
+        with self.assertRaisesRegex(suite.receipt.EvidenceError, "Missing or modified external"):
+            self.verify(historical=False)
+        kernel = self.runs / "vbox-kernel-acceptance.json"
+        kernel.write_text("external fixture", encoding="utf-8")
+        self.summary["kernel_evidence_sha256"] = suite.receipt.sha256(kernel)
+        self.save()
+        replay = mock.patch.object(suite.subprocess, "run", return_value=subprocess.CompletedProcess([], 0))
+        self.addCleanup(replay.stop)
+        replay.start()
         self.assertEqual(self.verify(historical=False),13)
         signed = next(pair for pair in pairs if "staged" in pair)
         runtime = self.observed[signed["staged"]["vm"]]

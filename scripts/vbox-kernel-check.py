@@ -131,14 +131,18 @@ def snapshot(config, directory, point, bsp, host_ns, boot_info=None):
 
 
 class Debugger:
-    def __init__(self, console, wire):
-        self.console, self.wire = console, wire
+    def __init__(self, console, wire, cpus):
+        self.console, self.wire, self.cpus = console, wire, cpus
         console.until(b"VBoxDbg> ")
 
-    def command(self, command, seconds=15):
+    def send(self, command):
         offset = len(self.console.data)
         self.console.log.write(b"\n> " + command.encode() + b"\n")
         self.wire.sendall(command.encode() + b"\n")
+        return offset
+
+    def command(self, command, seconds=15):
+        offset = self.send(command)
         self.console.until(b"VBoxDbg> ", offset, seconds)
         result = bytes(self.console.data[offset:]).decode("ascii", errors="replace")
         require(re.search(r"(?im)^(?:error:|syntax error|unknown command|.*\bVERR_\w+)", result) is None,
@@ -146,7 +150,18 @@ class Debugger:
         return result
 
     def stop(self):
-        require("has halted!" in self.command("stop"), "No native all-stop event")
+        offset = self.send("stop")
+        events = [f"dbgf event/{i}: CPU {i} has halted!".encode() for i in range(self.cpus)]
+        for event in events:
+            self.console.until(event, offset, seconds=15)
+        last = max(self.console.data.index(event, offset) for event in events)
+        # DBGC reports a separate event and prompt for each vCPU. Its automatic
+        # disassembly can fail on a CPU that has not installed paging yet.
+        self.console.until(b"VBoxDbg> ", last, seconds=15)
+        require(all(self.console.data.count(event, offset) == 1 for event in events),
+                "Repeated native halt event")
+        require(re.search(r"Changed CPU from \d+ to 0\.", self.command("cpu 0")) is not None,
+                "Unable to select the VirtualBox BSP after all-stop")
 
     def reg(self, name):
         reply = self.command(f"r {name}")
@@ -226,7 +241,7 @@ def trial(start, template, case, console, directory, vm, port):
     config = dict(template)
     with socket.create_connection(("127.0.0.1", port), timeout=15) as wire, \
             (directory / "debugger.log").open("xb") as transcript:
-        debug = Debugger(start.Console(wire, transcript), wire)
+        debug = Debugger(start.Console(wire, transcript), wire, config["cpus"])
         console.until(b"KERNEL IMAGE BASE=", seconds=240)
         offset = console.data.index(b"KERNEL IMAGE BASE=")
         console.until(b"\r\n", offset)
@@ -369,7 +384,7 @@ def main():
         manifest.unlink(missing_ok=True)
         entries = []
         errors = []
-        for cpus in (1, 2):
+        for cpus in (2, 1):
             config = host_config(start, cpus)
             for case in (None, *FAULTS):
                 print(f"Running {cpus} vCPU: {case or 'PID 1 allocator'}", flush=True)
