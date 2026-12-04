@@ -22,12 +22,47 @@
 #define SYS_CHILD_AFTER      0x10013
 #define SYS_FORK             0x10014
 #define SYS_IPC_TRY_RECV     0x10015
-#define SYS_BOOT_PAUSE       0x10016
+/* 0x10016 is retired (historical boot pause); do not reuse. */
 #define SYS_WAIT_EVENTS_UNTIL 0x10017
 #define SYS_TIMER_STATS       0x10018
 #define SYS_IPC_TRY_SEND      0x10019
 #define SYS_VM_STATS          0x1001a
 #define SYS_SCHED_STATS       0x1001b
+#define SYS_WAIT_CHILD        0x1001c
+#define SYS_SPAWN_FLAGS       0x1001d
+#define SPAWN_STDIO_ONLY      1
+#define SPAWN_LIFETIME_SCOPE  2
+
+/* SYS_SPAWN(path, length): legacy ABI v2, 1..64 bytes, inherits all fd.
+ * RDX is unspecified and ignored, including nonzero values. Invalid lengths
+ * return -22. Existing binaries must keep exactly these semantics.
+ * SYS_SPAWN_FLAGS(path, length, flags): start a native executable from the VFS.
+ * A non-NUL-terminated path of 1..128 bytes is accepted. Flags=0 preserves
+ * inherited descriptors; SPAWN_STDIO_ONLY inherits exactly fd 0, 1, 2
+ * (including closed descriptors), never unrelated private handles.
+ * SPAWN_LIFETIME_SCOPE (may be combined with SPAWN_STDIO_ONLY) creates a
+ * child whose fork/spawn descendants belong to its lifetime scope even
+ * after ordinary adoption. Only a live unscoped parent can create one;
+ * nested scopes are rejected with -22. Ordinary spawn/fork inherits scope,
+ * cannot escape it, and retains the normal parent and reaper relationships.
+ * Killing the scoped leader requests termination of every remaining member;
+ * natural/fault exit of the leader also ends the scope. New registrations
+ * cannot escape a closing scope. Remaining nonleader members are detached
+ * and reclaimed by their owning CPUs, including uncollected exits. Other
+ * scopes and ordinary processes are unaffected. KILL still only accepts
+ * an owned child and its return acknowledges a request, not completion.
+ * TRY_WAIT/WAIT_CHILD(_UNTIL) on the scoped leader return its actual exit
+ * status only after all other scope members' resources have been reclaimed
+ * by their owner CPUs. The leader's own stack remains subject to ordinary
+ * deferred reclamation. A timeout does not consume its status. Killing an
+ * individual nonleader child retains ordinary adoption semantics.
+ * Credentials are always inherited. Unknown flags return -22; too long a
+ * path returns -36. Both calls return the new PID or a negative kernel error.
+ * SYS_WAIT_CHILD(pid, 0, 0) waits and collects an owned child's actual
+ * exit status without a clock or deadline. Already exited children are
+ * collected immediately. An absent/unowned/already collected child is -10;
+ * nonzero reserved arguments are -22. No polling and no artificial timeout.
+ */
 
 /* Native ELF ABI v2 replaces the former CPU-local time contract. The loader
  * rejects v1 ELF notes with -8 (ENOEXEC) before allocating a process; rebuild
@@ -78,9 +113,6 @@
  * Peer closure returns -32. No message is consumed/committed on failure.
  */
 
-/* SYS_BOOT_PAUSE(): only the original BSP PID 1, after collecting all
- * boot-test descendants, may park for the trusted-terminal handoff.
- * Resumption returns to the SAME process, with no PID reuse. */
 /* SYS_WAIT_EVENTS_UNTIL(fd_mask, boot_epoch_deadline_ms, 0): atomically
  * validates watched IPC descriptors, sleeps without userspace polling and
  * wakes on queued messages, endpoint EOF, any direct child exit or deadline.

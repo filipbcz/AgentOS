@@ -83,20 +83,20 @@ impl Handle {
             }
             _ => None,
         };
-        if let Some(addr) = dead { frames.release(Frame::from_owned_address(addr)); }
+        if let Some(addr) = dead { frames.release(Frame::from_owned_address(crate::ram_map::physicalAddress(addr))); }
     }
 }
 
 impl Descriptors {
     pub fn new(frames: &mut Frames<'_>) -> Option<Self> {
         let frame = frames.alloc()?;
-        let slots = frame.address() as *mut Handle;
+        let slots = crate::ram_map::ramAddress(frame.address()) as *mut Handle;
         for i in 0..SLOTS { unsafe { slots.add(i).write(Handle::Empty); } }
         unsafe { slots.add(1).write(Handle::Console); }
         Some(Self(frame))
     }
-    fn slots(&self) -> &[Handle; SLOTS] { unsafe { &*(self.0.address() as *const _) } }
-    fn slots_mut(&mut self) -> &mut [Handle; SLOTS] { unsafe { &mut *(self.0.address() as *mut _) } }
+    fn slots(&self) -> &[Handle; SLOTS] { unsafe { &*(crate::ram_map::ramAddress(self.0.address()) as *const _) } }
+    fn slots_mut(&mut self) -> &mut [Handle; SLOTS] { unsafe { &mut *(crate::ram_map::ramAddress(self.0.address()) as *mut _) } }
     fn handle(&self, fd: usize) -> Result<Handle, isize> {
         match self.slots().get(fd) { None | Some(Handle::Empty) => Err(-9), Some(&h) => Ok(h) }
     }
@@ -106,10 +106,23 @@ impl Descriptors {
 
     // Called once on a newly created child's table, before it becomes runnable.
     pub fn inherit(&mut self, aFrames: &mut Frames<'_>, parent: &Self) {
-        for (slot, &h) in self.slots_mut().iter_mut().zip(parent.slots()) { *slot = unsafe { h.retain(aFrames) }; }
+        self.inherit_prefix(aFrames, parent, SLOTS);
     }
 
-    // Attach only to the fresh shell, preserving the acceptance programs' fd0.
+    /// Child receives only descriptors 0, 1 and 2, including closed
+    /// descriptors. No private parent control socket, file or pipe escapes.
+    pub fn inherit_stdio(&mut self, aFrames: &mut Frames<'_>, parent: &Self) {
+        self.inherit_prefix(aFrames, parent, 3);
+    }
+
+    fn inherit_prefix(&mut self, aFrames: &mut Frames<'_>, parent: &Self, count: usize) {
+        for (index, (slot, &source)) in self.slots_mut().iter_mut().zip(parent.slots()).enumerate() {
+            let inherited = if index < count { unsafe { source.retain(aFrames) } } else { Handle::Empty };
+            unsafe { mem::replace(slot, inherited).release(aFrames); }
+        }
+    }
+
+    // Attach stdio to the fresh initial process before it can execute.
     // The session owner outlives all inherited descriptors and sleeping tasks.
     pub fn terminal(&mut self, terminal: *mut crate::tty::Terminal) -> Result<(), isize> {
         if !matches!(self.slots()[0], Handle::Empty) || !matches!(self.slots()[1], Handle::Console) ||
@@ -140,7 +153,7 @@ impl Descriptors {
     }
     pub fn open(&mut self, frames: &mut Frames<'_>, data: &'static [u8]) -> Result<usize, isize> {
         let fd = self.free_slots().next().ok_or(-24isize)?;
-        let p = frames.alloc().ok_or(-12isize)?.into_address() as *mut OpenFile;
+        let p = crate::ram_map::ramAddress(frames.alloc().ok_or(-12isize)?.into_address()) as *mut OpenFile;
         unsafe { p.write(OpenFile { data, offset: 0, refs: 1 }); }
         self.slots_mut()[fd] = Handle::File(p);
         Ok(fd)
@@ -153,7 +166,7 @@ impl Descriptors {
         let frame = frames.alloc_zeroed().ok_or(-12isize)?;
         let pair = (r as u64 | ((w as u64) << 32)).to_le_bytes();
         if let Err(error) = space.write(frames, output, &pair) { frames.release(frame); return Err(error); }
-        let address = frame.into_address();
+        let address = crate::ram_map::ramAddress(frame.into_address());
         let (first, second) = if socket {
             let p = address as *mut Channel;
             unsafe { (*p).initialize(frames); }

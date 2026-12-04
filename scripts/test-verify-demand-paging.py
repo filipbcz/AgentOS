@@ -32,18 +32,23 @@ def stats(aName, aRoot, aResident, aTables):
             f"DEMAND={aResident:016x} COPIES=0000000000000001 PROMOTES=0000000000000002")
 
 
-def block(aRoot):
+def block(aRoot, *, runtime=False):
     pChild = aRoot + 12
     pLines = [phase("BEGIN", aRoot), stats("BASE", aRoot, 32, 5),
               stats("TOUCH", aRoot, 36, 8), phase("IO", aRoot),
               phase("CHILD", aRoot, pChild),
               f"AGENTOS USER EXIT PID={pChild:016x} CR3=0000000000400000 STATUS=0000000000000000",
               phase("REAPS", aRoot, pChild)]
-    for pKind, pAddress, pError in (
+    protections = [
         ("GUARD", 0x10000000000 - 5 * 4096, 4),
         ("NX", 0x8001200000, 20),
         ("RO", 0x8000420009, 6),
-    ):
+    ]
+    if runtime:
+        base = 0x8001200000 - 14 * 1024 * 1024
+        protections += [("BADRSP-DEMAND", base + 13 * 1024 * 1024, 4),
+                        ("BADRSP-COW", base, 7)]
+    for pKind, pAddress, pError in protections:
         pChild += 1
         pLines += [phase(pKind, aRoot, 0, pAddress),
                    f"AGENTOS USER FAULT PID={pChild:016x} PARENT={aRoot:016x} "
@@ -73,7 +78,7 @@ class DemandEvidenceTests(unittest.TestCase):
             gProcess.verify(pLog, list(range(pCpus)))
             gCow.verify(pLog, pCpus)
             gOrphans.verify(pLog, pCpus)
-            gSupervisor.verify(pLog, pCpus)
+            gSupervisor.verify_absent(pLog)
 
     def testMissingAndDuplicatedEvidenceIsRejected(self):
         pLines = scenario().splitlines()

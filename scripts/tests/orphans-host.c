@@ -6,7 +6,7 @@
 #include "../../user/abi.h"
 static long mock_call(long,long,long,long);
 #define os_call mock_call
-#include "../../user/orphans.c"
+#include "historical-orphans.c"
 #undef os_call
 static char log_text[2048];
 static int used, writes, spawn, waited, killed, reaped, fail_write, fail_spawn, fail_wait, hide_child, deny_kill, bad_status;

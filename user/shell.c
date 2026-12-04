@@ -1,25 +1,15 @@
 #include "abi.h"
 #include "service_protocol.h"
+#include "write_all.h"
 int manager_connect(void);
-int manager_command(unsigned op,unsigned service);
+int manager_command(unsigned op,const char *aName);
 
-enum { commandCapacity = 256, inputChunk = 64, outputChunk = 256 };
+enum { commandCapacity = 256 };
 
 static unsigned textLength(const char *aText) {
     unsigned pLength = 0;
     while (aText[pLength]) pLength++;
     return pLength;
-}
-
-static int writeAll(const char *aData, unsigned aLength) {
-    while (aLength) {
-        unsigned pCount = aLength < outputChunk ? aLength : outputChunk;
-        long pWritten = os_call(SYS_WRITE, 1, (long)aData, pCount);
-        if (pWritten <= 0 || (unsigned long)pWritten > pCount) return 0;
-        aData += pWritten;
-        aLength -= (unsigned)pWritten;
-    }
-    return 1;
 }
 
 static int writeText(const char *aText) { return writeAll(aText, textLength(aText)); }
@@ -75,7 +65,13 @@ static int measureIdle(void) {
         unsigned long fVersion, fMonotonicMs, fTimerIrqs, fIdleTimerIrqs;
     } pBefore, pAfter;
     _Static_assert(sizeof(struct timerSample)==32,"native timer statistics v2");
-    long pResult=os_call(SYS_TIMER_STATS,(long)&pBefore,sizeof(pBefore),0);
+    // Let the console render the input before sampling the idle interval.
+    // The following five seconds still include all scheduler activity.
+    const long pNow=os_call(SYS_MONOTONIC_MS,0,0,0);
+    if (pNow<0 || pNow>0x7fffffffffffffffL-1000) return writeError("idle: invalid clock",-5);
+    long pResult=os_call(SYS_SLEEP_UNTIL,pNow+1000,0,0);
+    if (pResult!=0) return writeError("idle: wait failed",pResult);
+    pResult=os_call(SYS_TIMER_STATS,(long)&pBefore,sizeof(pBefore),0);
     if (pResult<0) return writeError("idle: statistics failed",pResult);
     if (pBefore.fVersion!=2 || pBefore.fMonotonicMs>0x7fffffffffffffffUL-5000)
         return writeError("idle: invalid clock",-5);
@@ -98,6 +94,22 @@ static int measureIdle(void) {
     return writeAll(pLine,sizeof(pLine)-1);
 }
 
+// Foreground native programs use the ordinary process interface. Only
+// stdio is inherited: the parent's service-manager authority stays private.
+static int runProgram(const char *aPath) {
+    long pPid = os_call(SYS_SPAWN_FLAGS, (long)aPath, textLength(aPath), SPAWN_STDIO_ONLY);
+    if (pPid <= 0) return writeError("run: spawn failed", pPid < 0 ? pPid : -5) ? 1 : -1;
+    long pStatus = os_call(SYS_WAIT_CHILD, pPid, 0, 0);
+    if (pStatus < 0) {
+        // The child's lifetime is uncertain. Do not read the same terminal
+        // while the foreground child may own its input; PID1 reaps orphans.
+        (void)writeError("run: wait failed", pStatus);
+        return -1;
+    }
+    return writeText("exit status ") && writeNumber((unsigned long)pStatus) &&
+           writeText("\r\n") ? 1 : -1;
+}
+
 // Returns 1 to continue, 0 for an explicit exit and -1 after an output failure.
 static int executeLine(char *aLine) {
     char *pCommand = skipSpaces(aLine);
@@ -115,8 +127,15 @@ static int executeLine(char *aLine) {
         char *pRest = pEnd;
         if (*pEnd) { *pEnd = 0; pRest = skipSpaces(pEnd + 1); }
         pOk = !*pArgs || *pRest ? writeText("usage: cat PATH\r\n") : catFile(pArgs);
+    } else if (equals(pCommand, "run")) {
+        char *pEnd = pArgs;
+        while (*pEnd && !isSpace(*pEnd)) pEnd++;
+        char *pRest = pEnd;
+        if (*pEnd) { *pEnd = 0; pRest = skipSpaces(pEnd + 1); }
+        if (!*pArgs || *pRest) return writeText("usage: run PATH\r\n") ? 1 : -1;
+        return runProgram(pArgs);
     } else if (equals(pCommand, "services") && !*pArgs) {
-        pOk = manager_command(SVC_OP_STATUS,0xffff);
+        pOk = manager_command(SVC_OP_STATUS,0);
     } else if (equals(pCommand, "idle") && !*pArgs) {
         pOk = measureIdle();
     } else if (equals(pCommand, "service")) {
@@ -128,19 +147,19 @@ static int executeLine(char *aLine) {
         while (*pArgs && !isSpace(*pArgs)) pArgs++;
         if (*pArgs) *pArgs++ = 0;
         pArgs = skipSpaces(pArgs);
-        unsigned pService=equals(pName,"core")?SVC_CORE:
-            equals(pName,"flaky")?SVC_FLAKY:SVC_COUNT;
         unsigned pOperation=equals(pVerb,"start")?SVC_OP_START:
             equals(pVerb,"stop")?SVC_OP_STOP:
-            equals(pVerb,"restart")?SVC_OP_RESTART:0;
-        pOk = pService>=SVC_SHELL || !pOperation || *pArgs ?
-            writeText("usage: service start|stop|restart core|flaky\r\n") :
-            manager_command(pOperation,pService);
+            equals(pVerb,"restart")?SVC_OP_RESTART:
+            equals(pVerb,"status")?SVC_OP_STATUS:SVC_OP_READY;
+        pOk = !svcNameValid(pName,textLength(pName)) || pOperation==SVC_OP_READY || *pArgs ?
+            writeText("usage: service start|stop|restart|status NAME\r\n") :
+            manager_command(pOperation,pName);
     } else if (equals(pCommand, "help") && !*pArgs) {
         pOk = writeText("help       List commands\r\npid        Show process ID\r\n"
                        "echo TEXT  Print text\r\ncat PATH   Read an initramfs file\r\n"
+                       "run PATH   Run a native program\r\n"
                        "services   Show service registry\r\n"
-                       "service start|stop|restart core|flaky\r\n"
+                       "service start|stop|restart|status NAME\r\n"
                        "idle       Measure timer wakeups over 5 seconds\r\n"
                        "exit       Close the shell\r\n");
     } else if (equals(pCommand, "pid") && !*pArgs) {
@@ -164,11 +183,11 @@ static int finishLine(char *aLine, unsigned aLength, int aRejected) {
     return executeLine(aLine);
 }
 
-// TTY supplies canonical LF-terminated input. The extra framing here handles
-// short reads and preserves command boundaries if stdin later becomes a pipe.
+// Read exactly up to the command boundary, also for redirected stdin.
+// Never read ahead bytes intended for a foreground program.
 int runShell(void) {
     char pLine[commandCapacity];
-    char pInput[inputChunk];
+    char pInput[1];
     unsigned pUsed = 0;
     int pRejected = 0;
     if (!manager_connect()) return 2;

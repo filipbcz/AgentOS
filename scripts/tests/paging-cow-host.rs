@@ -3,6 +3,9 @@
 //! Every page table and data leaf uses the same actual pointer-walk code.
 // lowerCamelCase follows the project's naming convention in this harness.
 #![allow(dead_code, non_snake_case)]
+
+#[path = "../../kernel/ram_map.rs"]
+mod ram_map;
 use std::{marker::PhantomData, ptr};
 
 pub struct BootInfo {
@@ -16,8 +19,12 @@ mod acpi {
     pub struct Platform {
         pub lapic: usize, pub hpet: usize, pub io_apics: [Io; 1], pub io_count: usize,
     }
+    impl Platform { pub fn pm_timer_mmio(&self) -> Option<usize> { None } }
 }
 mod frames {
+    // The mock replaces physical allocation only; keep the production
+    // four-level identity limit available to the actual paging module.
+    pub const IDENTITY_LIMIT: usize = 1 << 47;
     use super::*;
     #[repr(align(4096))]
     pub struct Page([u8;4096]);
@@ -49,9 +56,21 @@ mod frames {
             self.counts[i]=1;
             Some(Frame(self.pool[i].0.as_ptr() as usize))
         }
+        pub fn alloc_user_frame(&mut self) -> Option<Frame> { self.alloc() }
+        pub fn alloc_user_zeroed(&mut self) -> Option<Frame> { self.alloc_zeroed() }
         pub fn alloc_zeroed(&mut self)->Option<Frame> {
             let frame=self.alloc()?;
             unsafe {ptr::write_bytes(frame.0 as *mut u8,0,4096);}
+            Some(frame)
+        }
+        // Bootstrap paging install is not invoked by these pointer-walk
+        // host tests. Respect the real address constraint if called.
+        pub fn alloc_zeroed_below(&mut self, max_address:u64)->Option<Frame> {
+            let frame=self.alloc_zeroed()?;
+            if (frame.address() as u64).checked_add(4095).map_or(true,|end|end>max_address) {
+                self.release(frame);
+                return None;
+            }
             Some(frame)
         }
         pub fn retain(&mut self,addr:usize)->Option<()> {
@@ -76,7 +95,7 @@ mod frames {
 mod stack;
 #[path="../../kernel/paging.rs"]
 mod paging;
-use paging::{UserSpace, USER_BASE};
+use paging::{UserSpace, USER_BASE, USER_END};
 
 fn setup()->(frames::Frames<'static>,usize,UserSpace) {
     let mut frames=frames::Frames::new(96);
@@ -515,4 +534,231 @@ fn residentVisitorEnumeratesOnlyPrivateTablesAndDataAndStopsOnFailure() {
     pFrames.release(pUnrelated);
     unsafe {pSpace.release(&mut pFrames);}
     assert_eq!(pFrames.used(),1);
+}
+
+#[test]
+fn highPciBarIsNotIdentityMappedIntoPrivateUserSpace() {
+    const physical: usize = 0x0000_00c0_0000_0000;
+    const addressMask: u64 = 0x000f_ffff_ffff_f000;
+    const flags: u64 = (1 << 63) | 0x1b; // NX, supervisor, writable, UC
+    let mut frames = frames::Frames::new(32);
+    let root = frames.alloc_zeroed().unwrap().into_address();
+    let va = unsafe { paging::map_device_window(root, &mut frames, physical, 2).unwrap() };
+    assert_eq!(va, 0xffff_9000_0000_0000 + physical);
+    assert_eq!(unsafe { (root as *const u64).add(1).read() }, 0);
+    let count = frames.used();
+    assert_eq!(unsafe { paging::map_device_window(root, &mut frames, physical, 2) }, Some(va));
+    assert_eq!(frames.used(), count);
+    let user = unsafe { UserSpace::new(&mut frames, root).unwrap() };
+    let leaf = |mut table: usize, va: usize| unsafe {
+        for shift in [39, 30, 21] {
+            let entry = (table as *const u64).add((va >> shift) & 511).read();
+            assert_eq!(entry & 7, 3);
+            table = (entry & addressMask) as usize;
+        }
+        (table as *mut u64).add((va >> 12) & 511)
+    };
+    for i in 0..2 {
+        let address = va + i * 4096;
+        let entry = unsafe { leaf(root, address).read() };
+        assert_eq!(entry, (physical + i * 4096) as u64 | flags);
+        assert_eq!(unsafe { leaf(user.root, address).read() }, entry);
+    }
+    // The same numeric address remains usable as an ordinary private user VA.
+    let frame = unsafe { user.map(&mut frames, physical, true, false).unwrap() };
+    assert_ne!(frame, physical);
+    assert!(user.read(&mut frames, va, &mut [0u8; 1]).is_err());
+    unsafe { user.release(&mut frames); }
+    assert_eq!(frames.used(), count);
+    // Existing A/D bits don't create a false conflict. A cached or user leaf
+    // is a real conflict and may never be silently widened/retyped.
+    unsafe {
+        *leaf(root, va) |= (1 << 5) | (1 << 6);
+        assert_eq!(paging::map_device_window(root, &mut frames, physical, 2), Some(va));
+        *leaf(root, va + 4096) &= !(1 << 4);
+        assert!(paging::map_device_window(root, &mut frames, physical, 2).is_none());
+    }
+    assert_eq!(frames.used(), count);
+}
+
+#[test]
+fn deviceWindowRollsBackAllocationAndRejectsInvalidRanges() {
+    // Cross a PT boundary so the second page requires another table.
+    let physical = USER_BASE + 0x1ff000;
+    for budget in 0..4 {
+        let mut frames = frames::Frames::new(16);
+        let root = frames.alloc_zeroed().unwrap().into_address();
+        frames.allow(budget);
+        assert!(unsafe { paging::map_device_window(root, &mut frames, physical, 2) }.is_none());
+        assert_eq!(frames.used(), 1);
+        assert!(unsafe { core::slice::from_raw_parts(root as *const u64, 512) }
+                .iter().all(|&value| value == 0));
+    }
+    let mut frames = frames::Frames::new(16);
+    let root = frames.alloc_zeroed().unwrap().into_address();
+    for (pa, pages) in [(0, 1), (physical + 1, 1), (physical, 0), (physical, 17),
+                        (USER_BASE - 4096, 2), (1usize << 44, 1), (usize::MAX - 4095, 2)] {
+        assert!(unsafe { paging::map_device_window(root, &mut frames, pa, pages) }.is_none());
+        assert_eq!(frames.used(), 1);
+    }
+    // An existing identity-mapped high physical page must not receive an
+    // uncached alias: even a cached mapping with a different VA is unsafe.
+    let pdpt = frames.alloc_zeroed().unwrap().into_address();
+    let pd = frames.alloc_zeroed().unwrap().into_address();
+    let pt = frames.alloc_zeroed().unwrap().into_address();
+    unsafe {
+        (root as *mut u64).add(1).write(pdpt as u64 | 3);
+        (pdpt as *mut u64).write(pd as u64 | 3);
+        (pd as *mut u64).write(pt as u64 | 3);
+        (pt as *mut u64).write(USER_BASE as u64 | 3);
+        assert!(paging::map_device_window(root, &mut frames, USER_BASE, 1).is_none());
+    }
+    assert_eq!(frames.used(), 4);
+    assert_eq!(unsafe { (root as *const u64).add(288).read() }, 0);
+}
+
+#[test]
+fn lowDeviceWindowKeepsExistingIdentityConvention() {
+    let mut frames = frames::Frames::new(16);
+    let root = frames.alloc_zeroed().unwrap().into_address();
+    assert_eq!(unsafe { paging::map_device_window(root, &mut frames, 0xf0000000, 2) },
+               Some(0xf0000000));
+    let count = frames.used();
+    assert_eq!(unsafe { paging::map_device_window(root, &mut frames, 0xf0000000, 2) },
+               Some(0xf0000000));
+    assert_eq!(frames.used(), count);
+    assert_eq!(unsafe { (root as *const u64).add(1).read() }, 0);
+}
+
+#[test]
+fn bootstrapPagingNormalizesInheritedContexts() {
+    const PAE: usize = 1 << 5;
+    const PGE: usize = 1 << 7;
+    const PCIDE: usize = 1 << 17;
+    const LA57: usize = 1 << 12;
+    const OTHER: usize = (1 << 9) | (1 << 10) | (1 << 20);
+    // A real CR3 physical base may be above 4 GiB. Preserve every address
+    // bit in the inherited root, including when the PCID contains PWT/PCD.
+    const ROOT: usize = 0x1234_5678_9000;
+    for flags in [0, PGE, PCIDE, PGE | PCIDE] {
+        for low in [0, 1, 8, 16, 24, 0xabc, 0xfff] {
+            let old = ROOT | low;
+            let expected = if flags & PCIDE != 0 && low != 0 { Some(ROOT) } else { None };
+            assert_eq!(paging::bootstrapPagingControl(PAE | OTHER | flags, old),
+                       Some((PAE | OTHER, expected)));
+        }
+    }
+    // No new four-level CR3 may be installed in a five-level context;
+    // the chosen four-level paging model also requires PAE.
+    for flags in [0, PGE, PCIDE, PGE | PCIDE] {
+        assert_eq!(paging::bootstrapPagingControl(PAE | LA57 | flags, ROOT), None);
+        assert_eq!(paging::bootstrapPagingControl(OTHER | flags, ROOT), None);
+    }
+}
+
+#[test]
+fn runtimePagingEnablesOnlyEnumeratedSupervisorProtections() {
+    const SMEP: usize = 1 << 20;
+    const SMAP: usize = 1 << 21;
+    const CLEAR: usize = (1 << 8) | (1 << 16) | (1 << 18);
+    const KEEP: usize = 0x620;
+    for inherited in [0, SMEP, SMAP, SMEP | SMAP] {
+        for (features, expected) in [(None, 0), (Some(0), 0),
+            (Some(1 << 7), SMEP), (Some(1 << 20), SMAP),
+            (Some((1 << 7) | (1 << 20)), SMEP | SMAP),
+            (Some(u32::MAX), SMEP | SMAP)] {
+            assert_eq!(paging::runtimePagingControl(KEEP | CLEAR | inherited, features),
+                       KEEP | expected);
+        }
+    }
+}
+
+#[test]
+fn invalidUserReturnStackCannotCommitDemandOrCowBeforeRetry() {
+    let (mut pFrames,pRoot,pParent)=setup();
+    let pVa=USER_BASE+0x3000;
+    unsafe {pParent.reserve(pVa,4096,&[],true,false).unwrap();}
+    let pInvalid=[1usize<<47,(1usize<<47)+1,0xffff800000000000,usize::MAX];
+    let pBefore=pFrames.used();
+    let pStats=pParent.stats();
+    for pRsp in pInvalid {
+        assert!(!paging::userReturnStack(pRsp));
+        assert!(!paging::retryUserPageFault(pRsp,||unsafe {
+            pParent.resolveFault(&mut pFrames,pVa,4).is_ok()
+        }));
+        assert_eq!(pFrames.used(),pBefore);
+        assert_eq!(pParent.stats(),pStats);
+    }
+    for pRsp in [0,USER_BASE,USER_END-1,(1usize<<47)-1] {
+        assert!(paging::userReturnStack(pRsp));
+        assert!(!paging::retryUserPageFault(pRsp,||false));
+    }
+    assert!(paging::retryUserPageFault(USER_END-16,||unsafe {
+        pParent.resolveFault(&mut pFrames,pVa,4).is_ok()
+    }));
+    pParent.write(&mut pFrames,pVa,b"parent").unwrap();
+    let pChild=unsafe {pParent.fork_cow(&mut pFrames,pRoot).unwrap()};
+    let pBefore=pFrames.used();
+    let pStats=pChild.stats();
+    for pRsp in pInvalid {
+        assert!(!paging::retryUserPageFault(pRsp,||unsafe {
+            pChild.resolveFault(&mut pFrames,pVa,7).is_ok()
+        }));
+        assert_eq!(pFrames.used(),pBefore);
+        assert_eq!(pChild.stats(),pStats);
+    }
+    assert!(paging::retryUserPageFault(USER_END-16,||unsafe {
+        pChild.resolveFault(&mut pFrames,pVa,7).is_ok()
+    }));
+    pChild.write(&mut pFrames,pVa,b"child!").unwrap();
+    let mut pActual=[0;6];
+    pParent.read(&mut pFrames,pVa,&mut pActual).unwrap();
+    assert_eq!(&pActual,b"parent");
+    pChild.read(&mut pFrames,pVa,&mut pActual).unwrap();
+    assert_eq!(&pActual,b"child!");
+    unsafe {pChild.release(&mut pFrames);pParent.release(&mut pFrames);}
+    assert_eq!(pFrames.used(),1);
+}
+
+#[test]
+fn highRamPageTablesDoNotOccupyPrivateUserSlot() {
+    let mut frames=frames::Frames::new(96);
+    let root=frames.alloc_zeroed().unwrap().into_address();
+    let samples=[ram_map::HIGH_START,USER_BASE-4096,USER_BASE,USER_END-4096,USER_END,
+                 ram_map::HIGH_END-4096,ram_map::HIGH_END];
+    unsafe {
+        {
+            let mut tables=paging::Tables {root,frames:&mut frames};
+            for &physical in &samples {
+                tables.ram(physical,4096).unwrap();
+            }
+        }
+        assert_eq!((root as *const u64).add(1).read(),0);
+        let user=UserSpace::new(&mut frames,root).unwrap();
+        let walk=|mut node:usize,va:usize| -> u64 {
+            for shift in [39,30,21] {
+                let entry=(node as *const u64).add((va>>shift)&511).read();
+                if entry==0 {return 0;}
+                assert_eq!(entry&7,3);
+                node=(entry&0x000f_ffff_ffff_f000) as usize;
+            }
+            (node as *const u64).add((va>>12)&511).read()
+        };
+        for physical in samples {
+            let alias=ram_map::mappedAddress(physical);
+            let expected=physical as u64 | 3 | (1u64<<63);
+            assert_eq!(walk(root,alias),expected);
+            assert_eq!(walk(user.root,alias),expected);
+        }
+        assert_eq!(walk(root,USER_BASE),0);
+        user.map(&mut frames,USER_BASE,true,false).unwrap();
+        user.write(&mut frames,USER_BASE,b"private").unwrap();
+        let mut data=[0u8;7];
+        user.read(&mut frames,USER_BASE,&mut data).unwrap();
+        assert_eq!(&data,b"private");
+        assert_ne!(get_page(&user,USER_BASE),USER_BASE);
+        assert_eq!(walk(user.root,ram_map::mappedAddress(USER_BASE)),USER_BASE as u64|3|(1u64<<63));
+        assert!(paging::map_device_window(root,&mut frames,USER_BASE,1).is_none());
+        assert!(paging::map_device_window(root,&mut frames,ram_map::HIGH_START,1).is_none());
+    }
 }

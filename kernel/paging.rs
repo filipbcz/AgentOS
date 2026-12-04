@@ -2,8 +2,9 @@
 //! The owner CPU serializes updates with IRQs masked; frame allocation and
 //! COW reference changes also hold SharedFrames. Processes do not migrate yet.
 #![allow(non_snake_case)]
-use crate::{frames::{ram, Frame, Frames}, BootInfo};
+use crate::{frames::{ram, Frame, Frames, IDENTITY_LIMIT}, BootInfo};
 use core::{arch::{asm, x86_64::__cpuid}, ptr};
+use crate::ram_map::{self, ramAddress};
 
 const PAGE: usize = 4096;
 const PRESENT: u64 = 1;
@@ -19,6 +20,23 @@ const ENOEXEC: isize = -8;
 pub const USER_BASE: usize = 1 << 39;
 pub const USER_END: usize = 2 << 39;
 pub const MAX_REGIONS: usize = 64;
+
+/// All native user returns use the lower canonical half in four-level
+/// paging. RSP need not itself be mapped (a subsequent user access may
+/// fault), but IRETQ must never consume a noncanonical or supervisor RSP.
+pub(super) fn userReturnStack(aRsp: usize) -> bool { aRsp < IDENTITY_LIMIT }
+
+/// A recoverable demand/COW fault must still have a returnable CPU frame.
+/// Check before allocating or modifying any user page, not after the pager
+/// has already committed changes and decided to retry the instruction.
+pub(super) fn retryUserPageFault(aRsp: usize, aResolve: impl FnOnce() -> bool) -> bool {
+    userReturnStack(aRsp) && aResolve()
+}
+// Permanent supervisor-only PCI MMIO window, disjoint from slot 1 (users)
+// and slot 256 (guarded stacks). Map only explicitly claimed device pages.
+const DEVICE_BASE: usize = 0xffff_9000_0000_0000;
+const DEVICE_PHYS_LIMIT: usize = 1 << 44; // first 16 TiB of device physical space
+const MAX_DEVICE_PAGES: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Region {
@@ -53,11 +71,11 @@ pub struct UserSpace { pub root: usize, fMetadata: usize }
 
 impl UserSpace {
     pub unsafe fn new(aFrames: &mut Frames<'_>, aKernel: usize) -> Option<Self> {
-        if *((aKernel as *const u64).add(1)) != 0 { return None; }
+        if *((ramAddress(aKernel) as *const u64).add(1)) != 0 { return None; }
         let pRoot = aFrames.alloc()?;
         let Some(pMetadata) = aFrames.alloc_zeroed() else { aFrames.release(pRoot); return None; };
-        ptr::copy_nonoverlapping(aKernel as *const u64, pRoot.address() as *mut u64, 512);
-        (pMetadata.address() as *mut Regions).write(Regions {
+        ptr::copy_nonoverlapping(ramAddress(aKernel) as *const u64, ramAddress(pRoot.address()) as *mut u64, 512);
+        (ramAddress(pMetadata.address()) as *mut Regions).write(Regions {
             fCount: 0, fDemandPages: 0, fCowCopies: 0, fCowPromotions: 0,
             fRegions: [Region::EMPTY; MAX_REGIONS],
         });
@@ -75,7 +93,7 @@ impl UserSpace {
         if aLength == 0 || aStart < USER_BASE || pEnd > USER_END ||
            aContents.len() > aLength || (aWrite && aExecute) { return Err(ENOEXEC); }
         let pRegion = Region { fStart: aStart, fEnd: pEnd, fContents: aContents, fWrite: aWrite, fExecute: aExecute };
-        let pMetadata = &mut *(self.fMetadata as *mut Regions);
+        let pMetadata = &mut *(ramAddress(self.fMetadata) as *mut Regions);
         if pMetadata.fCount == MAX_REGIONS || pMetadata.fRegions[..pMetadata.fCount].iter().any(|pOther|
             pRegion.firstPage() < pOther.pageEnd() && pOther.firstPage() < pRegion.pageEnd()) { return Err(ENOEXEC); }
         pMetadata.fRegions[pMetadata.fCount] = pRegion;
@@ -84,7 +102,7 @@ impl UserSpace {
     }
 
     fn region(&self, aVa: usize) -> Option<Region> {
-        let pMetadata = unsafe { &*(self.fMetadata as *const Regions) };
+        let pMetadata = unsafe { &*(ramAddress(self.fMetadata) as *const Regions) };
         pMetadata.fRegions[..pMetadata.fCount].iter().copied()
             .find(|pRegion| pRegion.firstPage() <= aVa && aVa < pRegion.pageEnd())
     }
@@ -94,15 +112,15 @@ impl UserSpace {
     pub unsafe fn fork_cow(&self, aFrames: &mut Frames<'_>, aKernel: usize) -> Result<Self, isize> {
         unsafe fn copyBranch(aFrames: &mut Frames<'_>, aFrom: usize, aTo: usize, aLevel: u8) -> Option<()> {
             for pIndex in 0..512 {
-                let pValue = *((aFrom as *const u64).add(pIndex));
+                let pValue = *((ramAddress(aFrom) as *const u64).add(pIndex));
                 if pValue & PRESENT == 0 { continue; }
                 if aLevel == 1 {
                     aFrames.retain((pValue & ADDRESS) as usize)?;
                     let pFlags = if pValue & WRITE != 0 { (pValue & !WRITE) | COW } else { pValue };
-                    *((aTo as *mut u64).add(pIndex)) = pFlags;
+                    *((ramAddress(aTo) as *mut u64).add(pIndex)) = pFlags;
                 } else {
                     let pBranch = aFrames.alloc_zeroed()?.into_address();
-                    *((aTo as *mut u64).add(pIndex)) = pBranch as u64 | (pValue & !ADDRESS);
+                    *((ramAddress(aTo) as *mut u64).add(pIndex)) = pBranch as u64 | (pValue & !ADDRESS);
                     copyBranch(aFrames, (pValue & ADDRESS) as usize, pBranch, aLevel-1)?;
                 }
             }
@@ -110,7 +128,7 @@ impl UserSpace {
         }
         unsafe fn protectBranch(aTable: usize, aLevel: u8) {
             for pIndex in 0..512 {
-                let pEntry = (aTable as *mut u64).add(pIndex);
+                let pEntry = (ramAddress(aTable) as *mut u64).add(pIndex);
                 let pValue = *pEntry;
                 if pValue & PRESENT == 0 { continue; }
                 if aLevel == 1 {
@@ -119,17 +137,17 @@ impl UserSpace {
             }
         }
         let pChild = Self::new(aFrames, aKernel).ok_or(ENOMEM)?;
-        ptr::copy_nonoverlapping(self.fMetadata as *const Regions, pChild.fMetadata as *mut Regions, 1);
-        let pMetadata = &mut *(pChild.fMetadata as *mut Regions);
+        ptr::copy_nonoverlapping(ramAddress(self.fMetadata) as *const Regions, ramAddress(pChild.fMetadata) as *mut Regions, 1);
+        let pMetadata = &mut *(ramAddress(pChild.fMetadata) as *mut Regions);
         pMetadata.fDemandPages = 0;
         pMetadata.fCowCopies = 0;
         pMetadata.fCowPromotions = 0;
-        let pOriginal = *((self.root as *const u64).add(1));
+        let pOriginal = *((ramAddress(self.root) as *const u64).add(1));
         if pOriginal & PRESENT != 0 {
             let Some(pFirst) = aFrames.alloc_zeroed() else { pChild.release(aFrames); return Err(ENOMEM); };
-            *((pChild.root as *mut u64).add(1)) = pFirst.into_address() as u64 | (pOriginal & !ADDRESS);
+            *((ramAddress(pChild.root) as *mut u64).add(1)) = pFirst.into_address() as u64 | (pOriginal & !ADDRESS);
             if copyBranch(aFrames, (pOriginal & ADDRESS) as usize,
-                          (*((pChild.root as *const u64).add(1)) & ADDRESS) as usize, 3).is_none() {
+                          (*((ramAddress(pChild.root) as *const u64).add(1)) & ADDRESS) as usize, 3).is_none() {
                 pChild.release(aFrames);
                 return Err(ENOMEM);
             }
@@ -146,11 +164,11 @@ impl UserSpace {
         if !(USER_BASE..USER_END).contains(&aVa) { return None; }
         let mut pNode = self.root;
         for pShift in [39, 30, 21] {
-            let pValue = *((pNode as *const u64).add((aVa >> pShift) & 511));
+            let pValue = *((ramAddress(pNode) as *const u64).add((aVa >> pShift) & 511));
             if pValue & (PRESENT | USER) != (PRESENT | USER) { return None; }
             pNode = (pValue & ADDRESS) as usize;
         }
-        Some((pNode as *mut u64).add((aVa >> 12) & 511))
+        Some((ramAddress(pNode) as *mut u64).add((aVa >> 12) & 511))
     }
 
     unsafe fn resolveCow(&self, aFrames: &mut Frames<'_>, aVa: usize) -> Result<bool, isize> {
@@ -161,13 +179,13 @@ impl UserSpace {
         let pOld = (pPrevious & ADDRESS) as usize;
         let pCount = aFrames.references(pOld).ok_or(EFAULT)?;
         let pAddress = if pCount == 1 { pOld } else {
-            let pFresh = aFrames.alloc().ok_or(ENOMEM)?.into_address();
-            ptr::copy_nonoverlapping(pOld as *const u8, pFresh as *mut u8, PAGE);
+            let pFresh = aFrames.alloc_user_frame().ok_or(ENOMEM)?.into_address();
+            ptr::copy_nonoverlapping(ramAddress(pOld) as *const u8, ramAddress(pFresh) as *mut u8, PAGE);
             pFresh
         };
         *pLeaf = ((pPrevious & !ADDRESS) & !COW) | WRITE | pAddress as u64;
         if pCount > 1 { aFrames.release(Frame::from_owned_address(pOld)); }
-        let pMetadata = &mut *(self.fMetadata as *mut Regions);
+        let pMetadata = &mut *(ramAddress(self.fMetadata) as *mut Regions);
         if pCount > 1 { pMetadata.fCowCopies = pMetadata.fCowCopies.saturating_add(1); }
         else { pMetadata.fCowPromotions = pMetadata.fCowPromotions.saturating_add(1); }
         #[cfg(not(test))]
@@ -201,7 +219,7 @@ impl UserSpace {
         let mut pNode = self.root;
         let pResult = (|| {
             for pShift in [39, 30, 21] {
-                let pEntry = (pNode as *mut u64).add((pPage >> pShift) & 511);
+                let pEntry = (ramAddress(pNode) as *mut u64).add((pPage >> pShift) & 511);
                 let pValue = *pEntry;
                 if pValue == 0 {
                     let pAddress = aFrames.alloc_zeroed().ok_or(ENOMEM)?.into_address();
@@ -216,14 +234,14 @@ impl UserSpace {
                     pNode = (pValue & ADDRESS) as usize;
                 }
             }
-            let pLeaf = (pNode as *mut u64).add((pPage >> 12) & 511);
+            let pLeaf = (ramAddress(pNode) as *mut u64).add((pPage >> 12) & 511);
             if *pLeaf != 0 { return Err(EFAULT); }
-            let pData = aFrames.alloc_zeroed().ok_or(ENOMEM)?.into_address();
+            let pData = aFrames.alloc_user_zeroed().ok_or(ENOMEM)?.into_address();
             let pStart = pPage.max(pRegion.fStart);
             let pStop = (pPage+PAGE).min(pRegion.fStart+pRegion.fContents.len());
             if pStart < pStop {
                 ptr::copy_nonoverlapping(pRegion.fContents.as_ptr().add(pStart-pRegion.fStart),
-                    (pData+pStart-pPage) as *mut u8, pStop-pStart);
+                    ramAddress((pData+pStart-pPage)) as *mut u8, pStop-pStart);
             }
             *pLeaf = pData as u64 | USER | PRESENT | (if pRegion.fWrite { WRITE } else { 0 }) |
                 (if pRegion.fExecute { 0 } else { NX });
@@ -234,7 +252,7 @@ impl UserSpace {
             for &pTable in pTables[..pTableCount].iter().rev() { aFrames.release(Frame::from_owned_address(pTable)); }
             return pResult;
         }
-        let pMetadata = &mut *(self.fMetadata as *mut Regions);
+        let pMetadata = &mut *(ramAddress(self.fMetadata) as *mut Regions);
         pMetadata.fDemandPages = pMetadata.fDemandPages.saturating_add(1);
         #[cfg(not(test))]
         asm!("invlpg [{}]", in(reg) pPage, options(nostack, preserves_flags));
@@ -257,10 +275,10 @@ impl UserSpace {
     #[cfg(test)]
     pub unsafe fn map(&self, aFrames: &mut Frames<'_>, aVa: usize, aWrite: bool, aExecute: bool) -> Result<usize, isize> {
         if aVa % PAGE != 0 { return Err(ENOEXEC); }
-        let pOldCount = (*(self.fMetadata as *const Regions)).fCount;
+        let pOldCount = (*(ramAddress(self.fMetadata) as *const Regions)).fCount;
         self.reserve(aVa, PAGE, &[], aWrite, aExecute)?;
         if let Err(pError) = self.materialize(aFrames, aVa, Access::Read) {
-            (*(self.fMetadata as *mut Regions)).fCount = pOldCount;
+            (*(ramAddress(self.fMetadata) as *mut Regions)).fCount = pOldCount;
             return Err(pError);
         }
         self.translate(aVa, false).ok_or(EFAULT)
@@ -270,7 +288,7 @@ impl UserSpace {
         if !(USER_BASE..USER_END).contains(&aVa) { return None; }
         let mut pNode = self.root;
         for pShift in [39, 30, 21, 12] {
-            let pEntry = *((pNode as *const u64).add((aVa >> pShift) & 511));
+            let pEntry = *((ramAddress(pNode) as *const u64).add((aVa >> pShift) & 511));
             let pRequired = USER | PRESENT | if aWriting { WRITE } else { 0 };
             if pEntry & pRequired != pRequired { return None; }
             pNode = (pEntry & ADDRESS) as usize;
@@ -313,7 +331,7 @@ impl UserSpace {
         while pDone < aDst.len() {
             let pAddress = aVa+pDone;
             let pCount = (PAGE-pAddress % PAGE).min(aDst.len()-pDone);
-            unsafe { ptr::copy_nonoverlapping(self.translate(pAddress, false).ok_or(EFAULT)? as *const u8,
+            unsafe { ptr::copy_nonoverlapping(ramAddress(self.translate(pAddress, false).ok_or(EFAULT)?) as *const u8,
                                              aDst.as_mut_ptr().add(pDone), pCount); }
             pDone += pCount;
         }
@@ -326,7 +344,7 @@ impl UserSpace {
             let pAddress = aVa+pDone;
             let pCount = (PAGE-pAddress % PAGE).min(aSrc.len()-pDone);
             unsafe { ptr::copy_nonoverlapping(aSrc.as_ptr().add(pDone),
-                                             self.translate(pAddress, true).ok_or(EFAULT)? as *mut u8, pCount); }
+                                             ramAddress(self.translate(pAddress, true).ok_or(EFAULT)?) as *mut u8, pCount); }
             pDone += pCount;
         }
         Ok(())
@@ -339,7 +357,7 @@ impl UserSpace {
         unsafe fn countBranch(aTable: usize, aLevel: u8) -> (u64, u64) {
             if aLevel == 0 { return (1, 0); }
             let (mut pData, mut pTables) = (0, 1);
-            for &pEntry in core::slice::from_raw_parts(aTable as *const u64, 512) {
+            for &pEntry in core::slice::from_raw_parts(ramAddress(aTable) as *const u64, 512) {
                 if pEntry & PRESENT == 0 { continue; }
                 let (pChildData, pChildTables) = countBranch((pEntry & ADDRESS) as usize, aLevel-1);
                 pData += pChildData;
@@ -347,10 +365,10 @@ impl UserSpace {
             }
             (pData, pTables)
         }
-        let pMetadata = unsafe { &*(self.fMetadata as *const Regions) };
+        let pMetadata = unsafe { &*(ramAddress(self.fMetadata) as *const Regions) };
         let pReserved = pMetadata.fRegions[..pMetadata.fCount].iter()
             .map(|pRegion| ((pRegion.pageEnd()-pRegion.firstPage())/PAGE) as u64).sum();
-        let pBranch = unsafe { *((self.root as *const u64).add(1)) };
+        let pBranch = unsafe { *((ramAddress(self.root) as *const u64).add(1)) };
         let (pData, pTables) = if pBranch & PRESENT != 0 {
             unsafe { countBranch((pBranch & ADDRESS) as usize, 3) }
         } else { (0, 0) };
@@ -365,14 +383,14 @@ impl UserSpace {
         unsafe fn visitBranch(aPage: usize, aLevel: u8, aVisit: &mut impl FnMut(usize) -> bool) -> bool {
             if !aVisit(aPage) { return false; }
             if aLevel > 0 {
-                for &pEntry in core::slice::from_raw_parts(aPage as *const u64, 512) {
+                for &pEntry in core::slice::from_raw_parts(ramAddress(aPage) as *const u64, 512) {
                     if pEntry & PRESENT != 0 &&
                        !visitBranch((pEntry & ADDRESS) as usize, aLevel-1, aVisit) { return false; }
                 }
             }
             true
         }
-        let pBranch = unsafe { *((self.root as *const u64).add(1)) };
+        let pBranch = unsafe { *((ramAddress(self.root) as *const u64).add(1)) };
         pBranch & PRESENT == 0 || unsafe { visitBranch((pBranch & ADDRESS) as usize, 3, &mut aVisit) }
     }
 
@@ -380,13 +398,13 @@ impl UserSpace {
     pub unsafe fn release(self, aFrames: &mut Frames<'_>) {
         unsafe fn freeBranch(aFrames: &mut Frames<'_>, aPage: usize, aLevel: u8) {
             if aLevel > 0 {
-                for &pEntry in core::slice::from_raw_parts(aPage as *const u64, 512) {
+                for &pEntry in core::slice::from_raw_parts(ramAddress(aPage) as *const u64, 512) {
                     if pEntry & PRESENT != 0 { freeBranch(aFrames, (pEntry & ADDRESS) as usize, aLevel-1); }
                 }
             }
             aFrames.release(Frame::from_owned_address(aPage));
         }
-        let pBranch = *((self.root as *const u64).add(1));
+        let pBranch = *((ramAddress(self.root) as *const u64).add(1));
         if pBranch & PRESENT != 0 { freeBranch(aFrames, (pBranch & ADDRESS) as usize, 3); }
         freeBranch(aFrames, self.root, 0);
         aFrames.release(Frame::from_owned_address(self.fMetadata));
@@ -395,33 +413,54 @@ impl UserSpace {
 
 extern "C" { static kernel_begin: u8; static kernel_ro: u8; static kernel_rw: u8; static kernel_end: u8; }
 
-struct Tables<'a, 'b> {
-    root: usize,
-    frames: &'a mut Frames<'b>,
+/// Actual runtime image base, used for crash symbolization and diagnostics.
+pub fn image_base() -> usize { unsafe { ptr::addr_of!(kernel_begin) as usize } }
+
+pub(super) struct Tables<'a, 'b> {
+    pub(super) root: usize,
+    pub(super) frames: &'a mut Frames<'b>,
 }
 
 impl Tables<'_, '_> {
-    // Build only before publishing CR3. Conflicting aliases of the same identity
-    // address indicate an invalid handoff; never silently widen permissions.
+    // Build only before publishing CR3 (or for explicitly claimed BSP
+    // MMIO before process roots exist). Conventional RAM and device/handoff
+    // mappings are distinct; the user slot cannot hold supervisor identity.
     unsafe fn identity(&mut self, start: usize, size: usize, flags: u64) -> Option<()> {
         if size == 0 { return Some(()); }
         let end = start.checked_add(size)?;
-        if start < PAGE || end > 1 << 47 { return None; }
-        let first_page = start & !(PAGE - 1);
-        for page in (first_page..end).step_by(PAGE) {
-            let mut node = self.root;
-            for shift in [39, 30, 21] {
-                let entry = ((node as *mut u64).add((page >> shift) & 511)).as_mut()?;
-                if *entry == 0 {
-                    *entry = self.frames.alloc_zeroed()?.into_address() as u64 | PRESENT | WRITE;
-                }
-                node = (*entry & ADDRESS) as usize;
-            }
-            let leaf = (node as *mut u64).add((page >> 12) & 511);
-            let value = page as u64 | flags | PRESENT;
-            if *leaf != 0 && *leaf != value { return None; }
-            *leaf = value;
+        if start < PAGE || end > IDENTITY_LIMIT || !ram_map::identityAllowed(start,end) { return None; }
+        for page in ((start & !(PAGE-1))..end).step_by(PAGE) {
+            let alias = ram_map::mappedAddress(page);
+            if alias != page && device_leaf(self.root,alias)? != 0 { return None; }
+            self.map_page(page,page,flags)?;
         }
+        Some(())
+    }
+
+    pub(super) unsafe fn ram(&mut self, start: usize, size: usize) -> Option<()> {
+        let end=start.checked_add(size)?;
+        if start < PAGE || start%PAGE!=0 || end%PAGE!=0 || end>IDENTITY_LIMIT { return None; }
+        for physical in (start..end).step_by(PAGE) {
+            self.map_page(ram_map::mappedAddress(physical),physical,WRITE|NX)?;
+        }
+        Some(())
+    }
+
+    unsafe fn map_page(&mut self, page: usize, physical: usize, flags: u64) -> Option<()> {
+        let mut node = self.root;
+        for shift in [39, 30, 21] {
+            let entry = ((ramAddress(node) as *mut u64).add((page >> shift) & 511)).as_mut()?;
+            if *entry == 0 {
+                *entry = self.frames.alloc_zeroed()?.into_address() as u64 | PRESENT | WRITE;
+            } else if *entry & (PRESENT | WRITE | USER | (1 << 7)) != PRESENT | WRITE {
+                return None;
+            }
+            node = (*entry & ADDRESS) as usize;
+        }
+        let leaf = (ramAddress(node) as *mut u64).add((page >> 12) & 511);
+        let value = physical as u64 | flags | PRESENT;
+        if *leaf != 0 && *leaf != value { return None; }
+        *leaf = value;
         Some(())
     }
 }
@@ -434,33 +473,160 @@ pub unsafe fn map_device(root: usize, frames: &mut Frames<'_>, address: usize) -
     Some(())
 }
 
+// Inspect a supervisor leaf without creating a mapping. Reject huge pages,
+// malformed ancestors and user-owned branches rather than treating them as free.
+unsafe fn device_leaf(root: usize, va: usize) -> Option<u64> {
+    let mut node = root;
+    for shift in [39, 30, 21] {
+        let value = *((ramAddress(node) as *const u64).add((va >> shift) & 511));
+        if value == 0 { return Some(0); }
+        if value & (PRESENT | WRITE | USER | (1 << 7)) != PRESENT | WRITE {
+            return None;
+        }
+        node = (value & ADDRESS) as usize;
+        if node == 0 { return None; }
+    }
+    Some(*((ramAddress(node) as *const u64).add((va >> 12) & 511)))
+}
+
+// Must be called by the BSP before publishing any process root or starting APs.
+// For low device addresses retain the existing uncached identity convention;
+// high BARs may occupy the *physical* range reserved for user virtual memory.
+// Give those pages a separate supervisor-only canonical VA instead. Never
+// create a conflicting cached alias of an existing identity mapping.
+pub unsafe fn map_device_window(root: usize, frames: &mut Frames<'_>,
+                                physical: usize, pages: usize) -> Option<usize> {
+    // Host tests use synthetic physical addresses independently of host CPUID.
+    #[cfg(test)]
+    let bits = 52u32;
+    #[cfg(not(test))]
+    let bits = if __cpuid(0x80000000).eax >= 0x80000008 {
+        __cpuid(0x80000008).eax & 0xff
+    } else { return None; };
+    if !(32..=52).contains(&bits) || physical < PAGE || physical % PAGE != 0 ||
+       pages == 0 || pages > MAX_DEVICE_PAGES || root == 0 || root % PAGE != 0 {
+        return None;
+    }
+    let end = physical.checked_add(pages.checked_mul(PAGE)?)?;
+    if end > (1usize << bits) || end > DEVICE_PHYS_LIMIT ||
+       (physical < USER_BASE && end > USER_BASE) { return None; }
+    let high = physical >= USER_BASE;
+    let base = if high { DEVICE_BASE.checked_add(physical)? } else { physical };
+    let ad = (1 << 5) | (1 << 6);
+    for i in 0..pages {
+        let pa = physical + i * PAGE;
+        let ram_alias=ram_map::mappedAddress(pa);
+        if (high && device_leaf(root, pa)? != 0) ||
+           (ram_alias != pa && device_leaf(root, ram_alias)? != 0) { return None; }
+        let old = device_leaf(root, base + i * PAGE)?;
+        if old != 0 && old & !ad != pa as u64 | PRESENT | MMIO { return None; }
+    }
+
+    // Publish new branches only while this root is exclusive. Roll back every
+    // newly allocated page table on OOM. Do not modify any leaf until all
+    // branches are ready, so existing mappings remain intact on failure.
+    let mut allocated = [(ptr::null_mut::<u64>(), 0usize); MAX_DEVICE_PAGES * 3];
+    let mut count = 0;
+    let mut leaves = [ptr::null_mut::<u64>(); MAX_DEVICE_PAGES];
+    let result = (|| {
+        for (i, leaf) in leaves[..pages].iter_mut().enumerate() {
+            let va = base + i * PAGE;
+            let mut node = root;
+            for shift in [39, 30, 21] {
+                let entry = (ramAddress(node) as *mut u64).add((va >> shift) & 511);
+                if *entry == 0 {
+                    let address = frames.alloc_zeroed()?.into_address();
+                    allocated[count] = (entry, address);
+                    count += 1;
+                    *entry = address as u64 | PRESENT | WRITE | NX;
+                }
+                // Preflight inspected old branches; new branches are ours.
+                node = (*entry & ADDRESS) as usize;
+            }
+            *leaf = (ramAddress(node) as *mut u64).add((va >> 12) & 511);
+        }
+        Some(())
+    })();
+    if result.is_none() {
+        for &(entry, address) in allocated[..count].iter().rev() {
+            *entry = 0;
+            frames.release(Frame::from_owned_address(address));
+        }
+        return None;
+    }
+    for (i, &leaf) in leaves[..pages].iter().enumerate() {
+        if *leaf == 0 { *leaf = (physical + i * PAGE) as u64 | PRESENT | MMIO; }
+        #[cfg(not(test))]
+        asm!("invlpg [{}]", in(reg) (base + i * PAGE), options(nostack, preserves_flags));
+    }
+    Some(base)
+}
+
 // Grant write access only to the driver's previously mapped ECAM function.
 pub unsafe fn claim_config(root: usize, page: usize) -> Option<()> {
     if page >= USER_BASE || page & (PAGE - 1) != 0 { return None; }
     let mut node = root;
     for shift in [39, 30, 21] {
-        let entry = *((node as *const u64).add((page >> shift) & 511));
+        let entry = *((ramAddress(node) as *const u64).add((page >> shift) & 511));
         if entry & PRESENT == 0 || entry & (1 << 7) != 0 { return None; }
         node = (entry & ADDRESS) as usize;
     }
-    let leaf = (node as *mut u64).add((page >> 12) & 511);
+    let leaf = (ramAddress(node) as *mut u64).add((page >> 12) & 511);
     if *leaf & !(1 << 5) != (page as u64 | (MMIO & !WRITE) | PRESENT) { return None; }
     *leaf |= WRITE;
     asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags));
     Some(())
 }
 
+// Normalize the inherited translation context before installing a new root.
+// The runtime switches CR3 without PCIDs and shares no global translations.
+// In long mode with PCIDE=1, CR3[11:0] is a PCID, not PWT/PCD. If needed,
+// reload the old physical root with PCID zero before clearing PCIDE so no
+// part of a firmware PCID becomes a paging-structure cache-control bit.
+pub(super) fn bootstrapPagingControl(aCr4: usize, aCr3: usize) -> Option<(usize, Option<usize>)> {
+    const PAE: usize = 1 << 5;
+    const PGE: usize = 1 << 7;
+    const LA57: usize = 1 << 12;
+    const PCIDE: usize = 1 << 17;
+    if aCr4 & PAE == 0 || aCr4 & LA57 != 0 { return None; }
+    let pNeutralRoot = (aCr4 & PCIDE != 0 && aCr3 & (PAGE-1) != 0)
+        .then_some(aCr3 & !(PAGE-1));
+    Some((aCr4 & !(PGE | PCIDE), pNeutralRoot))
+}
+
+// User data is copied only through validated supervisor RAM aliases,
+// never by disabling SMAP or dereferencing a raw user virtual pointer.
+// Each logical CPU selects its own supported protection bits before it
+// accepts tasks. CPUs without leaf 7 retain software/PTE isolation.
+pub(super) fn runtimePagingControl(aCr4: usize, aLeaf7: Option<u32>) -> usize {
+    const SMEP: usize = 1 << 20;
+    const SMAP: usize = 1 << 21;
+    let pFeatures = aLeaf7.unwrap_or(0);
+    // The existing x87/SSE and flat FS/GS context does not expose FSGSBASE,
+    // OSXSAVE or CR4.PCE to user threads.
+    let mut pControl = aCr4 & !((1 << 16) | (1 << 18) | (1 << 8) | SMEP | SMAP);
+    if pFeatures & (1 << 7) != 0 { pControl |= SMEP; }
+    if pFeatures & (1 << 20) != 0 { pControl |= SMAP; }
+    pControl
+}
+
 /// Called once by the BSP with interrupts disabled, on the loader-provided stack.
 pub unsafe fn install(info: &BootInfo, map: &[u8], frames: &mut Frames<'_>, platform: &crate::acpi::Platform,
                       pci_windows: impl Iterator<Item=(usize, usize)>) -> Option<usize> {
     let cr4: usize;
+    let old_cr3: usize;
     asm!("mov {}, cr4", out(reg) cr4);
-    if cr4 & (1 << 12) != 0 || __cpuid(0x80000000).eax < 0x80000001 ||
+    asm!("mov {}, cr3", out(reg) old_cr3);
+    let (boot_cr4, neutral_root) = bootstrapPagingControl(cr4, old_cr3)?;
+    if __cpuid(0x80000000).eax < 0x80000001 ||
        __cpuid(0x80000001).edx & (1 << 20) == 0 { return None; }
-    let root = frames.alloc_zeroed()?.into_address();
+    // APs load this shared bootstrap CR3 from a 32-bit protected-mode
+    // trampoline (MOV CR3,EAX) before entering long mode. Other page-table
+    // pages use 64-bit physical pointers and do not need this restriction.
+    let root = frames.alloc_zeroed_below(u32::MAX as u64)?.into_address();
     let mut tables = Tables { root, frames };
     for (first, end) in map.chunks_exact(info.descriptor_size as usize).filter_map(ram) {
-        tables.identity(first * PAGE, (end-first) * PAGE, WRITE | NX)?;
+        tables.ram(first * PAGE, (end-first) * PAGE)?;
     }
     let begin = ptr::addr_of!(kernel_begin) as usize;
     let ro = ptr::addr_of!(kernel_ro) as usize;
@@ -485,6 +651,9 @@ pub unsafe fn install(info: &BootInfo, map: &[u8], frames: &mut Frames<'_>, plat
     tables.identity(info.ap_boot + PAGE, PAGE, WRITE | NX)?;
     tables.identity(platform.lapic, PAGE, MMIO)?;
     if platform.hpet != 0 { tables.identity(platform.hpet, PAGE, MMIO)?; }
+    if let Some(address) = platform.pm_timer_mmio() {
+        tables.identity(address, 4, MMIO & !WRITE)?;
+    }
     for io in &platform.io_apics[..platform.io_count] { tables.identity(io.address, PAGE, MMIO)?; }
     tables.identity(info.framebuffer as usize, info.stride as usize * info.height as usize * 4, MMIO)?;
     for (start, size) in pci_windows {
@@ -495,12 +664,26 @@ pub unsafe fn install(info: &BootInfo, map: &[u8], frames: &mut Frames<'_>, plat
     // changes only its preallocated leaf tables, never an individual root.
     crate::stack::prepare(tables.frames, root)?;
 
-    // Firmware may leave global translations in the TLB. Flush those as well.
     asm!("rdmsr", "bts eax, 11", "wrmsr", in("ecx") 0xc0000080u32,
          out("eax") _, out("edx") _);
-    let active: usize;
-    asm!("mov cr4, {cr4}", "mov cr3, {root}", "mov {tmp}, cr0",
-         "bts {tmp}, 16", "mov cr0, {tmp}", "mov {tmp}, cr3",
-         cr4=in(reg) (cr4 & !(1 << 7)), root=in(reg) root, tmp=out(reg) active);
-    (active == root).then_some(root)
+    if let Some(pOldRoot) = neutral_root {
+        asm!("mov cr3, {}", in(reg) pOldRoot, options(nostack));
+    }
+    // Changing PGE or clearing PCIDE invalidates every context, including
+    // global TLB entries. With both already clear, MOV CR3 flushes PCID 0.
+    let switch = || {
+        let active: usize;
+        let active_cr4: usize;
+        let active_cr0: usize;
+        asm!("mov cr4, {cr4}", "mov cr3, {root}", "mov {wp}, cr0",
+             "bts {wp}, 16", "mov cr0, {wp}", "mov {wp}, cr0",
+             "mov {active}, cr3", "mov {active_cr4}, cr4",
+             cr4=in(reg) boot_cr4, root=in(reg) root, wp=out(reg) active_cr0,
+             active=out(reg) active, active_cr4=out(reg) active_cr4);
+        (active == root && active_cr4 == boot_cr4 && active_cr0 & (1 << 16) != 0).then_some(root)
+    };
+    #[cfg(not(test))]
+    { tables.frames.activate_mapping(switch) }
+    #[cfg(test)]
+    { switch() }
 }

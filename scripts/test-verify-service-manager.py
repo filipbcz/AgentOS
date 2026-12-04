@@ -36,6 +36,42 @@ class ManagerEvidenceTests(unittest.TestCase):
     def test_good_registry_dependency_crash_budget_and_shell(self):
         self.assertEqual(v.verify(transcript()),(1,105))
 
+    def test_current_boot_has_no_optional_activity(self):
+        old=transcript()
+        lines=old.splitlines()
+        current="\r\n".join(lines[:5]+lines[17:])+"\r\n"
+        self.assertEqual(v.verify(current,optional_manual=True),(1,105))
+        self.rejected(current)
+        with self.assertRaises(v.VerificationError):
+            v.verify(old,optional_manual=True)
+        for bad in (current.replace("AGENTOS MANAGER ONLIN", "AGENTOS MANAGER BOGUS"),
+                    current.replace("AGENTOS SHELL READY",
+                        "AGENTOS USER EXIT PID=000000000000006a CR3=0000000000800000 STATUS=000000000000002a\r\nAGENTOS SHELL READY")):
+            with self.assertRaises(v.VerificationError):
+                v.verify(bad,optional_manual=True)
+
+    def test_direct_pid1_creation_is_explicit_and_keeps_readiness_order(self):
+        old=transcript()
+        lines=old.splitlines()
+        parked="\r\n".join(lines[:5]+lines[17:])+"\r\n"
+        park=lines[0]+"\r\n"
+        created="AGENTOS USER START PID=0000000000000001 CR3=0000000000700000\r\n"
+        current=parked.replace(park,created,1)
+        def verify(raw):
+            return v.verify(raw,migration_staged=True,optional_manual=True,direct_pid1=True)
+        self.assertEqual(verify(current),(1,105))
+        for bad in (parked,current.replace(created,""),current.replace(created,created*2),
+                    current.replace(created,created+park),current.replace(created,"")+created,
+                    current.replace(created,created.replace("PID=0000000000000001","PID=0000000000000002")),
+                    current.replace(created,created.replace("00700000","00700001")),
+                    current.replace("AGENTOS MANAGER READY","AGENTOS MANAGER BOGUS",1),
+                    current.replace("AGENTOS SHELL READY","AGENTOS SHELL GO",1),
+                    old.replace(park,created,1)):
+            with self.assertRaises(v.VerificationError):
+                verify(bad)
+        with self.assertRaises(v.VerificationError):
+            v.verify(current,optional_manual=True)
+
     def rejected(self,s):
         with self.assertRaises(v.VerificationError):v.verify(s)
 

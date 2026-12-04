@@ -43,8 +43,10 @@ class SuiteTests(unittest.TestCase):
                 "case": case, "cpus": cpus, "shell": shell, "keyboard": keyboard,
                 "boot_log_level": level, "boot_log_output": output,
                 "source_commit": SHA,
-                "artifacts": {"idle.csv": IMAGE} if case == "signed" else {},
+                "artifacts": {name: IMAGE for name in ({"idle.csv"} | suite.receipt.PHYSICAL_OOM_ARTIFACTS)} if case == "signed" else {},
             }
+            if case == "signed":
+                self.observed[vm]["physical_oom_contract"] = suite.receipt.PHYSICAL_OOM_CONTRACT
         self.summary_file = self.runs / "stage3-acceptance.json"
         self.save()
         # Matrix fixtures isolate receipt/profile checks. The real Git gate
@@ -56,12 +58,50 @@ class SuiteTests(unittest.TestCase):
     def save(self):
         self.summary_file.write_text(json.dumps(self.summary), encoding="utf-8")
 
-    def verify(self):
+    def verify(self, *, historical=True):
         with mock.patch.object(suite.receipt, "verify_build",
                                return_value={"artifacts": {"agentos.efi": IMAGE}}), \
              mock.patch.object(suite.receipt, "verify_run",
                                side_effect=lambda root, directory: self.observed[directory.name]):
-            return suite.verify(self.root, self.summary_file)
+            return suite.verify(self.root, self.summary_file, historical=historical)
+
+    def test_current_schema_requires_a_matching_runtime_receipt(self):
+        pairs = []
+        for index, entry in enumerate(self.summary["runs"]):
+            ordinary = self.observed[entry["vm"]]
+            if ordinary["case"] != "signed":
+                pairs.append({"negative": entry})
+                continue
+            vm = f"AgentOS-signed-{index+100:010x}"
+            directory = self.runs / vm
+            directory.mkdir()
+            receipt_file = directory / "acceptance.json"
+            receipt_file.write_text("staged fixture", encoding="utf-8")
+            ordinary["stage3_runtime"] = "control"
+            self.observed[vm] = {**ordinary, "stage3_runtime":"staged"}
+            pairs.append({"control": entry, "staged":
+                          {"vm":vm,"sha256":suite.receipt.sha256(receipt_file)}})
+        self.summary.update(schema=3,runs=pairs)
+        self.save()
+        with self.assertRaisesRegex(suite.receipt.EvidenceError, "Missing or modified external"):
+            self.verify(historical=False)
+        kernel = self.runs / "vbox-kernel-acceptance.json"
+        kernel.write_text("external fixture", encoding="utf-8")
+        self.summary["kernel_evidence_sha256"] = suite.receipt.sha256(kernel)
+        self.save()
+        replay = mock.patch.object(suite.subprocess, "run", return_value=subprocess.CompletedProcess([], 0))
+        self.addCleanup(replay.stop)
+        replay.start()
+        self.assertEqual(self.verify(historical=False),13)
+        signed = next(pair for pair in pairs if "staged" in pair)
+        runtime = self.observed[signed["staged"]["vm"]]
+        runtime["cpus"] = 3-runtime["cpus"]
+        with self.assertRaisesRegex(suite.receipt.EvidenceError,"Runtime proof"):
+            self.verify(historical=False)
+        del signed["staged"]
+        self.save()
+        with self.assertRaisesRegex(suite.receipt.EvidenceError,"related distribution and staged"):
+            self.verify(historical=False)
 
     def rejects(self):
         with self.assertRaises((suite.receipt.EvidenceError, OSError)):
@@ -71,6 +111,12 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(len(suite.EXPECTED), 13)
         self.assertEqual(self.verify(), 13)
         self.checkout.assert_called_once_with(self.root, SHA)
+
+    def test_storage_build_cannot_count_as_stage3_matrix(self):
+        with mock.patch.object(suite.receipt, "verify_build",
+                               return_value={"profile": "nvme-block", "artifacts": {"agentos.efi": IMAGE}}):
+            with self.assertRaises(suite.receipt.EvidenceError):
+                suite.verify(self.root, self.summary_file, historical=True)
 
     def test_missing_run_or_duplicate_run_fails(self):
         original = self.summary["runs"].pop()
@@ -92,6 +138,14 @@ class SuiteTests(unittest.TestCase):
         signed["artifacts"].clear()
         self.rejects()
 
+    def test_current_suite_does_not_accept_historical_oom_receipt(self):
+        signed = next(run for run in self.observed.values() if run["case"] == "signed")
+        signed.pop("physical_oom_contract")
+        self.rejects()
+        signed["physical_oom_contract"] = suite.receipt.PHYSICAL_OOM_CONTRACT
+        signed["artifacts"].pop("physical-oom.log")
+        self.rejects()
+
     def test_unexpected_profile_does_not_substitute_for_required_profile(self):
         vm = self.summary["runs"][0]["vm"]
         self.observed[vm]["boot_log_output"] = "none"
@@ -106,7 +160,7 @@ class SuiteTests(unittest.TestCase):
                                    (_ for _ in ()).throw(suite.receipt.EvidenceError("failed VM"))
                                    if directory.name == vm else self.observed[directory.name]):
             with self.assertRaises(suite.receipt.EvidenceError):
-                suite.verify(self.root, self.summary_file)
+                suite.verify(self.root, self.summary_file, historical=True)
 
     def test_wrong_source_or_signed_efi_fails(self):
         for key, value in (("source_commit", "f" * 40),

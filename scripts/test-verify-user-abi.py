@@ -23,7 +23,7 @@ class NativeAbiTests(unittest.TestCase):
         pObject = Path(cls.fTemp.name) / "entry.o"
         pElf = Path(cls.fTemp.name) / "native"
         subprocess.run(shlex.split(os.environ.get("CC", "gcc")) +
-                       ["-c", str(pRoot / "user/fault.S"), "-o", str(pObject)],
+                       ["-c", str(pRoot / "scripts/tests/fault.S"), "-o", str(pObject)],
                        check=True, capture_output=True)
         subprocess.run([os.environ.get("LD", "ld"), "--no-undefined", "--build-id=none",
                         "-z", "noexecstack", "-s", "-T", str(pRoot / "user/user.ld"),

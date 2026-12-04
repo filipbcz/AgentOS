@@ -10,15 +10,9 @@
 
 static long mock_call(long,long,long,long);
 #define os_call mock_call
-#define AGENTOS_FLAKY 1
-#define runServiceWorker runFlakyWorker
-#include "../../user/svc_worker.c"
-#undef runServiceWorker
-#undef AGENTOS_FLAKY
+#include "flaky-service.c"
 #define runServiceWorker runStableWorker
-#define close_unrelated close_stable_unrelated
 #include "../../user/svc_worker.c"
-#undef close_unrelated
 #undef runServiceWorker
 #undef os_call
 
@@ -82,10 +76,7 @@ static long mock_call(long op,long a,long b,long c) {
             assert(sent==0 && received==0 && first_timer_ok);
             assert(clock_reads==2 && sleeps==1 && ticks==120);
             const struct svc_request *ready=(const struct svc_request *)b;
-            assert(ready->magic==SVC_MAGIC && ready->version==SVC_VERSION &&
-                   ready->operation==SVC_OP_READY &&
-                   ready->service==(stable_worker?SVC_CORE:SVC_FLAKY) &&
-                   ready->reserved==0);
+            assert(svcRequestValid(ready) && ready->operation==SVC_OP_READY && !ready->name_length);
             sent++;
             return scenario==SEND_FAILURE ? -5 : c;
         }
@@ -106,10 +97,16 @@ static long mock_call(long op,long a,long b,long c) {
             reply->data.magic=SVC_MAGIC;
             reply->data.version=SVC_VERSION;
             reply->data.result=SVC_OK;
-            reply->data.states[stable_worker?SVC_CORE:SVC_FLAKY]=SVC_RUNNING;
+            reply->data.ready_slot=stable_worker?SVC_CORE:SVC_OPTIONAL;
+            const char *pNames[SVC_COUNT]={"core","flaky","shell"};
+            for(unsigned i=0;i<SVC_COUNT;i++) {
+                reply->data.name_lengths[i]=(unsigned char)strlen(pNames[i]);
+                memcpy(reply->data.names[i],pNames[i],reply->data.name_lengths[i]);
+            }
+            reply->data.states[stable_worker?SVC_CORE:SVC_OPTIONAL]=SVC_RUNNING;
             if (scenario==SPOOFED_ACK) reply->peer.uid=9999;
             if (scenario==INVALID_ACK) reply->data.result=SVC_BAD_REQUEST;
-            if (scenario==INVALID_ACK_STATE) reply->data.states[stable_worker?SVC_CORE:SVC_FLAKY]=SVC_STARTING;
+            if (scenario==INVALID_ACK_STATE) reply->data.states[stable_worker?SVC_CORE:SVC_OPTIONAL]=SVC_STARTING;
             if (scenario==INVALID_ACK_RESERVED) reply->data.reserved=1;
             return c;
         }

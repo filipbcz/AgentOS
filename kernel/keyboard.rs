@@ -1,15 +1,21 @@
 //! PS/2 scan-code set 1, US-QWERTY ASCII decoder.
 //! No I/O, allocation or terminal policy: usable in host tests and no_std kernel.
 #![allow(non_snake_case)]
+
+// Scan-code set 1: E0 introduces one extended code, while Pause has
+// the fixed make-only sequence E1 1D 45 E1 9D C5 (IBM, fig. 5-13).
+#[derive(Clone, Copy)]
+enum Prefix { None, Extended, PauseCtrl, PauseNum, PauseE1, PauseCtrlBreak, PauseNumBreak }
+
 pub struct Keyboard {
     left_shift: bool, right_shift: bool, left_ctrl: bool, right_ctrl: bool,
-    left_alt: bool, right_alt: bool, caps: bool, extended: bool, pause_tail: u8,
+    left_alt: bool, right_alt: bool, caps: bool, prefix: Prefix,
 }
 impl Keyboard {
     pub const fn new() -> Self {
         Self { left_shift: false, right_shift: false, left_ctrl: false,
                right_ctrl: false, left_alt: false, right_alt: false,
-               caps: false, extended: false, pause_tail: 0 }
+               caps: false, prefix: Prefix::None }
     }
     pub fn reset(&mut self) { *self = Self::new(); }
     fn shift(&self) -> bool { self.left_shift || self.right_shift }
@@ -17,10 +23,28 @@ impl Keyboard {
     fn alt(&self) -> bool { self.left_alt || self.right_alt }
     /// Convert MAKE events to ASCII; ignore BREAK and unsupported keys.
     pub fn feed(&mut self, byte: u8) -> Option<u8> {
-        if self.pause_tail > 0 { self.pause_tail -= 1; return None; }
-        if byte == 0xe1 { self.pause_tail = 5; self.extended = false; return None; }
-        if byte == 0xe0 { self.extended = true; return None; }
-        let ext = core::mem::replace(&mut self.extended, false);
+        let previous = core::mem::replace(&mut self.prefix, Prefix::None);
+        // Consume only matching Pause bytes, never replay the already matched
+        // fragment as keys. On mismatch, recognize a new prefix or decode the
+        // current byte normally. The embedded E1 can also start a new Pause.
+        let next = match (previous, byte) {
+            (Prefix::PauseCtrl | Prefix::PauseCtrlBreak, 0x1d) =>
+                Some(Prefix::PauseNum),
+            (Prefix::PauseNum, 0x45) => Some(Prefix::PauseE1),
+            (Prefix::PauseE1, 0xe1) => Some(Prefix::PauseCtrlBreak),
+            (Prefix::PauseCtrlBreak, 0x9d) => Some(Prefix::PauseNumBreak),
+            (Prefix::PauseNumBreak, 0xc5) => Some(Prefix::None),
+            (_, 0xe1) => Some(Prefix::PauseCtrl),
+            (_, 0xe0) => Some(Prefix::Extended),
+            _ => None,
+        };
+        if let Some(next) = next {
+            self.prefix = next;
+            return None;
+        }
+        // Do not reinterpret unsupported E0 pairs as ordinary keys:
+        // extended multimedia keys can share their base scan codes.
+        let ext = matches!(previous, Prefix::Extended);
         let up = byte & 0x80 != 0;
         let code = byte & 0x7f;
         if ext {
@@ -73,6 +97,9 @@ impl Keyboard {
             0x27 => (b';', b':'), 0x28 => (b'\'', b'"'),
             0x29 => (b'\x60', b'~'), 0x2b => (b'\\', b'|'),
             0x33 => (b',', b'<'), 0x34 => (b'.', b'>'),
+            0x37 => (b'*', b'*'),
+            0x4a => (b'-', b'-'),
+            0x4e => (b'+', b'+'),
             0x35 => (b'/', b'?'), _ => return None,
         };
         Some(if self.shift() { shifted } else { normal })

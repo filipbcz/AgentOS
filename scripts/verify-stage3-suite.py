@@ -59,25 +59,40 @@ def verify_current_checkout(root, source):
                     "Current acceptance requires a clean checkout without modified/untracked source")
 
 
-def verify(root, manifest_path):
+def verify_kernel_evidence(root, digest):
+    root = root.resolve()
+    path = root / "build/runs/vbox-kernel-acceptance.json"
+    receipt.require(isinstance(digest, str) and receipt.HEX_SHA.fullmatch(digest) and
+                    path.is_file() and receipt.sha256(path) == digest,
+                    "Missing or modified external supervisor and allocator evidence")
+    checked = subprocess.run([sys.executable, str(root / "scripts/vbox-kernel-check.py"),
+                              "--verify-suite", str(path.resolve())], cwd=root)
+    receipt.require(checked.returncode == 0, "External supervisor and allocator replay failed")
+
+
+def verify(root, manifest_path, *, historical=False):
     root = Path(root)
     manifest_path = Path(manifest_path)
     data = receipt.json_file(manifest_path)
-    receipt.require(data.get("schema") == 1, "Unsupported stage-3 suite schema")
+    receipt.require(data.get("schema") == (1 if historical else 3), "Unsupported stage-3 suite schema")
     source = data.get("source_commit")
     receipt.require(isinstance(source, str) and receipt.HEX_COMMIT.fullmatch(source),
                     "Invalid suite commit")
     verify_current_checkout(root, source)
     build = receipt.verify_build(root, source)
+    receipt.require(build.get("profile", "default") == "default",
+                    "Stage-3 matrix requires the default signed build, not a storage fixture")
     receipt.require(data.get("signed_efi_sha256") ==
                     build["artifacts"]["agentos.efi"],
                     "Suite signed image differs from its original build")
+    if not historical:
+        verify_kernel_evidence(root, data.get("kernel_evidence_sha256"))
     records = data.get("runs")
     receipt.require(isinstance(records, list) and len(records) == len(EXPECTED),
                     f"Suite must contain exactly {len(EXPECTED)} accepted VM runs")
     seen_vms = set()
     seen_profiles = set()
-    for entry in records:
+    def read(entry):
         receipt.require(isinstance(entry, dict) and set(entry) == {"vm", "sha256"},
                         "Invalid matrix entry")
         vm = entry["vm"]
@@ -91,17 +106,41 @@ def verify(root, manifest_path):
         receipt.require(receipt.sha256(directory / "acceptance.json") == digest,
                         f"Acceptance receipt modified: {vm}")
         observed = receipt.verify_run(root, directory)
-        if observed["case"] == "signed":
-            receipt.require("idle.csv" in observed["artifacts"],
-                            f"Missing verified host/guest idle measurement: {vm}")
-        profile = (observed["case"], observed["cpus"], observed["shell"],
-                   observed["keyboard"], observed["boot_log_level"],
-                   observed["boot_log_output"])
+        receipt.require(observed["source_commit"] == source,
+                        f"Different source revision in {vm}")
+        return observed
+
+    def profile_key(observed):
+        return (observed["case"], observed["cpus"], observed["shell"],
+                observed["keyboard"], observed["boot_log_level"], observed["boot_log_output"])
+
+    for entry in records:
+        if historical:
+            runs = [read(entry)]
+        else:
+            receipt.require(isinstance(entry, dict) and set(entry) in ({"negative"},{"control","staged"}),
+                            "Each signed profile requires related distribution and staged runs")
+            runs = [read(entry["negative"])] if "negative" in entry else [
+                    read(entry["control"]),read(entry["staged"])]
+            if len(runs)==2:
+                receipt.require([run.get("stage3_runtime") for run in runs]==["control","staged"] and
+                                all(run["case"]=="signed" for run in runs) and
+                                profile_key(runs[0])==profile_key(runs[1]),
+                                "Runtime proof does not match the ordinary profile")
+            else:
+                receipt.require(runs[0]["case"]!="signed" and "stage3_runtime" not in runs[0],
+                                "Negative profile was replaced by a signed runtime")
+        for observed in runs:
+            if observed["case"] == "signed":
+                receipt.require(observed.get("physical_oom_contract") == receipt.PHYSICAL_OOM_CONTRACT and
+                                receipt.PHYSICAL_OOM_ARTIFACTS <= set(observed["artifacts"]),
+                                f"Missing separate physical OOM evidence: {observed.get('vm')}")
+                receipt.require("idle.csv" in observed["artifacts"],
+                                f"Missing verified host/guest idle measurement: {observed.get('vm')}")
+        profile = profile_key(runs[0])
         receipt.require(profile in EXPECTED and profile not in seen_profiles,
                         f"Unexpected or duplicated VM profile: {profile}")
         seen_profiles.add(profile)
-        receipt.require(observed["source_commit"] == source,
-                        f"Different source revision in {vm}")
     receipt.require(seen_profiles == EXPECTED,
                     f"Missing stage-3 profiles: {sorted(EXPECTED-seen_profiles)}")
     return len(seen_profiles)
@@ -111,9 +150,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--historical-matrix", action="store_true")
     args = parser.parse_args()
     try:
-        count = verify(args.root, args.manifest)
+        count = verify(args.root, args.manifest, historical=args.historical_matrix)
     except (receipt.EvidenceError, OSError, TypeError, ValueError) as error:
         print(f"Stage-3 acceptance matrix failed: {error}", file=sys.stderr)
         return 1

@@ -3,6 +3,9 @@
 //! contents are outside this fixture (covered by the process/pager suite).
 #![allow(dead_code, unused_variables, non_snake_case)]
 
+#[path = "../../kernel/ram_map.rs"]
+mod ram_map;
+
 mod frames {
     use core::marker::PhantomData;
     use std::collections::BTreeSet;
@@ -74,6 +77,7 @@ mod files {
         pub fn test_dummy() -> Self { Self }
         pub fn new(_: &mut crate::frames::Frames<'_>) -> Option<Self> { Some(Self) }
         pub fn inherit(&mut self, _: &mut crate::frames::Frames<'_>, _: &Self) {}
+        pub fn inherit_stdio(&mut self, _: &mut crate::frames::Frames<'_>, _: &Self) {}
         pub fn terminal(&mut self, _: *mut crate::tty::Terminal) -> Result<(),isize> { Ok(()) }
         pub fn ipc_ready_mask(&self, _: &mut crate::frames::Frames<'_>, _: u32) -> Result<u32, isize> { Ok(0) }
         pub fn close_all(&mut self, _: &mut crate::frames::Frames<'_>) {}
@@ -89,7 +93,8 @@ mod vfs {
         pub fn file(&self, _: &[u8]) -> Result<&'static [u8], isize> { Err(-2) }
     }
 }
-mod native_abi { pub fn validate(_: &[u8]) -> bool { false } }
+#[path = "../../kernel/native_abi.rs"]
+mod native_abi;
 
 #[path = "../../kernel/lifecycle.rs"]
 mod lifecycle;

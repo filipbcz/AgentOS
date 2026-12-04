@@ -1,5 +1,15 @@
 // x86-64, Intel syntax (included via global_asm). All gates enter at CPL0.
 .section .text.traps,"ax"
+// Interrupt/trap delivery preserves live AC. Clear it before entering
+// kernel code so a user-set AC cannot bypass SMAP. The saved hardware
+// RFLAGS frame is untouched, and IRETQ still restores the task's flags.
+// Use universally legal instructions, including on CPUs without SMAP.
+.macro kernel_flags
+    cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
+.endm
 .macro vector n
 isr_\n:
     .if !( (\n==8)||(\n==10)||(\n==11)||(\n==12)||(\n==13)||(\n==14)||(\n==17)||(\n==21)||(\n==29)||(\n==30) )
@@ -16,14 +26,13 @@ isr_common:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     .irp reg,rax,rcx,rdx,rsi,rdi,r8,r9,r10,r11,rbx
         push \reg
     .endr
     mov rbx, rsp
-    lea rdi, [rbx+80]       // vector, error, saved RIP, CS and RFLAGS
+    lea rdi, [rbx+80]       // vector, error, saved RIP, CS, RFLAGS, RSP, SS
     mov rsi, cr2
-    mov rdx, [rbx+40]       // interrupted RDI: probe operand
     and rsp, -16
     sub rsp, 512
     fxsave64 [rsp]
@@ -46,33 +55,12 @@ isr_common:
 9:  iretq
 
 .global timer_gate, serial_gate, keyboard_gate, reschedule_gate, spurious_gate, wait_for_irq, after_hlt
-// Only the measured HLT path leaves RDI pointing at a pair of timestamps.
-// Timestamp before saving SIMD state or acknowledging the interrupt, so its
-// handler and return path are charged to active time.
-.macro timestamp_idle_irq
-    test byte ptr [rsp+8], 3
-    jnz 8f
-    push rax
-    lea rax, [rip + idle_after_hlt]
-    cmp [rsp+8], rax
-    jne 9f
-    push rdx
-    lfence
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov [rdi+8], rax
-    pop rdx
-9:  pop rax
-8:
-.endm
 timer_gate:
-    timestamp_idle_irq
     test byte ptr [rsp+8], 3
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     .macro save_context
     .irp reg,rax,rcx,rdx,rsi,rdi,r8,r9,r10,r11,rbx,rbp,r12,r13,r14,r15
         push \reg
@@ -91,7 +79,7 @@ serial_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     call serial_interrupt
     jmp restore_context
@@ -100,7 +88,7 @@ keyboard_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     call keyboard_interrupt
     jmp restore_context
@@ -111,7 +99,7 @@ keyboard_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     mov esi, \vector
     call pci_interrupt
@@ -124,7 +112,7 @@ reschedule_gate:
     jz 1f
     swapgs
 1:
-    cld
+    kernel_flags
     save_context
     call reschedule_interrupt
 restore_context:
@@ -145,7 +133,7 @@ restore_context:
 .global native_syscall
 native_syscall:
     // SYSCALL saves RIP/RFLAGS in RCX/R11 but does not switch RSP.
-    // FMASK disabled interrupts before this first instruction.
+    // FMASK cleared IF, DF and AC before this first instruction.
     swapgs
     mov gs:[8], rsp
     mov rsp, gs:[16]
@@ -162,25 +150,7 @@ task_return:
     call finish_task
     ud2
 
-.global check_preempted_registers
-check_preempted_registers:
-    mov r10, rsi
-    movq xmm0, rsi
-    mov ecx, [rdi]
-1:
-    pause
-    mov eax, [rdi]
-    sub eax, ecx
-    cmp eax, 8
-    jb 1b
-    movq rax, xmm0
-    cmp rax, r10
-    je 2f
-    xor eax, eax
-2:
-    ret
 spurious_gate:
-    timestamp_idle_irq
     // IRETQ must not consume a noncanonical user RSP in kernel mode.
     test byte ptr [rsp+8], 3
     jz 1f
@@ -190,18 +160,6 @@ spurious_gate:
     jmp isr_13
 1:
     iretq
-.global idle_wait
-idle_wait:
-    lfence
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov [rdi], rax
-    sti
-    hlt
-idle_after_hlt:
-    cli
-    ret
 wait_for_irq:
     sti
     hlt
@@ -226,36 +184,10 @@ reload_cs:
     lidt [rsi]
     ret
 
-// A successful recovery redirects to probe_pass; the ordinary path returns 0.
-.global probe_break, after_break, probe_read, read_site, probe_ro, write_site
-.global probe_nx, nx_target, probe_pass
-probe_break:
-    int3
-after_break:
-    xor eax, eax
-    ret
-probe_read:
-read_site:
-    mov rax, [rdi]
-    xor eax, eax
-    ret
-probe_ro:
-write_site:
-    mov byte ptr [rdi], 0xc3
-    xor eax, eax
-    ret
-probe_nx:
-    xor eax, eax
-    jmp rdi
-probe_pass:
-    mov eax, 1
-    ret
 .section .rodata.traps,"a"
-nx_target:
-    .byte 0xc3
 .balign 8
 .global vectors
 vectors:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        .quad isr_\n
+        .long isr_\n - vectors
     .endr
