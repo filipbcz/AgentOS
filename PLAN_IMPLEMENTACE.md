@@ -65,7 +65,9 @@ Každý řádek odpovídá jednomu měřicímu oknu. Stopky hostitele zaznamenal
 
 ### 3. Izolované procesy, VFS, IPC a terminál
 
-**Aktuální stav základního profilu k 2026-11-21: implementováno, jádro a uživatelské programy ověřeny host testy a skutečným QEMU; povinná přejímka ve VirtualBoxu zůstává otevřená.** Pracovní větev je `dev/stage3-ipc-validation`, [draft PR #1](https://github.com/filipbcz/AgentOS/pull/1). `main` se nemění. Starší průběžné zápisy byly přesunuty beze změny věcného obsahu do [historie etapy 3](docs/HISTORY_STAGE3_BEFORE_COMPLETION.md); aktuální stav určuje pouze tato část. Nově přiřazené požadavky na demand paging a vyvažování SMP jsou samostatně sledované v navazujícím milníku 3.1 a tento stav ani dosavadní důkazy je nepotvrzují.
+**Stav k 4. 12. 2026.** Základní profil etapy 3 prošel ve VirtualBoxu na revizi `92f09e3`. Bylo přijato všech 13 profilů a 23 nových potvrzení běhů. Manifest zahrnuje také externí důkaz výjimek, ochranných stránek a úklidu PID 1 pro tentýž podepsaný distribuční obraz. Úplná kritéria milníků 3.1 a 3.2 mají vlastní evidenci. [Manifest etapy 3](../OS-stage3-guards/build/runs/stage3-acceptance.json) · [Offline ověření](../OS-stage3-guards/build/stage3-offline-replay-2026-12-04.log)
+
+**Historický stav základního profilu k 21. 11. 2026.** Jádro a uživatelské programy byly implementované a ověřené hostitelskými testy a skutečným QEMU. Přejímka ve VirtualBoxu tehdy zůstávala otevřená. Pracovní větev byla `dev/stage3-ipc-validation`, [draft PR #1](https://github.com/filipbcz/AgentOS/pull/1). Starší průběžné zápisy jsou v [historii etapy 3](docs/HISTORY_STAGE3_BEFORE_COMPLETION.md). Požadavky na demand paging a vyvažování SMP sleduje milník 3.1.
 
 **Navazuje na 2.** Implementovat uživatelský režim, nativní syscall ABI, loader ELF, adresní prostory včetně copy-on-write, popisovače a identitu procesů. Z initramfs spustit PID 1. Přidat VFS, roury, lokální IPC s identitou volajícího, TTY, shell, PS/2 vstup a správu služeb. Textový shell pracuje přes TTY, správní operace přes služby podle § 3.
 
@@ -122,7 +124,7 @@ Lokálně dále prošly čtyři C harnessy, freestanding link všech user progra
 
 Finální CI zahrnuje i čekání na kompletní poslední TCP řádek, kontrolu aktuálního čistého Git checkoutu, zákaz bytecode cache samotného ověřovače/QEMU harness a odstranění starého souhrnu před novým sestavením. Všech 12 regresních testů souhrnu včetně pěti testů se skutečnými dočasnými Git repozitáři prošlo. Předchozí implementační commit `6905d203f86e73feb86b29343acd139671c15ab6` měl také zelené host i QEMU běhy; pro aktuální předání jsou rozhodující finální výsledky výše.
 
-#### Jediný zbývající přejímací krok základního profilu etapy 3
+#### Postup přejímky základního profilu etapy 3
 
 Na Windows s VirtualBoxem **7.1.12**, WSL `Ubuntu-24.04` a potřebným toolchainem, z čisté aktuální vývojové větve:
 
@@ -131,7 +133,7 @@ Na Windows s VirtualBoxem **7.1.12**, WSL `Ubuntu-24.04` a potřebným toolchain
 python scripts/verify-stage3-suite.py --root . --manifest build/runs/stage3-acceptance.json
 ```
 
-Matice automaticky sestaví a podepíše obraz a provede 13 profilů: na 1/2 CPU základní boot `info both`, plnou COM1 relaci `debug serial`, COM1+PS/2/GOP relaci `info serial`, `quiet none`, `debug screen`; dále tři negativní podpisové modifikace loader/kernel/initramfs na 1 CPU. Interaktivní relace zahrnuje opravu Backspace, VFS/chybové příkazy, okamžitý START, STOP, pětisekundový idle, trvání STOP, RESTART se třemi skutečnými pády bez status-pollingu, PS/2 podle profilu a konec PID 1 s `FRAMES=OK`. Idle validátor odmítá původní stovky periodických IRQ.
+Matice automaticky sestaví a podepíše obrazy. Na 1 i 2 vCPU ověří `info both`, plnou COM1 relaci `debug serial`, COM1 a PS/2 s GOP v `info serial`, `quiet none` a `debug screen`. Každý podepsaný profil má distribuční běh a oddělený běh s klienty. Následují tři záporné zkoušky Secure Bootu pro upravený bootloader, jádro a initramfs na 1 vCPU. Interaktivní relace zahrnuje opravu Backspace, příkazy VFS a chybové případy, START, STOP, pětisekundový `idle`, trvání STOP, RESTART se třemi skutečnými pády bez dotazování na stav, PS/2 podle profilu a řádné ukončení PID 1. Manifest vyžaduje externí důkaz výjimek a shody alokátoru před a po běhu PID 1 pro stejný distribuční obraz.
 
 Souhrnný úspěch je `STAGE3_VM_MATRIX_PASSED`, důkazy zůstávají v `build/runs/` včetně `stage3-acceptance.json`. `-SkipBuild` smí opakovat pouze totožný čistý commit a obraz. Selhání vyžaduje vyhodnotit konkrétní log, opravit příčinu a znovu provést dotčené testy; není dovoleno snížit kritéria nebo přijmout timeout jako úspěch. **Dokud tato matice reálně neprojde, etapa není akceptovaná a draft PR se neslučuje.**
 
@@ -2088,6 +2090,79 @@ Na `ab7e7c7` prošla samostatná podepsaná relace se 2 vCPU, `info/serial` a PS
 Ve čtvrtém profilu `quiet/none` na `ab7e7c7` prošel distribuční běh. V oddělené relaci tři klienti migrace prokazatelně vstoupili do 250ms okna. Čtvrtý jej zmeškal a skončil stavem 165, rodič stavem 183. V kandidátu `b885183` jsou původní neměnné lhůty klientů rozložené po 750 ms navíc podle pořadí a příprava na uspání začíná o 750 ms dříve. Podmínka vstupu do skutečného spánku v posledních 250 ms, původní požadovaný čas probuzení a všechny kontroly migrace a sebrání zůstávají. Tentýž kandidát obsahuje blokující čtení adoptovaného potomka. [COM1](../OS-stage3-validation-next/build/runs/AgentOS-signed-b6ea5608e9/serial-com1.log) · [Sestavení kandidáta](../OS-stage3-adoption/build/stage3-build.log)
 
 Jednoprocesorová podepsaná relace `b885183889af6bce97183c331d9d85d71d4965d6` s PS/2 a `info/serial` prošla včetně offline ověřovače. Prošly oddělené klienty plánování, paměti, migrace a adopce. PID 1 při vypnutí skutečně ukončil blokujícího adoptovaného potomka a sebral jej se stavem 137. Prošla hostitelská sada i kontrola podpisů. Úplná matice této revize se spouští ze stejného čistého checkoutu. [Protokol zkoušky](../OS-stage3-adoption/build/stage3-pilot-ps2.log) · [Potvrzení běhu](../OS-stage3-adoption/build/runs/AgentOS-signed-ce6428f51f/acceptance.json) · [Hostitelské testy](../OS-stage3-adoption/build/stage3-host.log) · [Matice](../OS-stage3-adoption/build/stage3-matrix.log)
+
+#### 3.2 — Časové hranice měření klidu VirtualBoxu (3. 12. 2026)
+
+Na `b885183` proběhlo všech 13 profilů a offline ověřovač přijal **9 z 13 úplných profilů**, celkem 19 z 23 VM. Prošly všechny tři záporné profily Secure Bootu. Oddělený běh 1 vCPU v profilu `debug/serial` byl odmítnut při hostitelském odečtu klidu. Čítač vCPU zaznamenal 35,619 s, z toho 34,330 s ve stavu halted a 0,107 s ve stavu executing. Zápisy obou odečtů jsou od sebe 41,745 s. Starý sběr zapsal čas hostitele až po dokončení druhého příkazu VBoxManage, takže hostitelská prodleva ovlivnila kvalifikaci okna. Přesná stará monotónní hranice se do zamítnutého protokolu neukládala. Dva další oddělené běhy se 2 vCPU vyčerpaly lhůtu supervisora (stav 77). Čtvrtý odmítnutý profil vykázal na APIC 0 po jednom průkazném proložení u obou pracovníků. [Matice b885183](../OS-stage3-adoption/build/stage3-matrix.log) · [Odečet před](../OS-stage3-adoption/build/runs/AgentOS-signed-f6519f2746/idle-before.txt) · [Odečet po](../OS-stage3-adoption/build/runs/AgentOS-signed-f6519f2746/idle-after.txt)
+
+Kandidát `8d16e4c00d9ab521249f72b5e0d49ddf28f8ed62` měří začátek i konec každého hostitelského odečtu. V celém intervalu mezi nejbližšími a nejvzdálenějšími možnými časy odečtu musí platit 30–40 s a nejvýše pětisekundová odchylka od čítače každého vCPU. Při zpoždění může hostitel použít novější začátek souvislého klidu. Celý sběr zůstává omezený a v CSV ukládá obě hranice. Offline ověřovač znovu vypočítá rozdíly ze skutečných snímků VirtualBoxu. Regresní test simuluje odečet zpožděný na 42 s, zablokovaný čítač, chybějící či opakovaný CPU a nedodržení původní tolerance.
+
+Čtyři procesy na 2 vCPU i dva procesy na 1 vCPU ve zkoušce plánování teď na společný start čekají před každou čtveřicí z 24 úseků. Pro každého pracovníka zůstává požadavek na 4 096 soukromých stránek a nejméně dvě doložená proložení na stejném CPU. Lhůta supervisora i obsah jeho kontrol zůstávají stejné. Matice této revize dovoluje nejvýše tři samostatné pokusy na variantu. Každý neúspěch zůstane v protokolu a do souhrnu vstoupí pouze úplný offline ověřený běh stejné revize. [Matice kandidáta](../OS-stage3-clock/build/stage3-matrix.log)
+
+Hostitelská sada `scripts/check-build.sh` prošla na `8d16e4c`. Dříve odmítnutý profil `debug/serial` s 1 vCPU prošel v distribuční i oddělené relaci na první pokus. V oddělené relaci byl interval hostitele 31,847–33,863 s, čítač vCPU zaznamenal 32,846 s a offline ověřovač potvrdil shodu s oběma snímky. [Hostitelské testy](../OS-stage3-clock/build/stage3-host.log) · [Měření klidu](../OS-stage3-clock/build/runs/AgentOS-signed-269bd103a0/idle.csv) · [Potvrzení běhu](../OS-stage3-clock/build/runs/AgentOS-signed-269bd103a0/acceptance.json)
+
+Distribuční relace `quiet/none` s 1 vCPU v prvním pokusu splnila hostitelský interval 32,028–32,329 s, ale samostatný příkaz `idle` během 5 359 ms zaznamenal 10 časovačových IRQ, z toho 6 při blokované frontě. Čtyři IRQ mimo blokovanou frontu překročily povolené dva a ověřovač profil odmítl. Nová distribuční relace zaznamenala za 5 001 ms šest IRQ, všechna při blokované frontě. Oddělená relace prošla na první pokus. [Odmítnutý COM1](../OS-stage3-clock/build/runs/AgentOS-signed-b196dd67e2/serial-com1.log) · [Úspěšný COM1](../OS-stage3-clock/build/runs/AgentOS-signed-892e960a0a/serial-com1.log)
+
+Stejná kontrola v shellu odmítla první distribuční starty `info/both` a `info/serial` s 2 vCPU. Ve vzorcích byly tři a osm IRQ mimo blokovanou frontu. Obě relace prošly na druhý pokus se stejnou kontrolou. V oddělené relaci `debug/screen` s 2 vCPU vypršela po 15 007 ms lhůta klienta supervisora a shell potvrdil stav 77. Celá oddělená relace prošla na druhý pokus s původní 15sekundovou lhůtou. [COM1 info/both](../OS-stage3-clock/build/runs/AgentOS-signed-690f167358/serial-com1.log) · [COM1 info/serial](../OS-stage3-clock/build/runs/AgentOS-signed-1287931125/serial-com1.log) · [COM1 supervisora](../OS-stage3-clock/build/runs/AgentOS-signed-81cccf606d/serial-com1.log)
+
+**Výsledek celého průchodu na VirtualBoxu 7.1.12r169651.** Kandidát `8d16e4c00d9ab521249f72b5e0d49ddf28f8ed62` splnil **13 z 13 profilů** a offline ověřovač přijal **23 potvrzení samostatných VM**. Devět profilů prošlo napoprvé, čtyři vyžadovaly jeden nový start příslušné varianty. Samostatné opakované spuštění offline ověřovače nad hotovým manifestem skončilo stavem 0. [Manifest a otisky potvrzení](../OS-stage3-clock/build/runs/stage3-acceptance.json) · [Úplný protokol včetně odmítnutých pokusů](../OS-stage3-clock/build/stage3-matrix.log) · [Opakované offline ověření](../OS-stage3-clock/build/stage3-offline-replay.log)
+
+| Profil | 1 vCPU | 2 vCPU |
+|---|---|---|
+| Podepsaný `info/both` | Obě relace prošly napoprvé | Distribuční relace prošla podruhé |
+| Podepsaný `debug/serial`, shell | Obě relace prošly napoprvé | Obě relace prošly napoprvé |
+| Podepsaný `info/serial`, shell a PS/2 | Obě relace prošly napoprvé | Distribuční relace prošla podruhé |
+| Podepsaný `quiet/none` | Distribuční relace prošla podruhé | Obě relace prošly napoprvé |
+| Podepsaný `debug/screen` | Obě relace prošly napoprvé | Oddělená relace prošla podruhé |
+| Porušený podpis bootloaderu | Firmware odmítl napoprvé | — |
+| Porušená integrita jádra | Firmware odmítl napoprvé | — |
+| Porušená integrita initramfs | Firmware odmítl napoprvé | — |
+
+U podepsaných profilů ověřovač znovu načetl pasivní odečet klidu a zachovaný průběh relace. Oddělený běh 2 vCPU `quiet/none` doložil u čtyř pracovníků 4–9 proložení na APIC 0 a 5–8 na APIC 1. Sada ověřila také důkazy COW, odloženého stránkování, izolace výjimek a migrace podle topologie VM. Dočasné VM byly odregistrovány. Přímý snímek celé bitmapy hostovaného alokátoru před startem PID 1 a po jeho ukončení zůstává samostatným otevřeným bodem 3.2. Samostatný hostitelský test přesné obnovy bitmapy a referencí produkčního alokátoru prošel. [COM1 plánování a migrace](../OS-stage3-clock/build/runs/AgentOS-signed-feec34360c/serial-com1.log)
+
+#### 3.2 — Výjimky, ochranné stránky a celý alokátor ve VirtualBoxu (3. 12. 2026)
+
+Běžný boot už nevyvolává zkušební breakpoint ani page faulty na nule, bootstrap guardu, RO/NX stránce a obou stranách kernelového zásobníku. Odstraněny jsou i výhradně zkušební instrukce, návrat z očekávané supervisor výjimky v dispečeru a dva přejímací markery. Produkční IDT, ochranné mapování, uživatelský demand paging a provozní fatal diagnostika zůstávají. Aktuální přejímka etapy 3 vyžaduje samostatný offline ověřený protokol výjimek a rámců ze stejné revize a podepsaného obrazu.
+
+`scripts/vbox-kernel-check.py --suite` spouští pro každý počet vCPU jednu relaci s PID 1 a sedm oddělených negativních běhů. V relaci s PID 1 observer sleduje vstup do skutečného volání `smp::shell` a návrat z něj. Virtuální stroj na těchto adresách dočasně pozastaví hostitelským debuggerem a před každým snímkem obnoví původní instrukce. Kompletní RX obsah ve snímku se musí shodovat s podepsaným jádrem. Breakpoint nastavený debuggerem na tomto hostiteli běh nezastavil, proto observer výslovně čeká na skutečně dosaženou adresu a potvrzení zastavení. Sběr používá fyzické segmenty původního VirtualBox ELF core, včetně formátu s nulovým `EI_VERSION` a platným `e_version`. Offline ověřovač znovu čte oba core dumpy, původní registry, topologii a COM1. Vyžaduje shodu celé bitmapy, referencí a mapy regionů, přesné hranice relace, nulový stav PID 1 a nezměněné ochrany všech supervisor stránek a zásobníků.
+
+V samostatných negativních VM se po ověření původního RX a skutečných mapování zavede podnět z hostitele. Ověřovač vyžaduje skutečný supervisor `#BP` nebo `#PF` s přesným vektorem, chybovým kódem, RIP a pro `#PF` i CR2. Kontroluje se nula, guard bootovacího zásobníku, zápis do RO, spuštění z NX a dolní i horní guard živého kernelového zásobníku. Kód podnětu se nedodává v jádře ani initramfs. Raw COM1, registry, snímky a protokol debuggeru zůstávají součástí důkazu.
+
+První úplná sada na kandidátu `0c8c4095eb86ba9ecb70872b44068b4e8f62fb10` prošla **8/16**. Všech osm jednoprocesorových běhů prošlo, všechny dvouprocesorové odmítl hostitelský sběr. Virtuální debugger hlásil zastavení každého vCPU samostatně a původní čtečka ukončila příjem na první výzvě. Na CPU 1 před zavedením kernelového CR3 navíc selhalo automatické zobrazení instrukce, přestože hostitel obdržel potvrzení zastavení. Nová varianta čeká na přesně jedno potvrzení pro každý vCPU, spotřebuje výzvu až po posledním potvrzení a před čtením vybere BSP. [Původní matice](../OS-stage3-guards/build/guards-matrix-first.log) · [Původní jednoprocesorová relace](../OS-stage3-guards/build/runs/AgentOS-start-1f700ee91162/result.json)
+
+**Výsledek cílené přejímky.** Na kandidátu `92f09e39decdfae321724c0a1c8fab8b358010e4` prošlo **16/16** čerstvých běhů ve VirtualBoxu 7.1.12r169651 s 256 MiB RAM. Všechny použily podepsané EFI SHA-256 `6f924d20eaec2b9c5093d5367b95e5c575c8ee03727458673ef577cc33e3fba5`. Bez změny kritérií prošel i samostatný offline replay všech 16 původních protokolů. Hostitelská sada `scripts/check-build.sh` prošla na stejné revizi. [Matice](../OS-stage3-guards/build/guards-matrix.log) · [Manifest 16 běhů](../OS-stage3-guards/build/runs/vbox-kernel-acceptance.json) · [Offline replay](../OS-stage3-guards/build/guards-offline-replay.log) · [Host testy](../OS-stage3-guards/build/guards-host.log)
+
+| Zkouška a očekávaný výsledek | 1 vCPU | 2 vCPU |
+|---|---|---|
+| PID 1 skončí stavem 0, bitová mapa, reference a regiony se bajtově shodují | 53 129 volných rámců | 53 096 volných rámců |
+| `INT3` — `#BP`, vektor 3, chyba 0, RIP na další instrukci | Prošlo | Prošlo |
+| Čtení adresy 0 — `#PF`, chyba 0, CR2 = 0 | Prošlo | Prošlo |
+| Bootstrap guard — `#PF`, chyba 0, CR2 na skutečném guardu | Prošlo | Prošlo |
+| Zápis do RO — `#PF`, chyba 3, CR2 na RO stránce | Prošlo | Prošlo |
+| Spuštění z NX — `#PF`, chyba 17, RIP a CR2 na NX stránce | Prošlo | Prošlo |
+| Dolní guard živého zásobníku — `#PF`, chyba 0, přesná adresa | Prošlo | Prošlo |
+| Horní guard živého zásobníku — `#PF`, chyba 0, přesná adresa | Prošlo | Prošlo |
+
+V obou relacích se ověřilo 89 supervisor stránek jádra. Na 1 vCPU se ověřily dva živé trvalé zásobníky se čtyřmi guardy, na 2 vCPU pět zásobníků s deseti guardy. Páry fyzických core dumpů a registry jsou zachované v adresářích obou relací. Tím je doložen dříve otevřený důkaz celé bitmapy ve VirtualBoxu a přesun těchto bootovacích zkoušek. Širší podmínky milníků 3.1 a 3.2 mají vlastní evidenci. Úplná třináctiprofilová matice etapy 3 je evidovaná výše na starší revizi `8d16e4c`. [Relace 1 vCPU](../OS-stage3-guards/build/runs/AgentOS-start-60f26066da06/result.json) · [Relace 2 vCPU](../OS-stage3-guards/build/runs/AgentOS-start-ba74abb907a9/result.json)
+
+Dne 4. 12. 2026 se zdrojové a testovací soubory v pracovním adresáři bajtově shodovaly s kandidátem `92f09e3`. Z původních snímků a protokolů znovu prošlo všech 16 případů v offline ověřovači. Prošlo také všech 12 cílených hostitelských testů ověřovačů. Důkaz z běžících VM pochází z matice z 3. 12. 2026. [Opakované offline ověření](../OS-stage3-guards/build/guards-offline-replay-2026-12-04.log)
+
+#### 3.2 — Opakovaná úplná přejímka etapy 3 ve VirtualBoxu (4. 12. 2026)
+
+Revize `92f09e39decdfae321724c0a1c8fab8b358010e4` prošla **13/13 profilů** ve VirtualBoxu 7.1.12r169651 s 256 MiB RAM. Matice přijala **23 nových běhů VM**, dva pro každý podepsaný profil a po jednom pro tři záporné případy Secure Bootu. Manifest ve schématu 3 provázal nové protokoly se všemi 16 dříve získanými externími důkazy výjimek a alokátoru. Při sestavení testovací relace se ověřila bajtová shoda nepodepsaného distribučního EFI, jádra, initramfs a certifikátu s již ověřeným sestavením. Pro matici zůstalo použito původní podepsané distribuční EFI SHA-256 `6f924d20eaec2b9c5093d5367b95e5c575c8ee03727458673ef577cc33e3fba5`. [Úplný protokol](../OS-stage3-guards/build/stage3-matrix-2026-12-04.log) · [Manifest](../OS-stage3-guards/build/runs/stage3-acceptance.json) · [Samostatné offline ověření](../OS-stage3-guards/build/stage3-offline-replay-2026-12-04.log)
+
+| Profil | 1 vCPU | 2 vCPU |
+|---|---|---|
+| Podepsaný `info/both` | Obě relace prošly napoprvé | Obě relace prošly napoprvé |
+| Podepsaný `debug/serial`, shell | Obě relace prošly napoprvé | Oddělená relace prošla podruhé |
+| Podepsaný `info/serial`, shell a PS/2 | Obě relace prošly napoprvé | Obě relace prošly napoprvé |
+| Podepsaný `quiet/none` | Obě relace prošly napoprvé | Obě relace prošly napoprvé |
+| Podepsaný `debug/screen` | Obě relace prošly napoprvé | Obě relace prošly napoprvé |
+| Upravený bootloader | Firmware odmítl napoprvé | — |
+| Upravené jádro | Firmware odmítl napoprvé | — |
+| Upravený initramfs | Firmware odmítl napoprvé | — |
+
+Celkem dvanáct profilů prošlo napoprvé. V prvním pokusu oddělené relace `debug/serial` s 2 vCPU hostitelský odečet klidu splnil limity, ale příkaz `idle` během 5 403 ms zaznamenal 16 časovačových IRQ, z toho 12 při blokované frontě. Čtyři IRQ mimo tento stav překročily povolené dva. Druhý pokus zaznamenal za 5 001 ms 11 IRQ, všechna při blokované frontě. Limity a ověřovače byly pro oba pokusy shodné. Dočasné VM byly odregistrovány. [Odmítnutý COM1](../OS-stage3-guards/build/runs/AgentOS-signed-582579cd3f/serial-com1.log) · [Přijatý COM1](../OS-stage3-guards/build/runs/AgentOS-signed-ca88a28929/serial-com1.log)
 
 ### 4. Ovladače a bloková zařízení na obou platformách
 
